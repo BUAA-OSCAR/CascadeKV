@@ -1,0 +1,398 @@
+diff --git a/python/sglang/srt/managers/cache_controller.py b/python/sglang/srt/managers/cache_controller.py
+index 34f78c88..73f71a7d 100644
+--- a/python/sglang/srt/managers/cache_controller.py
++++ b/python/sglang/srt/managers/cache_controller.py
+@@ -13,7 +13,9 @@ See the License for the specific language governing permissions and
+ limitations under the License.
+ """
+
++import json
+ import logging
++import os
+ import threading
+ import time
+ from queue import Empty, Full, Queue
+@@ -48,6 +50,23 @@ logger = logging.getLogger(__name__)
+ device_module = get_device_module()
+
+
++def _get_prefetch_capacity_limit(host_tokens: int, device_tokens: int) -> int:
++    """Return the number of host tokens that storage prefetch may occupy.
++
++    The original HiCache policy reserves one full device-pool worth of host
++    capacity.  That makes the limit zero whenever the explicitly supported
++    smaller-host mode is used, permanently disabling storage prefetch.  In
++    that mode the host pool is an independent staging cache, so cap prefetch
++    occupancy at 80% of the host pool instead.
++    """
++    allow_smaller_host_pool = os.environ.get(
++        "SGLANG_ALLOW_SMALLER_HOST_KV_CACHE", "0"
++    ).lower() in ("1", "true")
++    if allow_smaller_host_pool and host_tokens <= device_tokens:
++        return max(0, int(0.8 * host_tokens))
++    return max(0, int(0.8 * (host_tokens - device_tokens)))
++
++
+ class LayerLoadingEvent:
+     def __init__(self, num_layers: int):
+         self._num_layers = num_layers
+@@ -302,6 +321,17 @@ class HiCacheController:
+         self.write_queue: List[CacheOperation] = []
+         self.ack_load_queue: List[HiCacheAck] = []
+         self.ack_write_queue: List[HiCacheAck] = []
++        self.benchmark_transfer_metrics = os.getenv(
++            "SGLANG_BENCHMARK_TRANSFER_METRICS", "0"
++        ).lower() in {"1", "true", "yes", "on"}
++        self.transfer_metric_queue: Queue = Queue()
++        if self.benchmark_transfer_metrics:
++            self.transfer_metric_thread = threading.Thread(
++                target=self._transfer_metric_worker,
++                name="HiCacheTransferMetrics",
++                daemon=True,
++            )
++            self.transfer_metric_thread.start()
+
+         self.stop_event = threading.Event()
+         self.write_buffer = TransferBuffer(self.stop_event)
+@@ -448,8 +478,15 @@ class HiCacheController:
+             self.enable_storage = True
+             # todo: threshold policy for prefetching
+             self.prefetch_threshold = max(prefetch_threshold, self.page_size)
+-            self.prefetch_capacity_limit = max(
+-                0, int(0.8 * (self.mem_pool_host.size - self.mem_pool_device.size))
++            self.prefetch_capacity_limit = _get_prefetch_capacity_limit(
++                self.mem_pool_host.size, self.mem_pool_device.size
++            )
++            logger.info(
++                "HiCache storage prefetch capacity: %d tokens "
++                "(host=%d, device=%d)",
++                self.prefetch_capacity_limit,
++                self.mem_pool_host.size,
++                self.mem_pool_device.size,
+             )
+             # granularity of batch storage IO operations, in number of pages
+             self.storage_batch_size = 128
+@@ -717,6 +754,8 @@ class HiCacheController:
+         host_indices, device_indices = self.move_indices(op)
+         self.load_queue.clear()
+         producer_event = self.layer_done_counter.events[producer_id]
++        transfer_start_ns = time.monotonic_ns()
++        transfer_bytes = len(device_indices) * self.mem_pool_host.get_size_per_token()
+         producer_event.start_event.record()
+
+         with device_module.stream(self.load_stream):
+@@ -745,8 +784,44 @@ class HiCacheController:
+                 node_ids=op.node_ids,
+             )
+         )
++        if self.benchmark_transfer_metrics:
++            self.transfer_metric_queue.put(
++                (
++                    producer_event.finish_event,
++                    {
++                        "worker_id": get_tensor_model_parallel_rank(),
++                        "bytes": transfer_bytes,
++                        "token_count": len(device_indices),
++                        "start_ns": transfer_start_ns,
++                    },
++                )
++            )
+         return producer_id
+
++    def _transfer_metric_worker(self) -> None:
++        """Observe CUDA completion without blocking the scheduler thread."""
++        while True:
++            finish_event, metric = self.transfer_metric_queue.get()
++            try:
++                finish_event.synchronize()
++                end_ns = time.monotonic_ns()
++                start_ns = int(metric["start_ns"])
++                logger.info(
++                    "[SGLANG_HICACHE_H2D_METRICS] %s",
++                    json.dumps(
++                        {
++                            **metric,
++                            "end_ns": end_ns,
++                            "seconds": (end_ns - start_ns) / 1e9,
++                        },
++                        separators=(",", ":"),
++                    ),
++                )
++            except Exception:
++                logger.exception("Failed to collect HiCache H2D transfer metric")
++            finally:
++                self.transfer_metric_queue.task_done()
++
+     def evict_device(self, device_indices: torch.Tensor) -> int:
+         self.mem_pool_device_allocator.free(device_indices)
+         return len(device_indices)
+diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
+index c0799579..27104b27 100644
+--- a/python/sglang/srt/managers/schedule_batch.py
++++ b/python/sglang/srt/managers/schedule_batch.py
+@@ -664,6 +664,10 @@ class Req(ReqDllmMixin):
+         self.host_hit_length = 0
+         # Tokens loaded from storage backend (L3) during prefetch for this request
+         self.storage_hit_length = 0
++        # A batched submission performs its first L3 lookup while every request
++        # is enqueued. Recheck once when the request becomes schedulable so a
++        # prefix written while it was waiting can be consumed naturally.
++        self.storage_prefetch_rechecked_before_schedule = False
+         # The node to lock until for swa radix tree lock ref
+         self.swa_uuid_for_lock: Optional[int] = None
+         # The prefix length that is inserted into the tree cache
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index a9ff0ac9..4db18a43 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -1676,6 +1676,36 @@ class Scheduler(
+                     prefix_keys,
+                 )
+
++    def _get_hicache_prefetch_result(
++        self, req: Req, allow_schedule_recheck: bool
++    ) -> Optional[int]:
++        """Return loaded L3 tokens, or None while a prefetch is in flight.
++
++        Batch requests are all enqueued before the first prefix has reached
++        storage.  Without a scheduling-time recheck, every request keeps that
++        initial miss forever even after spending minutes in the waiting queue.
++        Recheck at most once, and only when the request is at the head of the
++        queue with no other prefill selected for this batch.  Merely scanning
++        the waiting queue must not consume the recheck before earlier requests
++        have had a chance to persist their KV cache.
++        """
++        if not self.tree_cache.check_prefetch_progress(req.rid):
++            return None
++
++        loaded_tokens = self.tree_cache.pop_prefetch_loaded_tokens(req.rid)
++        if (
++            loaded_tokens == 0
++            and allow_schedule_recheck
++            and not req.storage_prefetch_rechecked_before_schedule
++        ):
++            req.storage_prefetch_rechecked_before_schedule = True
++            self._prefetch_kvcache(req)
++            if not self.tree_cache.check_prefetch_progress(req.rid):
++                return None
++            loaded_tokens = self.tree_cache.pop_prefetch_loaded_tokens(req.rid)
++
++        return loaded_tokens
++
+     def _add_request_to_queue(self, req: Req, is_retracted: bool = False):
+         if self.disaggregation_mode == DisaggregationMode.NULL:
+             if not self._set_or_validate_priority(req):
+@@ -2050,7 +2080,7 @@ class Scheduler(
+             running_loras = {req.lora_id for req in self.running_batch.reqs}
+
+         # Get requests from the waiting queue to a new prefill batch
+-        for req in self.waiting_queue:
++        for waiting_index, req in enumerate(self.waiting_queue):
+             if self.enable_lora and req.lora_id not in running_loras:
+                 if self.enable_lora_overlap_loading:
+                     # For overlapping loading of LoRA weights with computation, we will load each adapter one at a time,
+@@ -2083,14 +2113,17 @@ class Scheduler(
+                     break
+
+             if self.enable_hicache_storage:
+-                prefetch_done = self.tree_cache.check_prefetch_progress(req.rid)
+-                if not prefetch_done:
++                loaded_tokens = self._get_hicache_prefetch_result(
++                    req,
++                    allow_schedule_recheck=(
++                        waiting_index == 0 and len(adder.can_run_list) == 0
++                    ),
++                )
++                if loaded_tokens is None:
+                     # skip staging requests that are ongoing prefetch
+                     continue
+                 # Pop the number of tokens loaded from storage (L3 hits)
+-                req.storage_hit_length = self.tree_cache.pop_prefetch_loaded_tokens(
+-                    req.rid
+-                )
++                req.storage_hit_length = loaded_tokens
+
+             req.init_next_round_input(self.tree_cache)
+             res = adder.add_one_req(
+diff --git a/python/sglang/srt/managers/tokenizer_communicator_mixin.py b/python/sglang/srt/managers/tokenizer_communicator_mixin.py
+index f2ffa990..b02229d8 100644
+--- a/python/sglang/srt/managers/tokenizer_communicator_mixin.py
++++ b/python/sglang/srt/managers/tokenizer_communicator_mixin.py
+@@ -855,6 +855,10 @@ class TokenizerCommunicatorMixin:
+         await self.slow_down_communicator(obj)
+
+     async def get_internal_state(self: TokenizerManager) -> List[Dict[Any, Any]]:
++        # Engine.get_server_info() can be the first API call after startup.
++        # Ensure the tokenizer-side response loop is running before waiting for
++        # the scheduler reply; otherwise the communicator waits forever.
++        self.auto_create_handle_loop()
+         req = GetInternalStateReq()
+         responses: List[GetInternalStateReqOutput] = (
+             await self.get_internal_state_communicator(req)
+diff --git a/python/sglang/srt/mem_cache/hicache_storage.py b/python/sglang/srt/mem_cache/hicache_storage.py
+index daa79f93..3ee502a8 100644
+--- a/python/sglang/srt/mem_cache/hicache_storage.py
++++ b/python/sglang/srt/mem_cache/hicache_storage.py
+@@ -1,6 +1,9 @@
++import ctypes
+ import hashlib
++import json
+ import logging
+ import os
++import time
+ from abc import ABC, abstractmethod
+ from dataclasses import dataclass
+ from typing import Any, List, Optional
+@@ -195,6 +198,17 @@ class HiCacheFile(HiCacheStorage):
+             storage_config.model_name,
+             storage_config.is_mla_model,
+         )
++        self.tp_rank = tp_rank
++        self.benchmark_transfer_metrics = os.getenv(
++            "SGLANG_BENCHMARK_TRANSFER_METRICS", "0"
++        ).lower() in {"1", "true", "yes", "on"}
++        self.use_odirect = os.getenv(
++            "SGLANG_HICACHE_FILE_USE_ODIRECT", "0"
++        ).lower() in {"1", "true", "yes", "on"}
++        if self.use_odirect and not hasattr(os, "O_DIRECT"):
++            raise RuntimeError(
++                "SGLANG_HICACHE_FILE_USE_ODIRECT is enabled, but O_DIRECT is unavailable"
++            )
+         model_name = "-".join(model_name.split("/")) if model_name else ""
+         if is_mla_model:
+             self.config_suffix = f"_{model_name}"
+@@ -216,12 +230,47 @@ class HiCacheFile(HiCacheStorage):
+     ) -> torch.Tensor | None:
+         key = self._get_suffixed_key(key)
+         tensor_path = os.path.join(self.file_path, f"{key}.bin")
++        start_ns = time.monotonic_ns()
+         try:
+             expected = target_location.numel() * target_location.element_size()
+-            with open(tensor_path, "rb", buffering=0) as f:
+-                buf = memoryview(target_location.view(torch.uint8).contiguous().numpy())
+-                if f.readinto(buf) != expected:
+-                    raise IOError(f"Short read for {key}")
++            buf = memoryview(target_location.view(torch.uint8).contiguous().numpy())
++            flags = os.O_RDONLY
++            if self.use_odirect:
++                alignment = os.statvfs(tensor_path).f_bsize
++                address = ctypes.addressof(ctypes.c_char.from_buffer(buf))
++                if expected % alignment != 0 or address % alignment != 0:
++                    raise RuntimeError(
++                        "HiCacheFile O_DIRECT buffer is not filesystem-block aligned: "
++                        f"size={expected}, address={address}, alignment={alignment}"
++                    )
++                flags |= os.O_DIRECT
++            fd = os.open(tensor_path, flags)
++            with os.fdopen(fd, "rb", buffering=0) as f:
++                offset = 0
++                while offset < expected:
++                    nread = f.readinto(buf[offset:])
++                    if not nread:
++                        raise IOError(
++                            f"Short read for {key}: expected={expected}, got={offset}"
++                        )
++                    offset += nread
++            end_ns = time.monotonic_ns()
++            if self.benchmark_transfer_metrics:
++                logger.info(
++                    "[SGLANG_STORAGE_READ_METRICS] %s",
++                    json.dumps(
++                        {
++                            "backend": "hicache_file",
++                            "worker_id": self.tp_rank,
++                            "direct_io": self.use_odirect,
++                            "bytes": expected,
++                            "start_ns": start_ns,
++                            "end_ns": end_ns,
++                            "seconds": (end_ns - start_ns) / 1e9,
++                        },
++                        separators=(",", ":"),
++                    ),
++                )
+             return target_location
+         except FileNotFoundError:
+             logger.warning(f"Failed to fetch {key} from HiCacheFile storage.")
+diff --git a/python/sglang/srt/mem_cache/memory_pool_host.py b/python/sglang/srt/mem_cache/memory_pool_host.py
+index f3f7c0bb..5323bba1 100644
+--- a/python/sglang/srt/mem_cache/memory_pool_host.py
++++ b/python/sglang/srt/mem_cache/memory_pool_host.py
+@@ -1,5 +1,6 @@
+ import abc
+ import logging
++import os
+ import threading
+ from collections import defaultdict
+ from functools import wraps
+@@ -165,9 +166,22 @@ class HostKVCache(abc.ABC):
+         self.start_layer = device_pool.start_layer
+         self.end_layer = device_pool.end_layer
+
+-        assert (
+-            self.size > device_pool.size
+-        ), "The host memory should be larger than the device memory with the current protocol"
++        if self.size <= device_pool.size:
++            allow_smaller_host_pool = os.environ.get(
++                "SGLANG_ALLOW_SMALLER_HOST_KV_CACHE", "0"
++            ).lower() in ("1", "true")
++            if not allow_smaller_host_pool:
++                raise AssertionError(
++                    "The host memory should be larger than the device memory "
++                    "with the current protocol"
++                )
++            logger.warning(
++                "Allowing a host KV pool smaller than the device KV pool "
++                "because SGLANG_ALLOW_SMALLER_HOST_KV_CACHE is enabled: "
++                "host_tokens=%d, device_tokens=%d",
++                self.size,
++                device_pool.size,
++            )
+
+         # Verify there is enough available host memory.
+         host_mem = psutil.virtual_memory()
+diff --git a/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py b/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py
+index 208e87c8..7479fd94 100644
+--- a/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py
++++ b/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py
+@@ -385,6 +385,9 @@ class MooncakeStore(HiCacheStorage):
+             self.backup_pgs = []
+             self.prefetch_bandwidth = []
+             self.backup_bandwidth = []
++            self.benchmark_transfer_metrics = os.getenv(
++                "SGLANG_BENCHMARK_TRANSFER_METRICS", "0"
++            ).lower() in {"1", "true", "yes", "on"}
+
+         except ValueError as e:
+             logger.error("Configuration loading failed: %s", e)
+@@ -515,9 +518,31 @@ class MooncakeStore(HiCacheStorage):
+             keys = [f"{prefix}_{key}" for key in keys]
+
+         key_strs, buffer_ptrs, buffer_sizes = self._batch_preprocess(keys, host_indices)
++        start_ns = time.monotonic_ns()
+         get_results = self._get_batch_zero_copy_impl(
+             key_strs, buffer_ptrs, buffer_sizes
+         )
++        end_ns = time.monotonic_ns()
++        if self.benchmark_transfer_metrics:
++            completed_bytes = sum(
++                size
++                for result, size in zip(get_results, buffer_sizes, strict=True)
++                if result > 0
++            )
++            logger.info(
++                "[SGLANG_STORAGE_READ_METRICS] %s",
++                json.dumps(
++                    {
++                        "backend": "mooncake",
++                        "worker_id": self.local_rank,
++                        "bytes": completed_bytes,
++                        "start_ns": start_ns,
++                        "end_ns": end_ns,
++                        "seconds": (end_ns - start_ns) / 1e9,
++                    },
++                    separators=(",", ":"),
++                ),
++            )
+         return self._batch_postprocess(get_results, is_set_operate=False)
+
+     def batch_set_v1(

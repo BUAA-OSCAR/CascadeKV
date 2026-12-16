@@ -1,0 +1,5 @@
+BasedOnStyle: Google
+SortIncludes: Never
+ReflowComments: false
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: WithoutElse

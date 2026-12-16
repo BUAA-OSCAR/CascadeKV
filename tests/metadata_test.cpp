@@ -1,0 +1,465 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "index.h"
+#include "ckv/flight.h"
+#include "ckv/profile.h"
+#include <sys/wait.h>
+#include <signal.h>
+#include <unistd.h>
+#include <cstdio>
+#include <fstream>
+#include <iostream>
+#include <filesystem>
+#include <thread>
+#include <chrono>
+
+using namespace cascadekv;
+using namespace ckv;
+using namespace std::chrono_literals;
+#define REQUIRE(x)                          \
+  do {                                      \
+    if (!(x)) throw std::runtime_error(#x); \
+  } while (false)
+namespace {
+template <class Fn>
+void reject(Fn fn) {
+  try {
+    fn();
+  } catch (const std::exception&) {
+    return;
+  }
+  throw std::runtime_error("invalid operation accepted");
+}
+struct Server {
+  pid_t pid = -1;
+  void stop(int sig) {
+    REQUIRE(pid > 0 && !kill(pid, sig));
+    int status;
+    REQUIRE(waitpid(pid, &status, 0) == pid);
+    pid = -1;
+    if (sig == SIGKILL)
+      REQUIRE(WIFSIGNALED(status) && WTERMSIG(status) == sig);
+    else
+      REQUIRE(WIFEXITED(status) && !WEXITSTATUS(status));
+  }
+  ~Server() {
+    if (pid > 0) {
+      kill(pid, SIGTERM);
+      waitpid(pid, nullptr, 0);
+    }
+  }
+};
+void exercise(const char* exe, const std::string& path, bool replicated,
+              int capacity = 1) {
+  auto cfg = path + "/io.json", socket = path + "/meta", a = path + "/a",
+       b = path + "/b";
+  std::ofstream(cfg)
+      << R"({"allow_raw_nvme":true,"snapshot_core":2,"devices":["ffff:ff:1f.7"],"cores":[0,1],"ranks":2,"capacity":)"
+      << capacity << R"(,"offset_mib":1,"shm_id":)" << getpid()
+      << R"(,"block_bytes":7962624,"read_priority":true,"replicated_mla":)"
+      << (replicated ? "true" : "false") << "}";
+  Server server{fork()};
+  if (!server.pid) {
+    execl(exe, exe, cfg.c_str(), socket.c_str(), nullptr);
+    _exit(1);
+  }
+  REQUIRE(server.pid > 0);
+  for (int i = 0; i < 500 && access(socket.c_str(), F_OK); ++i)
+    std::this_thread::sleep_for(2ms);
+  if (capacity > 1) {
+    Metadata scheduler(socket, cfg, a, "model", -1, 2, capacity);
+    Metadata rank(socket, cfg, a, "model", 0, 2, capacity);
+    std::vector<std::string> keys;
+    for (int i = 0; i < 129; ++i) keys.push_back(std::to_string(i));
+    auto writes = scheduler.reserve(keys);
+    REQUIRE(writes.at(127).stage && !writes.at(128).stage);
+    REQUIRE(scheduler.acquire({keys.back()}).empty());
+    for (auto t : writes) rank.commit(t);
+    auto hits = scheduler.acquire(keys);
+    REQUIRE(hits.size() == 129 && hits[127].flight && !hits[128].flight);
+    scheduler.cancel({hits[0]});
+    // A private read already in progress stays private until its last lease ends.
+    auto more = scheduler.acquire({keys.back()});
+    REQUIRE(!more.at(0).flight);
+    scheduler.cancel(more);
+    scheduler.cancel(hits);
+    REQUIRE(scheduler.acquire({keys.back()}).at(0).flight);
+    // Refill the 128 shared slots. Committed copies are reusable until
+    // pressure arrives. Even one outstanding reader prevents reuse.
+    std::vector<Ticket> cached;
+    for (int i = 0; i < 128; ++i) {
+      auto t = scheduler.reserve({"c" + std::to_string(i)}).at(0);
+      REQUIRE(t.stage);
+      rank.publish(t.stage, t.generation);
+      rank.commit(t);
+      rank.commit(t);
+      cached.push_back(t);
+    }
+    auto pin = scheduler.acquire({"c0"});
+    REQUIRE(pin.at(0).stage == cached[0].stage);
+    auto next = scheduler.reserve({"new"}).at(0);
+    REQUIRE(next.stage == cached[1].stage);
+    REQUIRE(scheduler.acquire({"new"}).empty());
+    auto older = scheduler.acquire({"c1"});
+    REQUIRE(!older.at(0).stage && older[0].generation == cached[1].generation);
+    scheduler.cancel(older);
+    scheduler.cancel(pin);
+    REQUIRE(scheduler.acquire({"c0"}).at(0).stage == cached[0].stage);
+    return;
+  }
+  Index writer(a, 1, 2, 256, false, false, cfg, socket, "model");
+  Index reader(b, 1, 2, 256, true, false, cfg, socket, "model");
+  auto connect = [&](std::string id, int rank) {
+    return Metadata(socket, cfg, id, "model", rank, 2, 1);
+  };
+  auto w0 = connect(a, 0), w1 = connect(a, 1), r0 = connect(b, 0),
+       r1 = connect(b, 1);
+  REQUIRE(w0.pool() == r0.pool());
+  if (replicated) {
+    reject(
+        [&] { Metadata mixed(socket, cfg, "mixed", "model", 0, 2, 1, false); });
+  }
+  REQUIRE(access(a.c_str(), F_OK) != 0 && access(b.c_str(), F_OK) != 0);
+  reject([&] { connect(a, 0); });
+  reject([&] { Metadata bad(socket, cfg, b, "different", 0, 2, 1); });
+  auto write = [&](std::string key) {
+    REQUIRE(writer.lookup("w", {key}, 256, 0) == 0);
+    writer.advance("w", {0}, 0, 256);
+    writer.drop("w");
+    return writer.finish_step().writes;
+  };
+  auto key = std::string("x\0x", 3);
+  auto op = write(key).at(0);
+  auto a0 = w0.extent(op.slot, op.version), a1 = w1.extent(op.slot, op.version);
+  REQUIRE(a0 && a1 && (a0 == a1) == replicated);
+  REQUIRE(r0.extent(op.slot, op.version) == a0 &&
+          r1.extent(op.slot, op.version) == a1);
+  Ticket t{op.version, 0, op.slot};
+  REQUIRE(write(key).empty());
+  REQUIRE(reader.lookup("hit", {key}, 257, 0) == 0);
+  reject([&] { r0.commit(t); });
+  w0.commit(t);
+  if (!replicated) {
+    REQUIRE(reader.lookup("hit", {key}, 257, 0) == 0);
+    REQUIRE(write("second").empty());
+    w1.commit(t);
+  } else
+    reject([&] { w1.commit(t); });
+  REQUIRE(reader.lookup("cancel", {key}, 257, 0) == 256);
+  reader.drop("cancel");
+  REQUIRE(reader.lookup("hit", {key, "missing"}, 513, 0) == 256);
+  reader.allocate("hit", {4}, 256);
+  auto read = reader.finish_step().reads.at(0);
+  reader.drop("hit");
+  REQUIRE(read.lease && read.version == op.version && read.slot == op.slot);
+  REQUIRE(bool(read.flight) == replicated);
+  REQUIRE(writer.lookup("same", {key}, 257, 0) == 256);
+  writer.allocate("same", {9}, 256);
+  auto same = writer.finish_step().reads.at(0);
+  REQUIRE(read.flight == same.flight && read.lease != same.lease);
+  Ticket other{same.version, same.lease, same.slot};
+  Ticket lease{read.version, read.lease, read.slot};
+  reject([&] { w0.release({lease}); });
+  REQUIRE(write("second").empty());
+  r0.release({lease});
+  REQUIRE(write("second").empty());
+  r1.release({lease});
+  REQUIRE(write("second").empty());
+  w0.release({other});
+  REQUIRE(write("second").empty());
+  w1.release({other});
+  REQUIRE(reader.lookup("new", {key}, 257, 0) == 256);
+  reader.allocate("new", {5}, 256);
+  auto again = reader.finish_step().reads.at(0);
+  if (replicated) REQUIRE(again.flight > read.flight);
+  Ticket last{again.version, again.lease, again.slot};
+  // The sole SSD slot becomes reusable after both SSD completions.
+  // Repeated completion from the same rank cannot drop a peer's pin.
+  r0.read_done({last, last});
+  r0.flush();
+  REQUIRE(write("second").empty());
+  r1.read_done({last});
+  r1.flush();
+  auto recycled = write("second").at(0);
+  REQUIRE(recycled.slot == op.slot && recycled.version > op.version);
+  reject([&] { r1.extent(op.slot, op.version); });
+  REQUIRE(w0.extent(recycled.slot, recycled.version) == a1);
+  REQUIRE(w1.extent(recycled.slot, recycled.version) == a0);
+  reject([&] { w0.commit(t); });
+  REQUIRE(reader.lookup("old", {key}, 257, 0) == 0);
+  // Delayed H2D releases (MLA) must not change the new generation.
+  r0.buffer_done({last});
+  r1.buffer_done({last});
+  r0.flush();
+  r1.flush();
+  REQUIRE(recycled.stage && recycled.stage == op.stage);
+  REQUIRE(reader.lookup("early", {"second"}, 257, 0) == 0);
+  w0.publish(recycled.stage, recycled.version);
+  if (!replicated) {
+    REQUIRE(reader.lookup("early", {"second"}, 257, 0) == 0);
+    w1.publish(recycled.stage, recycled.version);
+  }
+  // An unallocated lookup may be cancelled before the SSD write.
+  REQUIRE(reader.lookup("cancel2", {"second"}, 257, 0) == 256);
+  reader.drop("cancel2");
+  REQUIRE(reader.lookup("early", {"second"}, 257, 0) == 256);
+  reader.allocate("early", {1}, 256);
+  auto hit = reader.finish_step().reads.at(0);
+  REQUIRE(hit.stage == recycled.stage && hit.lease && !hit.flight);
+  Ticket pending{hit.version, hit.lease, hit.slot};
+  Ticket saved{hit.version, 0, hit.slot, uint32_t(hit.stage)};
+  w0.commit(saved);
+  if (!replicated) w1.commit(saved);
+  r1.release({pending});
+  r0.release({pending});
+  REQUIRE(reader.lookup("retained", {"second"}, 257, 0) == 256);
+  reader.allocate("retained", {1}, 256);
+  auto retained = reader.finish_step().reads.at(0);
+  REQUIRE(retained.stage == hit.stage);
+  Ticket active{retained.version, retained.lease, retained.slot};
+  auto foreign = connect("foreign", 0);
+  foreign.buffer_done({active});
+  reject(
+      [&] { foreign.flush(); });  // a foreign engine cannot release this buffer
+  r0.buffer_done({active, active});
+  r0.flush();
+  // SSD eviction may detach the old generation while rank 1 still uses
+  // its host slot. The replacement must use a private buffer until then.
+  auto detached = write("detached").at(0);
+  REQUIRE(!detached.stage && detached.version > retained.version);
+  r1.buffer_done({active});
+  r1.flush();
+  Ticket replacement{detached.version, 0, detached.slot};
+  w0.commit(replacement);
+  if (!replicated) w1.commit(replacement);
+  auto third = write("third").at(0);
+  REQUIRE(third.stage == hit.stage);
+  // Old atomics must not expose a new generation in the same host slot.
+  REQUIRE(reader.lookup("stale", {"third"}, 257, 0) == 0);
+  w0.publish(third.stage, third.version);
+  if (!replicated) w1.publish(third.stage, third.version);
+  REQUIRE(reader.lookup("stale", {"third"}, 257, 0) == 256);
+  reader.drop("stale");
+  REQUIRE(write("fourth").empty());
+  saved = {third.version, 0, third.slot};
+  w0.commit(saved);
+  if (!replicated) w1.commit(saved);
+  REQUIRE(reader.lookup("disk", {"third"}, 257, 0) == 256);
+  reader.allocate("disk", {7}, 256);
+  REQUIRE(!reader.finish_step().reads.at(0).stage);
+}
+void recovery(const char* exe, const std::string& path) {
+  auto cfg = path + "/persistent.json";
+  auto key = std::string("a\0b", 3);
+  for (int pass = 0; pass < 3; ++pass) {
+    std::ofstream(cfg)
+        << R"({"allow_raw_nvme":true,"snapshot_core":2,"devices":["ffff:ff:1f.7"],"cores":[0,1],"ranks":2,"capacity":8,"offset_mib":1,"shm_id":)"
+        << getpid() + pass << R"(,"block_bytes":1048576,"read_priority":)"
+        << (pass ? "false" : "true") << R"(,"replicated_mla":false})";
+    auto socket = path + "/restart" + std::to_string(pass);
+    Server server{fork()};
+    if (!server.pid) {
+      if (setenv("CKV_TEST_MEDIA", (cfg + ".image").c_str(), 1)) _exit(1);
+      execl(exe, exe, cfg.c_str(), socket.c_str(), nullptr);
+      _exit(1);
+    }
+    REQUIRE(server.pid > 0);
+    for (int i = 0; i < 500 && access(socket.c_str(), F_OK); ++i)
+      std::this_thread::sleep_for(2ms);
+    if (pass)
+      reject([&] { Metadata bad(socket, cfg, "e", "wrong-model", -1, 2, 8); });
+    Metadata m(socket, cfg, "e", "model", -1, 2, 8),
+        r0(socket, cfg, "e", "model", 0, 2, 8),
+        r1(socket, cfg, "e", "model", 1, 2, 8);
+    if (!pass) {
+      auto batch = m.reserve({key, "partial"});
+      r0.commit(batch.at(0));
+      r1.commit(batch.at(0));
+      r0.commit(batch.at(1));
+      REQUIRE(m.acquire({key}).size() == 1);
+    } else if (pass == 1) {
+      REQUIRE(m.acquire({key, "partial"}).size() == 1);
+      REQUIRE(m.acquire({"partial"}).empty());
+      // The first block stays pinned. Only the oldest unpinned block
+      // may be reused. Stop with its replacement half written.
+      for (auto t : m.reserve({"b", "c", "d", "e", "f", "g", "h"})) {
+        r0.commit(t);
+        r1.commit(t);
+      }
+      Ticket t;
+      for (int i = 0; i < 500 && !t.generation; ++i) {
+        t = m.reserve({"new"}).at(0);
+        if (!t.generation) std::this_thread::sleep_for(2ms);
+      }
+      REQUIRE(t.generation && t.slot == 1);
+      r0.commit(t);
+    } else {
+      REQUIRE(m.acquire({key}).size() == 1);
+      REQUIRE(m.acquire({"b"}).empty());
+      REQUIRE(m.acquire({"new"}).empty());
+      REQUIRE(m.acquire({"h"}).size() == 1);
+      break;
+    }
+    server.stop(SIGTERM);
+  }
+}
+void snapshot_recovery(const char* exe, const std::string& path) {
+  auto cfg = path + "/snap.json";
+  for (int pass = 0; pass < 5; ++pass) {
+    // Use a short timer to test periodic capture and delayed slot reuse.
+    // For other boots, only a clean shutdown can produce a checkpoint.
+    std::ofstream out(cfg);
+    out << R"({"allow_raw_nvme":true,"snapshot_core":2,"devices":["ffff:ff:1f.7"],"cores":[0,1],"ranks":2,"capacity":8,"offset_mib":1,"shm_id":)"
+        << getpid()
+        << R"(,"block_bytes":1048576,"read_priority":true,"replicated_mla":false)";
+    if (pass != 4)
+      out << R"(,"snapshot_interval_ms":)"
+          << (pass == 0 || pass == 3 ? 50 : 60000);
+    out << "}";
+    out.close();
+    if (pass == 4)
+      REQUIRE(Profile::load(cfg.c_str()).snapshot_interval_ms == 5000);
+    auto socket = path + "/snap" + std::to_string(pass);
+    auto log = socket + ".log";
+    Server server{fork()};
+    if (!server.pid) {
+      if (setenv("CKV_TEST_MEDIA", (cfg + ".image").c_str(), 1)) _exit(1);
+      if (!std::freopen(log.c_str(), "w", stderr)) _exit(1);
+      execl(exe, exe, cfg.c_str(), socket.c_str(), nullptr);
+      _exit(1);
+    }
+    REQUIRE(server.pid > 0);
+    for (int i = 0; i < 500 && access(socket.c_str(), F_OK); ++i)
+      std::this_thread::sleep_for(2ms);
+    Metadata m(socket, cfg, "e", "model", -1, 2, 8),
+        a(socket, cfg, "e", "model", 0, 2, 8),
+        b(socket, cfg, "e", "model", 1, 2, 8);
+    auto save = [&](const std::string& key) {
+      auto t = m.reserve({key}).at(0);
+      REQUIRE(t.generation);
+      a.commit(t);
+      b.commit(t);
+    };
+    if (pass == 0) {
+      save("a");
+      auto partial = m.reserve({"partial"}).at(0);
+      a.publish(partial.stage, partial.generation);
+      b.publish(partial.stage, partial.generation);
+      a.commit(partial);
+      auto memory = m.acquire({"partial"});
+      REQUIRE(memory.at(0).stage == partial.stage);
+      m.cancel(memory);
+      bool saved = false;
+      for (int i = 0; i < 500 && !saved; ++i) {
+        std::ifstream f(log);
+        for (std::string line; std::getline(f, line);)
+          if (line.find("snapshot blocks=1 ") != std::string::npos)
+            saved = true;
+        if (!saved) std::this_thread::sleep_for(2ms);
+      }
+      REQUIRE(saved);
+    } else {
+      REQUIRE(m.acquire({"a"}).size() == 1);
+      REQUIRE(m.acquire({"partial"}).empty());
+      if (pass == 1) {
+        save("not-snapshotted");
+        REQUIRE(m.acquire({"not-snapshotted"}).size() == 1);
+      } else if (pass == 2) {
+        REQUIRE(m.acquire({"not-snapshotted"}).empty());
+        for (auto key : {"b", "c", "d", "e", "f", "g"}) save(key);
+      } else if (pass == 3) {
+        // Keep a and c..g pinned across both replacements. Otherwise the
+        // recycler may legitimately evict c as soon as "new" is reserved.
+        REQUIRE(m.acquire({"c", "d", "e", "f", "g"}).size() == 5);
+        save("h");
+        Ticket t;
+        for (int i = 0; i < 500 && !t.generation; ++i) {
+          t = m.reserve({"new"}).at(0);
+          if (!t.generation) std::this_thread::sleep_for(2ms);
+        }
+        REQUIRE(t.generation && t.slot == 1);
+        a.commit(t);
+      } else {
+        REQUIRE(m.acquire({"b"}).empty());
+        REQUIRE(m.acquire({"new"}).empty());
+        REQUIRE(m.acquire({"c", "d", "e", "f", "g"}).size() == 5);
+      }
+    }
+    server.stop(pass == 2 || pass == 4 ? SIGTERM : SIGKILL);
+  }
+}
+}  // namespace
+int main(int argc, char** argv) try {
+  REQUIRE(argc == 2);
+  ReadFence fence{};
+  auto first = flight_id(1, 0), next = flight_id(2, 0);
+  REQUIRE(fence.claim(first));
+  REQUIRE(!fence.claim(first) && fence.result(first) == -EAGAIN);
+  fence.finish(first, 0);
+  REQUIRE(!fence.claim(first) && !fence.result(first));
+  REQUIRE(fence.claim(next));
+  REQUIRE(!fence.claim(first) && fence.result(first) == -ESTALE);
+  fence.finish(next, -EIO);
+  REQUIRE(fence.result(next) == -EIO);
+  auto x = locate(4 * stripe - 4096, 8192, 4);
+  REQUIRE(x.device == 3 && x.length == 4096 && x.offset == stripe - 4096);
+  x = locate(4 * stripe, 4096, 4);
+  REQUIRE(x.device == 0 && x.offset == stripe);
+  Profile layout{};
+  layout.ranks = 2;
+  layout.block_bytes = 24ull << 20;
+  layout.capacity = 8;
+  REQUIRE(layout.extent_count() == 16);
+  auto unaligned = locate(7776 * 1024, stripe, 4);
+  REQUIRE(unaligned.device == 0 && unaligned.offset == 2016 * 1024 &&
+          unaligned.length == 32 * 1024);
+  layout.replicated = true;
+  REQUIRE(layout.extent_count() == 8);
+  char pattern[] = "/tmp/ckv-test-XXXXXX";
+  REQUIRE(mkdtemp(pattern));
+  for (bool replica : {false, true}) exercise(argv[1], pattern, replica);
+  REQUIRE(window_count(100, 24u << 20) == 42);
+  exercise(argv[1], pattern, true, 160);
+  recovery(argv[1], pattern);
+  snapshot_recovery(argv[1], pattern);
+  auto profile = std::string(pattern) + "/depth.json";
+  auto load = [&](std::string value) {
+    std::ofstream(profile)
+        << R"({"allow_raw_nvme":true,"snapshot_core":2,"devices":["ffff:ff:1f.7"],"cores":[0],"ranks":1,"capacity":1,"offset_mib":1,"shm_id":1,"block_bytes":7962624,"read_priority":true,"replicated_mla":false)"
+        << (value.empty() ? "" : R"(,"read_qd":)" + value) << "}";
+    return Profile::load(profile.c_str());
+  };
+  REQUIRE(load("").read_qd == 4);
+  REQUIRE(load("1").read_qd == 1);
+  REQUIRE(load("256").read_qd == 256);
+  for (auto bad : {"0", "-1", "257", "true", "null", "1.5", R"("4")"})
+    reject([&] { load(bad); });
+  Profile p{};
+  p.block_bytes = 24u << 20;
+  p.devices.resize(4);
+  REQUIRE(p.chunk_bytes() == 1u << 20);
+  p.read_qd = 8;
+  REQUIRE(p.chunk_bytes() == 1u << 20);
+  p.read_qd = 3;
+  REQUIRE(p.chunk_bytes() == 11 * stripe);
+  p.read_qd = 2;
+  REQUIRE(p.chunk_bytes() == 2u << 20);
+  p.read_qd = 1;
+  REQUIRE(p.chunk_bytes() == 4u << 20);
+  p.control_us = 80;
+  REQUIRE(p.chunk_bytes() == 55 * stripe);
+  p.control_us = 1;
+  p.devices.resize(1);
+  REQUIRE(p.chunk_bytes() == 1u << 20);  // 24 pieces
+  p.control_us = 0.5;
+  p.seq_kib = 128;
+  REQUIRE(p.chunk_bytes() == 6 * stripe);  // cap of 32 chunks
+  p.seq_kib = 1024;
+  p.block_bytes = 7776u << 10;
+  REQUIRE(p.chunk_bytes() == 1u << 20);
+  p.seq_kib = 16384;
+  REQUIRE(p.chunk_bytes() == p.block_bytes);
+  std::filesystem::remove_all(pattern);
+} catch (const std::exception& e) {
+  std::cerr << e.what() << "\n";
+  return 1;
+}

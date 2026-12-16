@@ -1,0 +1,76 @@
+diff --git a/vllm/v1/engine/output_processor.py b/vllm/v1/engine/output_processor.py
+index f9e965092..cff13bc3a 100644
+--- a/vllm/v1/engine/output_processor.py
++++ b/vllm/v1/engine/output_processor.py
+@@ -794,6 +794,7 @@ class OutputProcessor:
+         assert finish_reason is not None
+         assert req_state.stats is not None
+         iteration_stats.update_from_finished_request(
++            request_id=req_state.request_id,
+             finish_reason=finish_reason,
+             num_prompt_tokens=req_state.prompt_len,
+             max_tokens_param=req_state.max_tokens_param,
+diff --git a/vllm/v1/metrics/loggers.py b/vllm/v1/metrics/loggers.py
+index f20d78542..68791ecbb 100644
+--- a/vllm/v1/metrics/loggers.py
++++ b/vllm/v1/metrics/loggers.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
++import json
+ import logging
+ import time
+ from abc import ABC, abstractmethod
+@@ -1141,6 +1142,23 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
+             self.histogram_inter_token_latency[engine_idx].observe(itl)
+
+         for finished_request in iteration_stats.finished_requests:
++            logger.info(
++                "[ONLINE_REQUEST_METRICS] %s",
++                json.dumps(
++                    {
++                        "request_id": finished_request.request_id,
++                        "e2e_seconds": finished_request.e2e_latency,
++                        "queue_seconds": finished_request.queued_time,
++                        "prefill_seconds": finished_request.prefill_time,
++                        "inference_seconds": finished_request.inference_time,
++                        "decode_seconds": finished_request.decode_time,
++                        "prompt_tokens": finished_request.num_prompt_tokens,
++                        "generation_tokens": finished_request.num_generation_tokens,
++                        "cached_tokens": finished_request.num_cached_tokens,
++                    },
++                    separators=(",", ":"),
++                ),
++            )
+             self.counter_request_success[finished_request.finish_reason][
+                 engine_idx
+             ].inc()
+diff --git a/vllm/v1/metrics/stats.py b/vllm/v1/metrics/stats.py
+index 4a1e8b6f3..769ab5ee0 100644
+--- a/vllm/v1/metrics/stats.py
++++ b/vllm/v1/metrics/stats.py
+@@ -223,6 +223,7 @@ class RequestStateStats:
+ class FinishedRequestStats:
+     """Stats associated with a finished request."""
+
++    request_id: str
+     finish_reason: "FinishReason"
+     e2e_latency: float = 0.0
+     num_prompt_tokens: int = 0
+@@ -409,6 +410,7 @@ class IterationStats:
+
+     def update_from_finished_request(
+         self,
++        request_id: str,
+         finish_reason: "FinishReason",
+         num_prompt_tokens: int,
+         max_tokens_param: int | None,
+@@ -440,6 +442,7 @@ class IterationStats:
+         )
+
+         finished_req = FinishedRequestStats(
++            request_id=request_id,
+             finish_reason=finish_reason,
+             e2e_latency=e2e_latency,
+             num_prompt_tokens=num_prompt_tokens,

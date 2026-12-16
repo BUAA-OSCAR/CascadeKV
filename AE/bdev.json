@@ -1,0 +1,55 @@
+{
+  "subsystems": [
+    {
+      "subsystem": "bdev",
+      "config": [
+        {
+          "method": "bdev_nvme_attach_controller",
+          "params": {
+            "name": "Nvme0",
+            "trtype": "PCIe",
+            "traddr": "YOUR_NVME_BDF_0"
+          }
+        },
+        {
+          "method": "bdev_nvme_attach_controller",
+          "params": {
+            "name": "Nvme1",
+            "trtype": "PCIe",
+            "traddr": "YOUR_NVME_BDF_1"
+          }
+        },
+        {
+          "method": "bdev_nvme_attach_controller",
+          "params": {
+            "name": "Nvme2",
+            "trtype": "PCIe",
+            "traddr": "YOUR_NVME_BDF_2"
+          }
+        },
+        {
+          "method": "bdev_nvme_attach_controller",
+          "params": {
+            "name": "Nvme3",
+            "trtype": "PCIe",
+            "traddr": "YOUR_NVME_BDF_3"
+          }
+        },
+        {
+          "method": "bdev_raid_create",
+          "params": {
+            "name": "Raid0",
+            "raid_level": "0",
+            "strip_size_kb": 128,
+            "base_bdevs": [
+              "Nvme0n1",
+              "Nvme1n1",
+              "Nvme2n1",
+              "Nvme3n1"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

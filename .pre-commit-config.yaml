@@ -1,0 +1,71 @@
+minimum_pre_commit_version: "4.0.0"
+exclude: ^spdk/
+repos:
+  - repo: local
+    hooks:
+      - &basic
+        id: check-merge-conflict
+        name: Check for merge markers
+        entry: check-merge-conflict --assume-in-merge
+        language: python
+        additional_dependencies: [pre-commit-hooks==6.0.0]
+        types: [text]
+        exclude: \.(patch|symvers)$
+      - <<: *basic
+        id: check-json
+        name: Validate JSON
+        entry: check-json
+        types: [json]
+      - <<: *basic
+        id: check-yaml
+        name: Validate YAML
+        entry: check-yaml
+        types: [yaml]
+      - <<: *basic
+        id: check-toml
+        name: Validate TOML
+        entry: check-toml
+        types: [toml]
+      - <<: *basic
+        id: end-of-file-fixer
+        name: Normalize final newlines
+        entry: end-of-file-fixer
+      - <<: *basic
+        id: trailing-whitespace
+        name: Trim trailing whitespace
+        entry: trailing-whitespace-fixer --markdown-linebreak-ext=md
+      - &ruff
+        id: ruff-check
+        name: Lint Python
+        entry: ruff check
+        language: python
+        additional_dependencies: [ruff==0.13.3]
+        types: [python]
+      - <<: *ruff
+        id: ruff-format
+        name: Format Python
+        entry: ruff format
+      - id: clang-format
+        name: Format C, C++ and CUDA
+        entry: clang-format -i --style=file
+        language: python
+        additional_dependencies: [clang-format==19.1.7]
+        files: \.(c|cc|cpp|cu|cuh|h|hpp)$
+      - id: shfmt
+        name: Format Bash
+        entry: shfmt -w -i 2 -ci
+        language: python
+        additional_dependencies: [shfmt-py==3.13.0.3]
+        files: \.sh$
+      - id: shellcheck
+        name: Lint Bash
+        entry: shellcheck -S warning
+        language: python
+        additional_dependencies: [shellcheck-py==0.11.0.1]
+        files: \.sh$
+      - id: patch-syntax
+        name: Validate patch syntax
+        entry: git apply --numstat
+        language: system
+        files: \.patch$
+        require_serial: true

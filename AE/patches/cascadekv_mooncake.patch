@@ -1,0 +1,297 @@
+diff --git a/mooncake-integration/store/store_py.cpp b/mooncake-integration/store/store_py.cpp
+index 1d35fd4..ccc3bad 100644
+--- a/mooncake-integration/store/store_py.cpp
++++ b/mooncake-integration/store/store_py.cpp
+@@ -869,6 +869,75 @@ class MooncakeStorePyWrapper {
+         return results;
+     }
+
++    // Benchmark-oriented raw object path.  Unlike
++    // batch_get_tensor_into_cuda(), this does not issue a small metadata-prefix
++    // read before the payload transfer.  That makes it possible to benchmark
++    // an O_DIRECT backend with page-aligned raw objects while retaining the
++    // same dummy-client CUDA IPC restore path used by the tensor API.
++    std::vector<int64_t> batch_get_raw_into_cuda(
++        const std::vector<std::string> &keys, pybind11::list tensors_list,
++        size_t source_offset = 0) {
++        std::vector<int64_t> results(keys.size(),
++                                     to_py_ret(ErrorCode::INVALID_PARAMS));
++        const std::string context = "batch_get_raw_into_cuda";
++        if (!is_client_initialized()) {
++            LOG(ERROR) << "Client is not initialized";
++            return results;
++        }
++        if (keys.size() != tensors_list.size()) {
++            LOG(ERROR) << context << ": keys and tensors size mismatch";
++            return results;
++        }
++        if (!use_dummy_client_) {
++            LOG(ERROR) << context
++                       << ": CUDA IPC raw read requires a dummy client";
++            return results;
++        }
++
++        std::vector<CudaIpcReadRequest> read_requests;
++        std::vector<size_t> original_indices;
++        read_requests.reserve(keys.size());
++        original_indices.reserve(keys.size());
++        for (size_t i = 0; i < keys.size(); ++i) {
++            PyTensorInfo target = extract_tensor_destination_info(
++                tensors_list[i].cast<py::object>(), keys[i]);
++            if (!target.valid()) continue;
++            if (target.tensor_size == 0) {
++                results[i] = 0;
++                continue;
++            }
++            auto dst_buffer = mooncake::device::ExportCudaIpcBuffer(
++                reinterpret_cast<void *>(target.data_ptr), target.tensor_size);
++            if (!dst_buffer) {
++                LOG(ERROR) << context
++                           << ": destination tensor is not CUDA IPC exportable "
++                           << "for key " << keys[i];
++                continue;
++            }
++            read_requests.push_back(CudaIpcReadRequest{
++                .key = keys[i],
++                .destination = *dst_buffer,
++                .source_offset = source_offset,
++                .size = target.tensor_size,
++            });
++            original_indices.push_back(i);
++        }
++
++        if (!read_requests.empty()) {
++            std::vector<int64_t> op_results;
++            {
++                py::gil_scoped_release release_gil;
++                auto dummy_client =
++                    std::static_pointer_cast<DummyClient>(store_);
++                op_results =
++                    dummy_client->batch_get_into_cuda_ipc(read_requests);
++            }
++            apply_indexed_results(context.c_str(), op_results, original_indices,
++                                  results);
++        }
++        return results;
++    }
++
+     pybind11::object get_tensor_with_tp_into(const std::string &key,
+                                              uintptr_t buffer_ptr, size_t size,
+                                              int tp_rank = 0, int tp_size = 1,
+@@ -2505,6 +2574,12 @@ PYBIND11_MODULE(store, m) {
+              &MooncakeStorePyWrapper::batch_get_tensor_into_cuda,
+              py::arg("keys"), py::arg("tensors_list"),
+              "Get tensor payloads into pre-allocated CUDA tensors")
++        .def("batch_get_raw_into_cuda",
++             &MooncakeStorePyWrapper::batch_get_raw_into_cuda,
++             py::arg("keys"), py::arg("tensors_list"),
++             py::arg("source_offset") = 0,
++             "Get raw object bytes into pre-allocated CUDA tensors without "
++             "a tensor metadata-prefix read")
+         .def(
+             "get_tensor_with_tp_into",
+             &MooncakeStorePyWrapper::get_tensor_with_tp_into, py::arg("key"),
+diff --git a/mooncake-store/src/file_storage.cpp b/mooncake-store/src/file_storage.cpp
+index e83277b..5fae79b 100644
+--- a/mooncake-store/src/file_storage.cpp
++++ b/mooncake-store/src/file_storage.cpp
+@@ -105,9 +105,22 @@ FileStorage::FileStorage(const FileStorageConfig& config,
+         if (aligned_allocator) {
+             void* base_ptr = aligned_allocator->get_base_pointer();
+             size_t size = aligned_allocator->get_total_size();
+-            if (UringFile::register_global_buffer(base_ptr, size)) {
++            // Linux 5.15 rejects a fixed-buffer table that pins more than
++            // 2^18 base pages (1 GiB with 4 KiB pages) with EFAULT.  The
++            // offload arena may be much larger than that, so register the
++            // kernel-supported prefix and let the remaining arena use normal
++            // io_uring buffers.
++            constexpr size_t kLegacyKernelMaxRegisteredBytes = size_t{1} << 30;
++            size_t register_size =
++                std::min(size, kLegacyKernelMaxRegisteredBytes);
++            if (register_size != size) {
++                LOG(INFO) << "Capping io_uring fixed-buffer registration from "
++                          << size << " to " << register_size << " bytes";
++            }
++            if (UringFile::register_global_buffer(base_ptr, register_size)) {
+                 LOG(INFO) << "Successfully registered buffer with UringFile: "
+-                          << "base=" << base_ptr << ", size=" << size;
++                          << "base=" << base_ptr
++                          << ", size=" << register_size;
+             } else {
+                 LOG(WARNING) << "Failed to register buffer with UringFile";
+             }
+diff --git a/mooncake-store/src/real_client.cpp b/mooncake-store/src/real_client.cpp
+index 565e74e..228a5f2 100644
+--- a/mooncake-store/src/real_client.cpp
++++ b/mooncake-store/src/real_client.cpp
+@@ -6924,10 +6924,71 @@ RealClient::batch_get_into_offload_object_internal(
+         }
+         response->pointers[0] += read_range->source_offset;
+     }
+-    auto result = client_->BatchGetOffloadObject(
+-        response->transfer_engine_addr, keys, response->pointers, objects,
+-        local_batch ? OffloadBufferAccess::kLocalAddress
++    // A standalone real-client can receive an offload request for its own
++    // local SSD.  In that case the returned staging pointers belong to this
++    // process, so routing the copy through the TCP Transfer Engine is both
++    // unnecessary and much slower than the existing local memcpy path.
++    const bool local_staging =
++        !local_batch && target_rpc_service_addr == local_rpc_addr &&
++        client_->CanUseLocalMemcpy(response->transfer_engine_addr);
++    const char* host_copy_env =
++        std::getenv("MOONCAKE_OFFLOAD_LOCAL_HOST_COPY");
++    const bool use_host_copy =
++        local_staging && host_copy_env && std::string_view(host_copy_env) == "1";
++    auto result = [&]() -> tl::expected<void, ErrorCode> {
++        if (!use_host_copy) {
++            return client_->BatchGetOffloadObject(
++                response->transfer_engine_addr, keys, response->pointers,
++                objects,
++                (local_batch || local_staging)
++                    ? OffloadBufferAccess::kLocalAddress
+                     : OffloadBufferAccess::kTransferEngine);
++        }
++
++        // SGLang HiCache destinations are POSIX shared-memory host buffers.
++        // This explicit opt-in avoids two CUDA pointer-attribute probes per
++        // small slice in the generic memcpy worker, while retaining the same
++        // staging-buffer lifetime guarded by release_guard above.
++        struct HostCopyRange {
++            void* dst;
++            const void* src;
++            size_t size;
++        };
++        std::vector<HostCopyRange> ranges;
++        for (size_t i = 0; i < keys.size(); ++i) {
++            auto object_it = objects.find(keys[i]);
++            if (object_it == objects.end()) {
++                return tl::make_unexpected(ErrorCode::INVALID_KEY);
++            }
++            size_t offset = 0;
++            for (const auto& slice : object_it->second) {
++                if (slice.size == 0) continue;
++                ranges.push_back(HostCopyRange{
++                    slice.ptr,
++                    reinterpret_cast<const void*>(response->pointers[i] +
++                                                  offset),
++                    slice.size});
++                offset += slice.size;
++            }
++        }
++        constexpr size_t kHostCopyWorkers = 8;
++        std::atomic<size_t> next_range{0};
++        std::vector<std::thread> workers;
++        workers.reserve(std::min(kHostCopyWorkers, ranges.size()));
++        for (size_t worker = 0;
++             worker < std::min(kHostCopyWorkers, ranges.size()); ++worker) {
++            workers.emplace_back([&] {
++                while (true) {
++                    size_t index = next_range.fetch_add(1);
++                    if (index >= ranges.size()) break;
++                    const auto& range = ranges[index];
++                    std::memcpy(range.dst, range.src, range.size);
++                }
++            });
++        }
++        for (auto& worker : workers) worker.join();
++        return {};
++    }();
+     auto end_time = std::chrono::steady_clock::now();
+     auto elapsed_time = static_cast<uint64_t>(
+         std::chrono::duration_cast<std::chrono::milliseconds>(end_time -
+diff --git a/mooncake-store/src/uring_file.cpp b/mooncake-store/src/uring_file.cpp
+index 3a47f0a..1eddccd 100644
+--- a/mooncake-store/src/uring_file.cpp
++++ b/mooncake-store/src/uring_file.cpp
+@@ -5,6 +5,7 @@
+ #include <cerrno>
+ #include <chrono>
+ #include <climits>
++#include <cstdlib>
+ #include <cstring>
+ #include <string>
+ #include <sys/mman.h>
+@@ -21,6 +22,41 @@
+
+ namespace mooncake {
+
++namespace {
++
++bool uring_read_metrics_enabled() {
++    static const bool enabled = [] {
++        const char* value = std::getenv("MOONCAKE_URING_READ_METRICS");
++        return value != nullptr && std::strcmp(value, "0") != 0 &&
++               std::strcmp(value, "false") != 0 &&
++               std::strcmp(value, "False") != 0;
++    }();
++    return enabled;
++}
++
++int64_t monotonic_time_ns() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(
++               std::chrono::steady_clock::now().time_since_epoch())
++        .count();
++}
++
++void log_uring_read_metric(size_t bytes, int64_t start_ns, int64_t end_ns,
++                           const char* operation, bool fixed_buffer) {
++    if (!uring_read_metrics_enabled() || bytes == 0 || end_ns <= start_ns) {
++        return;
++    }
++    LOG(INFO) << "[MOONCAKE_URING_READ_METRICS] {\"bytes\":" << bytes
++              << ",\"start_ns\":" << start_ns << ",\"end_ns\":" << end_ns
++              << ",\"seconds\":"
++              << static_cast<double>(end_ns - start_ns) / 1'000'000'000.0
++              << ",\"operation\":\"" << operation
++              << "\",\"fixed_buffer\":"
++              << (fixed_buffer ? "true" : "false")
++              << ",\"buffer_allocation_included\":false}";
++}
++
++}  // namespace
++
+ // ============================================================================
+ // GlobalBufInfo — process-wide buffer registration state.
+ //
+@@ -182,8 +218,24 @@ class SharedUringRing {
+                 sqe->user_data = op | static_cast<uint64_t>(i + 1);
+             }
+
++            // Start after descriptor/SQE preparation and after the lazy fixed
++            // buffer registration above. The interval therefore covers only
++            // submission through CQE completion (SSD -> CPU memory), not
++            // staging-buffer allocation or registration.
++            const int64_t read_start_ns = monotonic_time_ns();
+             auto res = collect_batch(batch, op, descs + idx);
++            const int64_t read_end_ns = monotonic_time_ns();
+             if (!res) return res;
++            size_t completed_bytes = 0;
++            bool all_fixed = buf_registered_;
++            for (int i = 0; i < batch; ++i) {
++                completed_bytes += descs[idx + i].bytes_read;
++                all_fixed =
++                    all_fixed && in_registered_buf(descs[idx + i].buf,
++                                                   descs[idx + i].len);
++            }
++            log_uring_read_metric(completed_bytes, read_start_ns, read_end_ns,
++                                  "batch_read", all_fixed);
+             idx += batch;
+             remaining -= batch;
+         }
+@@ -486,8 +538,16 @@ class SharedUringRing {
+                 if (remaining == 0) break;
+             }
+
++            const int64_t read_start_ns =
++                is_write ? int64_t{0} : monotonic_time_ns();
+             auto res = collect(static_cast<int>(n), op);
++            const int64_t read_end_ns =
++                is_write ? int64_t{0} : monotonic_time_ns();
+             if (!res) return res;
++            if (!is_write) {
++                log_uring_read_metric(res.value(), read_start_ns, read_end_ns,
++                                      "read", fix_buf);
++            }
+             total += res.value();
+             if (!is_write && res.value() == 0) break;  // read EOF
+             if (is_write && res.value() == 0) {

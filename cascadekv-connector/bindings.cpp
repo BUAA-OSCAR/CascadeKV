@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+
+#include <cstring>
+#include <type_traits>
+
+#include "worker.h"
+
+namespace py = pybind11;
+using namespace cascadekv;
+namespace {
+// Plans travel inside vLLM's local scheduler/worker messages, never on disk.
+static_assert(std::is_trivially_copyable_v<Op> && sizeof(Op) == 104);
+py::bytes pack(const std::vector<Op>& ops) {
+  if (ops.empty()) return py::bytes("");
+  return py::bytes(reinterpret_cast<const char*>(ops.data()),
+                   ops.size() * sizeof(Op));
+}
+std::vector<Op> unpack(const py::bytes& packed) {
+  auto bytes = py::len(packed);
+  if (bytes % sizeof(Op)) throw std::invalid_argument("truncated restore plan");
+  std::vector<Op> ops(bytes / sizeof(Op));
+  if (bytes) std::memcpy(ops.data(), PyBytes_AS_STRING(packed.ptr()), bytes);
+  return ops;
+}
+}  // namespace
+
+PYBIND11_MODULE(_cascadekv, m) {
+  m.attr("OP_BYTES") = sizeof(Op);
+  m.attr("BLOCK_TOKENS") = kBlock;
+  py::enum_<Stage>(m, "Stage")
+      .value("base", Stage::Base)
+      .value("cc", Stage::CC)
+      .value("cc_scheduler", Stage::Scheduler)
+      .value("full", Stage::Full);
+  py::class_<Index>(m, "Index")
+      .def(py::init<std::string, int, int, int, bool, bool, std::string,
+                    std::string, std::string>(),
+           py::arg("directory"), py::arg("capacity"), py::arg("ranks"),
+           py::arg("page"), py::arg("async_restore"), py::arg("grouped"),
+           py::arg("profile"), py::arg("metadata_socket"),
+           py::arg("fingerprint"), py::call_guard<py::gil_scoped_release>())
+      .def("lookup", &Index::lookup)
+      .def("allocate", &Index::allocate)
+      .def("extend", &Index::extend)
+      .def("advance", &Index::advance)
+      .def("drop", &Index::drop)
+      .def_property_readonly("evictions", &Index::evictions)
+      .def("plan", [](Index& self) {
+        auto p = self.finish_step();
+        return py::make_tuple(pack(p.reads), pack(p.writes),
+                              std::move(p.groups));
+      });
+  py::class_<Worker>(m, "Worker")
+      .def(py::init([](std::string directory, std::string profile, int rank,
+                       int ranks, int device, int page, int layers, int width,
+                       int blocks, int capacity, int staging_gib, Stage stage,
+                       std::vector<uint64_t> pools, bool async,
+                       std::string metadata_socket, std::string fingerprint) {
+        if (staging_gib < 1 || staging_gib > 1024)
+          throw std::invalid_argument("invalid staging GiB");
+        py::gil_scoped_release release;
+        return std::make_unique<Worker>(
+            Geometry{rank, ranks, device, page, layers, width, blocks, capacity,
+                     uint64_t(staging_gib) << 30, stage, profile, directory,
+                     pools, async, metadata_socket, fingerprint});
+      }))
+      .def("restore",
+           [](Worker& w, py::bytes plan) {
+             auto ops = unpack(plan);
+             py::gil_scoped_release release;
+             w.restore(ops);
+           })
+      .def("submit",
+           [](Worker& w, py::bytes plan, const std::vector<ReadGroup>& groups) {
+             auto ops = unpack(plan);
+             py::gil_scoped_release release;
+             w.submit(std::move(ops), groups);
+           })
+      .def("finished", &Worker::finished)
+      .def("save",
+           [](Worker& w, py::bytes plan, uint64_t stream) {
+             auto ops = unpack(plan);
+             py::gil_scoped_release release;
+             w.save(ops, stream);
+           })
+      .def("flush", &Worker::flush, py::call_guard<py::gil_scoped_release>());
+}

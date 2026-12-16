@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "wire.h"
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include "ckv/profile.h"
+
+#include <sys/socket.h>
+#include <unistd.h>
+#include <system_error>
+#include <array>
+namespace ckv {
+
+namespace {
+// After the registration reply, each worker receives
+// one descriptor per packet, first the shared table, then the completion socket.
+struct Descriptor {
+  char byte = 0;
+  iovec data{&byte, 1};
+  alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
+  msghdr msg{};
+  Descriptor() {
+    msg.msg_iov = &data;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+  }
+  int receive(int socket) {
+    if (recvmsg(socket, &msg, MSG_CMSG_CLOEXEC) != 1)
+      throw std::runtime_error("missing metadata descriptor");
+    auto* h = CMSG_FIRSTHDR(&msg);
+    if (!h || h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS ||
+        h->cmsg_len != CMSG_LEN(sizeof(int)))
+      throw std::runtime_error("invalid metadata descriptor");
+    int fd;
+    std::memcpy(&fd, CMSG_DATA(h), sizeof(fd));
+    return fd;
+  }
+  bool send(int socket, int fd) {
+    auto* h = CMSG_FIRSTHDR(&msg);
+    h->cmsg_level = SOL_SOCKET;
+    h->cmsg_type = SCM_RIGHTS;
+    h->cmsg_len = CMSG_LEN(sizeof(fd));
+    std::memcpy(CMSG_DATA(h), &fd, sizeof(fd));
+    return sendmsg(socket, &msg, MSG_NOSIGNAL) == 1;
+  }
+};
+}  // namespace
+int SharedTable::share(int socket) const {
+  int ends[2];
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ends)) return -1;
+  bool ok =
+      Descriptor{}.send(socket, fd_) && Descriptor{}.send(socket, ends[1]);
+  close(ends[1]);
+  if (ok) return ends[0];
+  close(ends[0]);
+  return -1;
+}
+SharedTable::SharedTable(uint32_t windows, uint32_t shards, uint32_t capacity,
+                         int socket)
+    : windows_(windows), shards_(shards), capacity_(capacity) {
+  bytes_ = sizeof(uint64_t) *
+           (size_t(windows) * shards + size_t(capacity) * (1 + shards));
+  const auto bytes = bytes_;
+  fd_ = socket < 0 ? memfd_create("ckv-stages", MFD_CLOEXEC)
+                   : Descriptor{}.receive(socket);
+  if (fd_ < 0)
+    throw std::system_error(errno, std::generic_category(),
+                            "create staging table");
+  struct stat st{};
+  if ((socket < 0 && ftruncate(fd_, bytes)) || fstat(fd_, &st) ||
+      st.st_size != static_cast<off_t>(bytes)) {
+    close(fd_);
+    throw std::runtime_error("inconsistent staging table size");
+  }
+  cells_ = static_cast<uint64_t*>(
+      mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0));
+  if (cells_ == MAP_FAILED) {
+    auto error = errno;
+    close(fd_);
+    throw std::system_error(error, std::generic_category(),
+                            "map staging table");
+  }
+}
+SharedTable::~SharedTable() {
+  munmap(cells_, bytes_);
+  close(fd_);
+}
+static_assert(__atomic_always_lock_free(sizeof(uint64_t), nullptr));
+// Publication precedes the reserve reply. A writer or a read lease pins
+// the entire mapping until completion, including every chunk in the plan.
+void SharedTable::map(uint32_t slot, uint64_t generation,
+                      const std::vector<uint64_t>& extents) {
+  if (slot >= capacity_ || !generation || extents.size() != shards_)
+    throw std::logic_error("invalid storage mapping");
+  auto row = mapping(slot);
+  std::copy(extents.begin(), extents.end(), row + 1);
+  __atomic_store_n(row, generation, __ATOMIC_RELEASE);
+}
+void SharedTable::unmap(uint32_t slot) {
+  __atomic_store_n(mapping(slot), 0, __ATOMIC_RELEASE);
+}
+void SharedTable::copy(uint32_t slot, std::vector<uint64_t>& extents) const {
+  auto row = mapping(slot);
+  extents.assign(row + 1, row + shards_ + 1);
+}
+uint64_t SharedTable::resolve(uint32_t slot, uint64_t generation,
+                              int rank) const {
+  if (slot >= capacity_ || rank < 0 ||
+      (shards_ > 1 && unsigned(rank) >= shards_) || !generation)
+    throw std::out_of_range("invalid storage lookup");
+  auto row = mapping(slot);
+  if (__atomic_load_n(row, __ATOMIC_ACQUIRE) != generation)
+    throw std::runtime_error("stale storage mapping");
+  return row[1 + (shards_ == 1 ? 0 : rank)];
+}
+uint64_t Metadata::extent(uint32_t slot, uint64_t generation) const {
+  if (!publication_) throw std::logic_error("only workers resolve extents");
+  return publication_->resolve(slot, generation, rank_);
+}
+void SharedTable::stage(int rank, uint32_t window, uint64_t version) {
+  if (rank < 0 || rank >= int(shards_) || !window || window > windows_ ||
+      !version)
+    throw std::out_of_range("invalid staging publication");
+  __atomic_store_n(cells_ + size_t(rank) * windows_ + window - 1, version,
+                   __ATOMIC_RELEASE);
+}
+bool SharedTable::staged(uint32_t window, uint64_t version) const {
+  for (int i = 0; i < int(shards_); ++i)
+    if (__atomic_load_n(cells_ + size_t(i) * windows_ + window - 1,
+                        __ATOMIC_ACQUIRE) != version)
+      return false;
+  return true;
+}
+void Metadata::publish(uint32_t stage, uint64_t version) {
+  if (!publication_) throw std::logic_error("no staging publication table");
+  publication_->stage(rank_, stage, version);
+}
+Metadata::Metadata(const std::string& socket_path, const std::string& profile,
+                   const std::string& engine, const std::string& fingerprint,
+                   int rank, int ranks, int capacity, bool pipeline)
+    : rank_(rank) {
+  auto cfg = Profile::load(profile.c_str());
+  if (ranks != int(cfg.ranks) || capacity != int(cfg.capacity) || rank < -1 ||
+      rank >= ranks)
+    throw std::invalid_argument("inconsistent metadata layout");
+  auto addr = address(socket_path);
+  fd_ = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  if (fd_ < 0)
+    throw std::system_error(errno, std::generic_category(), "metadata socket");
+  try {
+    timeval limit{5, 0};
+    if (setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) ||
+        setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof(limit)) ||
+        connect(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)))
+      throw std::system_error(errno, std::generic_category(),
+                              "connect metadata");
+    ucred cred{};
+    socklen_t len = sizeof(cred);
+    if (getsockopt(fd_, SOL_SOCKET, SO_PEERCRED, &cred, &len) ||
+        cred.uid != geteuid())
+      throw std::runtime_error("untrusted metadata socket");
+    auto piece = pipeline ? cfg.chunk_bytes() : cfg.block_bytes;
+    auto join = call(Join, pack({engine, fingerprint, std::to_string(rank),
+                                 std::to_string(piece), protocol}) +
+                               cfg.identity());
+    pool_ = "shared-" + std::to_string(join.at(0).generation);
+    if (rank >= 0) {
+      publication_ = std::make_unique<SharedTable>(join[0].stage, cfg.shards(),
+                                                   cfg.capacity, fd_);
+      completions_ = Descriptor{}.receive(fd_);
+      if (setsockopt(completions_, SOL_SOCKET, SO_RCVTIMEO, &limit,
+                     sizeof(limit)) ||
+          setsockopt(completions_, SOL_SOCKET, SO_SNDTIMEO, &limit,
+                     sizeof(limit)))
+        throw std::system_error(errno, std::generic_category(),
+                                "completion socket");
+    }
+  } catch (...) {
+    if (completions_ >= 0) close(completions_);
+    close(fd_);
+    throw;
+  }
+}
+Metadata::~Metadata() {
+  if (completions_ >= 0) close(completions_);
+  close(fd_);
+}
+std::vector<Ticket> Metadata::call(uint32_t op, const std::string& payload) {
+  std::lock_guard lock(mutex_);
+  std::string packet(1, static_cast<char>(op));
+  packet += payload;
+  if (send(fd_, packet.data(), packet.size(), MSG_NOSIGNAL) !=
+      ssize_t(packet.size()))
+    throw std::runtime_error("metadata send failed");
+  std::array<char, 1 + sizeof(Ticket) * max_keys> reply;
+  auto n = recv(fd_, reply.data(), reply.size(), MSG_TRUNC);
+  if (n <= 0 || n > ssize_t(reply.size()))
+    throw std::runtime_error("metadata service disconnected");
+  if (reply[0]) throw std::runtime_error(std::string(reply.data() + 1, n - 1));
+  return decode({reply.data() + 1, size_t(n - 1)});
+}
+std::vector<Ticket> Metadata::acquire(const std::vector<std::string>& keys) {
+  return keys.empty() ? std::vector<Ticket>{} : call(Lookup, pack(keys));
+}
+std::vector<Ticket> Metadata::reserve(const std::vector<std::string>& keys) {
+  return keys.empty() ? std::vector<Ticket>{} : call(Reserve, pack(keys));
+}
+uint64_t Metadata::evictions() {
+  return call(Evictions, {}).at(0).generation;
+}
+void Metadata::commit(Ticket t) {
+  call(Commit, encode({t}));
+}
+void Metadata::read_done(const std::vector<Ticket>& tickets) {
+  notify(ReadDone, tickets);
+}
+void Metadata::buffer_done(const std::vector<Ticket>& tickets) {
+  notify(Release, tickets);
+}
+void Metadata::notify(char op, const std::vector<Ticket>& tickets) {
+  if (tickets.empty()) return;
+  // Concurrent senders publish whole packets. No receive or RPC mutex.
+  size_t bytes = tickets.size() * sizeof(Ticket);
+  iovec data[] = {{&op, 1}, {const_cast<Ticket*>(tickets.data()), bytes}};
+  msghdr msg{};
+  msg.msg_iov = data;
+  msg.msg_iovlen = 2;
+  if (tickets.size() > max_keys ||
+      sendmsg(completions_, &msg, MSG_NOSIGNAL) != ssize_t(1 + bytes))
+    throw std::runtime_error("cannot send read completions");
+}
+void Metadata::flush() {
+  // Multiple senders, but only a flush can consume a reply.
+  std::lock_guard lock(mutex_);
+  char op = Flush, reply;
+  if (send(completions_, &op, 1, MSG_NOSIGNAL) != 1 ||
+      recv(completions_, &reply, 1, MSG_TRUNC) != 1 || reply != op)
+    throw std::runtime_error("metadata completion fence failed");
+}
+void Metadata::release(const std::vector<Ticket>& t) {
+  if (!t.empty()) call(Release, encode(t));
+}
+void Metadata::cancel(const std::vector<Ticket>& t) {
+  if (!t.empty()) call(Cancel, encode(t));
+}
+}  // namespace ckv

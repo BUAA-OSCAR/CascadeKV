@@ -1,0 +1,26 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "pybind11>=2.12"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "cascadekv"
+version = "0.1.0"
+description = "Native SPDK-backed KVCache connector for vLLM"
+readme = "README.md"
+license = {file = "LICENSE"}
+requires-python = ">=3.10"
+
+[project.urls]
+Repository = "https://github.com/BUAA-OSCAR/CascadeKV"
+Issues = "https://github.com/BUAA-OSCAR/CascadeKV/issues"
+
+[project.optional-dependencies]
+vllm = ["vllm==0.18.0"]
+
+[tool.scikit-build]
+wheel.packages = ["cascadekv-connector/cascadekv"]
+cmake.version = ">=3.22"
+
+[tool.scikit-build.cmake.define]
+CASCADEKV_VLLM = "ON"
+BUILD_TESTING = "OFF"

@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "snapshot.h"
+
+#include <cstring>
+#include <stdexcept>
+#include <fstream>
+#include <unistd.h>
+
+using namespace ckv;
+namespace {
+void check(bool ok) {
+  if (!ok) throw std::runtime_error("snapshot check failed");
+}
+template <class Fn>
+void reject(Fn fn) {
+  try {
+    fn();
+  } catch (const std::exception&) {
+    return;
+  }
+  throw std::runtime_error("unexpected snapshot success");
+}
+constexpr uint32_t capacity = 1024;
+struct Disk : SnapshotDevice {
+  uint64_t persistent_id(uint64_t ref) const override {
+    return (1ull << 32) + ref;
+  }
+  uint64_t runtime_id(uint64_t id) const override {
+    check(id > (1ull << 32));
+    return id - (1ull << 32);
+  }
+  std::vector<char> data = std::vector<char>(Snapshot::reserved(capacity, 2));
+  int fail = -1;
+  void transfer(bool write, uint64_t offset, void* p, size_t n) override {
+    check(offset % 4096 == 0 && n % 4096 == 0 && offset + n <= data.size());
+    if (!write) {
+      std::memcpy(p, data.data() + offset, n);
+      return;
+    }
+    if (fail == 0) {
+      // Simulate a torn record or a partially persisted commit page.
+      std::memcpy(data.data() + offset, p, 13);
+      fail = -1;
+      throw std::runtime_error("simulated power loss");
+    }
+    --fail;
+    std::memcpy(data.data() + offset, p, n);
+  }
+};
+void config() {
+  std::string path = "/tmp/ckv-profile-" + std::to_string(getpid()) + ".json";
+  auto profile = [&](const char* extra) {
+    std::ofstream(path)
+        << R"({"devices":["ffff:ff:1f.7"],"cores":[1],"ranks":1,"capacity":8,"shm_id":2,"block_bytes":4096,"offset_mib":4,"allow_raw_nvme":true,"replicated_mla":false,"read_priority":true,)"
+        << extra << "}";
+    return Profile::load(path.c_str());
+  };
+  auto p = profile(R"("snapshot_core":0)");
+  check(p.snapshot_interval_ms == 5000);
+  auto runtime = p;
+  runtime.shm_id++;
+  runtime.priority = false;
+  check(p.identity() != runtime.identity());
+  check(p.storage_identity() == runtime.storage_identity());
+  runtime.capacity++;
+  check(p.storage_identity() != runtime.storage_identity());
+  check(p.identity() ==
+        profile(R"("snapshot_core":2,"snapshot_interval_ms":50)").identity());
+  reject([&] { profile(R"("snapshot_core":1)"); });
+  reject([&] { profile(R"("snapshot_core":2,"index_path":"/tmp/map")"); });
+  reject([&] { profile(R"("snapshot_core":2,"snapshot_interval_ms":0)"); });
+  reject([&] { profile(R"("snapshot_core":null)"); });
+  reject([&] { profile(R"("snapshot_core":2,"recreate_blobstore":true)"); });
+  reject([&] { profile(R"("snapshot_interval_ms":5000)"); });
+  reject([&] { profile(R"("snapshot_core":2,"index_path":null)"); });
+  unlink(path.c_str());
+}
+}  // namespace
+int main() {
+  config();
+  const std::string key("a\0z", 3);
+  Disk disk;
+  Snapshot db(disk, capacity, 2, "model");
+  check(db.load().empty());
+  db.save({{3, 7, key, {17, 6}}});
+  auto original = disk.data;
+  reject([&] { Snapshot(disk, capacity, 2, "other").load(); });
+  check(original == disk.data);
+  for (int step : {0, 1}) {
+    Disk legacy = disk;
+    Snapshot migrated(legacy, capacity, 2, "new");
+    legacy.fail = step;
+    reject([&] { migrated.load("model"); });
+    check(migrated.load("model").at(0).key == key);
+    check(Snapshot(legacy, capacity, 2, "new").load().at(0).key == key);
+  }
+  std::vector<IndexRow> next;
+  for (uint32_t i = capacity; i > 0; --i)
+    next.push_back({i - 1,
+                    i + 7,
+                    std::to_string(i) + std::string(114, 'z'),
+                    {i, i + capacity}});
+  for (int step = 0; step < 3; ++step) {
+    Disk broken = disk;
+    Snapshot writer(broken, capacity, 2, "model");
+    auto restored = writer.load().at(0);
+    check(restored.key == key &&
+          restored.extents == std::vector<uint64_t>({17, 6}));
+    broken.fail = step;
+    reject([&] { writer.save(next); });
+    auto image = broken.data;
+    reject([&] { writer.save({}); });
+    check(image == broken.data);
+    auto rows = writer.load();
+    if (step < 2)
+      check(rows.size() == 1 && rows[0].key == key && rows[0].slot == 3);
+    else
+      check(rows.size() == capacity && rows.front().version == 8 &&
+            rows.back().key == next.front().key);
+    check(!std::memcmp(broken.data.data(), broken.data.data() + Snapshot::page,
+                       Snapshot::page));
+    writer.save({});
+    check(Snapshot(broken, capacity, 2, "model").load().empty());
+  }
+  db.save(next);
+  disk.data[2 * Snapshot::page + Snapshot::bank_size(capacity, 2)] ^= 1;
+  reject([&] { Snapshot(disk, capacity, 2, "model").load(); });
+  disk.data[0] ^= 1;
+  disk.data[Snapshot::page] ^= 1;
+  reject([&] { Snapshot(disk, capacity, 2, "model").load(); });
+}

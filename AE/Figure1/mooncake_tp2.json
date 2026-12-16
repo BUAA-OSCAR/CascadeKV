@@ -1,0 +1,11 @@
+{
+  "local_hostname": "127.0.0.1",
+  "metadata_server": "P2PHANDSHAKE",
+  "master_server_address": "127.0.0.1:25151",
+  "protocol": "tcp",
+  "device_name": "",
+  "global_segment_size": 0,
+  "check_server": false,
+  "standalone_storage": true,
+  "client_server_address": "127.0.0.1:25152"
+}

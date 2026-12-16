@@ -1,0 +1,286 @@
+"""Shared prefill experiment and report entry points."""
+
+import argparse
+import csv
+import hashlib
+import json
+import math
+import os
+import statistics
+import subprocess
+import sys
+import tempfile
+import urllib.request
+from pathlib import Path
+
+from common import process, read, wait_for, write
+from devices import AE
+from prefill_backends import (
+    BASELINES,
+    MODELS,
+    NATIVE_CASES,
+    STAGES,
+    port_open,
+    snapshot_core,
+    storage,
+)
+from prefill_workloads import online_rows, sharegpt
+
+CASES = {"7-8": BASELINES, "9": STAGES}
+COUNTS = {"vllm": 90, "sharegpt": 17402 + 324}
+
+
+def options(model, backend, connector, env):
+    overrides = {}
+    if model == "qwen3":
+        overrides = dict(
+            rope_scaling=dict(
+                rope_type="yarn", factor=4.0, original_max_position_embeddings=40960
+            ),
+            max_position_embeddings=163840,
+        )
+    return dict(
+        model=str(Path(env["MODEL_ROOT"]).resolve() / MODELS[model][0]),
+        dtype="bfloat16",
+        tensor_parallel_size=2,
+        enforce_eager=True,
+        trust_remote_code=True,
+        gpu_memory_utilization=0.80 if backend == "gds" else 0.90,
+        max_num_seqs=64,
+        max_model_len=100256,
+        enable_prefix_caching=True,
+        async_scheduling=False,
+        hf_overrides=overrides,
+        kv_transfer_config=connector,
+    )
+
+
+def server(options, port):
+    command = [
+        sys.executable,
+        "-m",
+        "vllm.entrypoints.openai.api_server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--served-model-name",
+        "ae",
+        "--default-chat-template-kwargs",
+        '{"enable_thinking":false}',
+    ]
+    for name, value in options.items():
+        flag = name.replace("_", "-")
+        if isinstance(value, bool):
+            command.append(("--" if value else "--no-") + flag)
+        else:
+            command.extend(
+                [
+                    "--" + flag,
+                    json.dumps(value) if isinstance(value, dict) else str(value),
+                ]
+            )
+    return command
+
+
+def measure(root, history, workload, config, env):
+    node = env.get("AE_NUMA_NODE", "0")
+    mask = int(env.get("AE_IO_MASK", "0x3"), 0)
+    # Reserve the same CPU set for all backends.
+    cpu_root = Path(f"/sys/devices/system/node/node{node}")
+    cpus = {int(p.name[3:]) for p in cpu_root.glob("cpu[0-9]*")} & os.sched_getaffinity(
+        0
+    )
+    reserved = {i for i in range(mask.bit_length()) if mask & (1 << i)}
+    reserved.add(snapshot_core(env, mask))
+    if not reserved < cpus:
+        raise ValueError("check AE_NUMA_NODE, AE_IO_MASK and AE_SNAPSHOT_CORE")
+    binding = ",".join(map(str, sorted(cpus - reserved)))
+    prefix = ["numactl", f"--physcpubind={binding}", f"--membind={node}"]
+    if workload == "vllm":
+        command = prefix + [sys.executable, str(AE / "prefill_workloads.py"), str(root)]
+        with (root / "engine.log").open("w") as log:
+            subprocess.run(
+                command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True
+            )
+        return read(root / "offline.json")
+    port = int(env.get("AE_PORT", "18019"))
+    if port_open(port):
+        raise RuntimeError(f"port {port} in use")
+    url = f"http://127.0.0.1:{port}"
+
+    def healthy():
+        try:
+            with urllib.request.urlopen(url + "/health", timeout=3) as resp:
+                return resp.status == 200
+        except OSError:
+            return False
+
+    log = root / "server.log"
+    with process(prefix + server(config, port), log, env) as proc:
+        wait_for(proc, healthy, 1200)
+        prompts = sharegpt(
+            url + "/v1/chat/completions",
+            config["model"],
+            Path(env["SHAREGPT"]),
+            history,
+        )
+    return online_rows(log, prompts)
+
+
+def summarize(rows, workload):
+    keys = [(r["request_id"], r["sha256"]) for r in rows]
+    values = [r["prefill_ms"] for r in rows]
+    ttft = [r["ttft_ms"] for r in rows if "ttft_ms" in r]
+    if ttft and (
+        len(ttft) != len(rows)
+        or any(not math.isfinite(t) or t < ms for t, ms in zip(ttft, values))
+    ):
+        raise ValueError("invalid or incomplete TTFT results")
+    if (
+        len(rows) != COUNTS[workload]
+        or len({k for k, _ in keys}) != len(rows)
+        or not all(math.isfinite(x) and x > 0 for x in values)
+    ):
+        raise ValueError("invalid or incomplete prefill results")
+    return dict(
+        requests=len(rows),
+        inputs=hashlib.sha256(json.dumps(keys).encode()).hexdigest(),
+        prefill_ms=statistics.mean(values),
+        ttft_ms=statistics.mean(ttft) if ttft else None,
+    )
+
+
+def report(parent, figure, model, workload):
+    means = {}
+    reference = None
+    ttft = {}
+    for case in CASES[figure]:
+        root = parent / case
+        result = read(root / "requests.json")
+        if figure == "9":
+            # Older runs used the same directory names with async restores.
+            config = read(root / "engine.json")
+            extra = config["kv_transfer_config"]["kv_connector_extra_config"]
+            if (
+                config.get("async_scheduling") is not False
+                or extra.get("async_restore") is not False
+                or extra.get("stage") != case
+            ):
+                raise ValueError(f"expected a synchronous Figure 9 run for {case}")
+        if (result["model"], result["workload"], result["case"]) != (
+            model,
+            workload,
+            case,
+        ):
+            raise ValueError(f"wrong experiment for {case}")
+        summary = summarize(result["rows"], workload)
+        signature = (result["weights"], summary["inputs"])
+        if reference is not None and reference != signature:
+            raise ValueError(f"different model or input tokens for {case}")
+        reference = signature
+        means[case] = summary["prefill_ms"]
+        if summary["ttft_ms"] is not None:
+            ttft[case] = summary["ttft_ms"]
+    rows = []
+    prev = None
+    for name, ms in means.items():
+        row = dict(case=name, requests=COUNTS[workload], prefill_ms=round(ms, 4))
+        if figure == "9":
+            row["vs_base_pct"] = round(100 * (1 - ms / means["base"]), 3)
+            row["vs_previous_pct"] = (
+                round(100 * (1 - ms / prev), 3) if prev is not None else ""
+            )
+        else:
+            row["cascadekv_gain_pct"] = (
+                round(100 * (1 - means["cascadekv"] / ms), 3)
+                if name != "cascadekv"
+                else ""
+            )
+        if ttft:
+            row["ttft_ms"] = round(ttft[name], 4) if name in ttft else ""
+        rows.append(row)
+        prev = ms
+    with (parent / "prefill.csv").open("w", newline="") as out:
+        for stream in (out, sys.stdout):
+            writer = csv.DictWriter(stream, fieldnames=rows[0])
+            writer.writeheader()
+            writer.writerows(rows)
+
+
+def main(figure):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", choices=MODELS)
+    parser.add_argument("workload", choices=COUNTS)
+    parser.add_argument("case", choices=(*CASES[figure], "report"))
+    parser.add_argument(
+        "--allow-raw-nvme",
+        action="store_true",
+        help="initialize dedicated SSDs with AE/bdev.json",
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="preview configuration without devices"
+    )
+    args = parser.parse_args()
+    model, workload, case = args.model, args.workload, args.case
+    required = ["OUT"]
+    if case != "report":
+        required.append("MODEL_ROOT")
+        if case in ("disk", "gds", "mooncake"):
+            required.append("RAID_MOUNT")
+        if workload == "sharegpt" and not args.dry_run:
+            required.append("SHAREGPT")
+    missing = [key for key in required if not os.getenv(key)]
+    if missing:
+        parser.error("set " + ", ".join(missing))
+    out = Path(os.environ["OUT"]).resolve()
+    parent = out / figure / model / workload
+    if case == "report":
+        report(parent, figure, model, workload)
+        return
+    if not args.dry_run and (case in NATIVE_CASES) != args.allow_raw_nvme:
+        parser.error(
+            "use --allow-raw-nvme only for CascadeKV, after checking AE/bdev.json"
+        )
+    env = dict(
+        os.environ,
+        CUDA_VISIBLE_DEVICES=os.environ.get("AE_GPUS", "0,1"),
+        VLLM_ALLOW_LONG_MAX_MODEL_LEN="1",
+        VLLM_NO_USAGE_STATS="1",
+        PYTHONHASHSEED="0",
+    )
+    gpus = [gpu.strip() for gpu in env["CUDA_VISIBLE_DEVICES"].split(",")]
+    if len(gpus) != 2 or not all(gpus) or gpus[0] == gpus[1]:
+        parser.error("set AE_GPUS to two distinct GPU identifiers")
+    for key in ("CASCADEKV_IO_TRACE", "LMCACHE_CONFIG_FILE", "MOONCAKE_CONFIG_PATH"):
+        env.pop(key, None)
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp) if args.dry_run else parent / case
+        if not args.dry_run:
+            if workload == "sharegpt" and not Path(env["SHAREGPT"]).is_file():
+                parser.error("set SHAREGPT to the original ShareGPT JSON file")
+            if not (
+                Path(env["MODEL_ROOT"]) / MODELS[model][0] / "config.json"
+            ).is_file():
+                parser.error("check MODEL_ROOT and the model directory name")
+            root.mkdir(parents=True)
+        with storage(root, model, case, env, args.dry_run) as connector:
+            config = options(model, case, connector, env)
+            write(root / "engine.json", config)
+            if args.dry_run:
+                for path in sorted(root.iterdir()):
+                    print(path.name, path.read_text())
+                return
+            rows = measure(root, out / "history" / model, workload, config, env)
+    summary = summarize(rows, workload)
+    write(
+        root / "requests.json",
+        dict(
+            model=model,
+            workload=workload,
+            case=case,
+            weights=config["model"],
+            rows=rows,
+        ),
+    )
+    print(f"{case}  {summary['requests']} requests  {summary['prefill_ms']:.4f} ms")

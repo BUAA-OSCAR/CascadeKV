@@ -1,0 +1,12 @@
+chunk_size: 256
+# Keep the CPU cache disabled so a replay cannot be served by DRAM.
+local_cpu: false
+local_disk: "file:///mnt/lmcache-raid0/single-prompt-vllm-lmcache-buffered"
+max_local_disk_size: 64
+use_layerwise: false
+save_unfull_chunk: true
+py_enable_gc: false
+extra_config:
+  use_odirect: false
+  local_cpu.pinned_align_bytes: 4096
+  retrieve_fine_profile: true

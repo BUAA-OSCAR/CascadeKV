@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "If you use CascadeKV in your research, please cite our FAST '27 paper."
+title: CascadeKV
+type: software
+license: Apache-2.0
+repository-code: https://github.com/BUAA-OSCAR/CascadeKV
+authors: &authors
+  - given-names: Xinchen
+    family-names: Yang
+  - given-names: Xiaojian
+    family-names: Liao
+  - given-names: Xuzhao
+    family-names: Liu
+  - given-names: Xiongwei
+    family-names: Zhu
+  - given-names: Jiashun
+    family-names: Suo
+  - given-names: Yuanqiu
+    family-names: Lv
+  - given-names: Liang
+    family-names: Wang
+  - given-names: Limin
+    family-names: Xiao
+preferred-citation:
+  type: conference-paper
+  title: "CascadeKV: Efficiently Cascading I/O Stages for Fast LLM KVCache Access"
+  authors: *authors
+  collection-title: "Proceedings of the 25th USENIX Conference on File and Storage Technologies (FAST '27)"
+  year: 2027

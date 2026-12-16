@@ -1,0 +1,32 @@
+--- a/lmcache/v1/storage_backend/connector/mooncakestore_connector.py
++++ b/lmcache/v1/storage_backend/connector/mooncakestore_connector.py
+@@ -194,7 +194,16 @@
+                     f"Failed to determine NUMA mapping before Mooncake setup: {e}"
+                 )
+
+-            self.store.setup(
++            extra = lmcache_config.extra_config if lmcache_config else {}
++            root = (extra or {}).get("mooncake_ssd_offload_path")
++            options = {}
++            if root:
++                rank = local_cpu_backend.metadata.worker_id
++                path = os.path.join(root, f"rank-{rank}")
++                os.makedirs(path, exist_ok=True)
++                options.update(enable_ssd_offload=True, ssd_offload_path=path)
++
++            status = self.store.setup(
+                 self.config.local_hostname,
+                 self.config.metadata_server,
+                 self.config.global_segment_size,
+@@ -202,7 +211,10 @@
+                 self.config.protocol,
+                 self.config.device_name,
+                 self.config.master_server_address,
+-            )
++                **options,
++            )
++            if root and status != 0:
++                raise RuntimeError(f"Mooncake SSD setup failed with code {status}")
+             logger.info("Mooncake store setup completed successfully")
+
+         except ValueError as e:
