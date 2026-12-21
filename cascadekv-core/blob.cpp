@@ -162,7 +162,8 @@ class Pool final : public BlobPool {
   std::unique_ptr<void, decltype(&spdk_dma_free)> scratch{
       spdk_dma_zmalloc(buffer_bytes, page, nullptr), spdk_dma_free};
   Device dev;
-  spdk_thread* thread = nullptr;
+  spdk_thread* thread;
+  bool owns_thread;
   spdk_blob_store* bs = nullptr;
   spdk_blob* index = nullptr;
   spdk_io_channel* channel = nullptr;
@@ -262,9 +263,13 @@ class Pool final : public BlobPool {
   }
 
  public:
-  Pool(const Profile& p, BlobDisk& disk)
-      : cfg(p), dev(disk, BlobPool::size(p), scratch.get()) {
+  Pool(const Profile& p, BlobDisk& disk, spdk_thread* owner)
+      : cfg(p),
+        dev(disk, BlobPool::size(p), scratch.get()),
+        thread(owner),
+        owns_thread(!owner) {
     if (!scratch) throw std::bad_alloc();
+    if (!owns_thread) return;
     require(spdk_thread_lib_init(nullptr, 0) == 0,
             "SPDK thread library failed");
     thread = spdk_thread_create("ckv-blob", nullptr);
@@ -369,6 +374,7 @@ class Pool final : public BlobPool {
         if (pump(c))
           std::fprintf(stderr, "CascadeKV Blobstore unload failed\n");
       }
+      if (!owns_thread) return;
       spdk_thread_exit(thread);
       while (!spdk_thread_is_exited(thread)) spdk_thread_poll(thread, 0, 0);
     }
@@ -401,8 +407,8 @@ void BlobPool::complete(void* token, int status) {
   cb->cb_fn(cb->channel, cb->cb_arg, status);
 }
 std::unique_ptr<BlobPool> BlobPool::open(const Profile& cfg, BlobDisk& disk,
-                                         BlobAddress* map) {
-  auto p = std::make_unique<Pool>(cfg, disk);
+                                         BlobAddress* map, spdk_thread* owner) {
+  auto p = std::make_unique<Pool>(cfg, disk, owner);
   p->init(map);
   return p;
 }

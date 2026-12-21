@@ -16,8 +16,9 @@ struct TestPool {
   int capacity, ranks;
   pid_t child = -1;
   TestPool(int capacity, int ranks) : capacity(capacity), ranks(ranks) {
-    char dir[] = "/tmp/ckv-test-XXXXXX";
-    if (!mkdtemp(dir)) throw std::runtime_error("test directory");
+    auto dir =
+        (std::filesystem::temp_directory_path() / "ckv-test-XXXXXX").string();
+    if (!mkdtemp(dir.data())) throw std::runtime_error("test directory");
     root = dir;
     cfg = root + "/io.json";
     socket = root + "/meta";

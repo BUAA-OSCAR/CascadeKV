@@ -5,18 +5,10 @@
 
 #include <cstdint>
 
-struct MlaBlock {
-  const void* host;
-  const int64_t* slots;
-  int64_t tokens;
-  int64_t skip;
-  uint64_t copies;
-};
+#include "block.h"
 
-// Byte interval within the layer-major host block.
-struct MlaRange {
-  uint64_t offset, bytes;
-};
+using MlaBlock = TransferBlock;
+using MlaRange = TransferRange;
 
 int ScatterMla(const uint64_t* ptrs, MlaBlock* blocks, int64_t count,
                int64_t layers, int64_t width, int device, void* stream_ptr,

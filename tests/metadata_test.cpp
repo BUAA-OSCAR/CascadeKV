@@ -414,21 +414,26 @@ int main(int argc, char** argv) try {
           unaligned.length == 32 * 1024);
   layout.replicated = true;
   REQUIRE(layout.extent_count() == 8);
-  char pattern[] = "/tmp/ckv-test-XXXXXX";
-  REQUIRE(mkdtemp(pattern));
+  auto pattern =
+      (std::filesystem::temp_directory_path() / "ckv-test-XXXXXX").string();
+  REQUIRE(mkdtemp(pattern.data()));
   for (bool replica : {false, true}) exercise(argv[1], pattern, replica);
   REQUIRE(window_count(100, 24u << 20) == 42);
   exercise(argv[1], pattern, true, 160);
   recovery(argv[1], pattern);
   snapshot_recovery(argv[1], pattern);
-  auto profile = std::string(pattern) + "/depth.json";
-  auto load = [&](std::string value) {
+  auto profile = pattern + "/depth.json";
+  auto load = [&](std::string value, const char* device = "ffff:ff:1f.7") {
     std::ofstream(profile)
-        << R"({"allow_raw_nvme":true,"snapshot_core":2,"devices":["ffff:ff:1f.7"],"cores":[0],"ranks":1,"capacity":1,"offset_mib":1,"shm_id":1,"block_bytes":7962624,"read_priority":true,"replicated_mla":false)"
+        << R"({"allow_raw_nvme":true,"snapshot_core":2,"devices":[")" << device
+        << R"("],"cores":[0],"ranks":1,"capacity":1,"offset_mib":1,"shm_id":1,"block_bytes":7962624,"read_priority":true,"replicated_mla":false)"
         << (value.empty() ? "" : R"(,"read_qd":)" + value) << "}";
     return Profile::load(profile.c_str());
   };
   REQUIRE(load("").read_qd == 4);
+  for (auto bad : {"0000:aa:20.0", "0000:aa:00.8", "0000:AA:00.0",
+                   "0000:00:0.0", "0000:aa-00.0", "0000:aa:00.0x"})
+    reject([&] { load("", bad); });
   REQUIRE(load("1").read_qd == 1);
   REQUIRE(load("256").read_qd == 256);
   for (auto bad : {"0", "-1", "257", "true", "null", "1.5", R"("4")"})

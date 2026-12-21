@@ -132,8 +132,10 @@ int main() try {
   opts.no_huge = true;
   opts.no_pci = true;
   opts.mem_size = 128;
-  auto core = "[" + std::to_string(sched_getcpu()) + "]";
-  opts.core_mask = core.c_str();
+  // Physical CPU numbers can exceed the number of DPDK logical cores.
+  auto core = "0@" + std::to_string(sched_getcpu());
+  opts.core_mask = nullptr;
+  opts.lcore_map = core.c_str();
   check(!spdk_env_init(&opts));
   Profile cfg{};
   cfg.ranks = 2;

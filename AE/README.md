@@ -14,6 +14,9 @@ Run the experiments from the repository root. Install the
 
 Figures 3–6 illustrate the design and have no experiment scripts.
 
+The [functional guide](functional.md) maps Sections 5.2–5.5 of the paper
+to the corresponding source files.
+
 ## Prepare the host
 
 Use a Linux host with a CUDA 13 development environment, Python 3.12,

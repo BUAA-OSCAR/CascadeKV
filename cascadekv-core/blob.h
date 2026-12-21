@@ -3,6 +3,8 @@
 #include "ckv/profile.h"
 #include <memory>
 
+struct spdk_thread;
+
 namespace ckv {
 // Fixed thick blobs. This table contains no process-local SPDK pointers.
 struct BlobAddress {
@@ -22,7 +24,8 @@ struct BlobDisk {
 struct BlobPool {
   static uint64_t size(const Profile& cfg);
   static std::unique_ptr<BlobPool> open(const Profile&, BlobDisk&,
-                                        BlobAddress* map);
+                                        BlobAddress* map,
+                                        spdk_thread* owner = nullptr);
   static void complete(void* token, int status);
   virtual void checkpoint(bool write, uint64_t offset, void* data,
                           size_t bytes) = 0;

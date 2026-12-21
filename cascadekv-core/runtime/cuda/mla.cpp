@@ -32,6 +32,19 @@ int RestoreMlaTimed(const uint64_t* ptrs, MlaBlock* blocks, int64_t count,
       if (!block.host || !block.slots || block.tokens <= 0 || block.skip < 0 ||
           block.skip > block.tokens || block.tokens > limit / width / layers)
         return cudaErrorInvalidValue;
+      // Chunks of one block share the same map. Only disjoint ranges
+      // can reuse its alias check, even when completions arrive out of order.
+      bool checked = false;
+      for (int64_t j = 0; j < i; ++j) {
+        if (blocks[j].slots != block.slots) continue;
+        auto a = ranges[j], b = ranges[i];
+        if (a.offset > b.offset) std::swap(a, b);
+        if (blocks[j].tokens != block.tokens || blocks[j].skip != block.skip ||
+            a.bytes > b.offset - a.offset)
+          return -1;
+        checked = true;
+      }
+      if (checked) continue;
       slots.insert(slots.end(), block.slots + block.skip,
                    block.slots + block.tokens);
     }

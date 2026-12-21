@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "../device.h"
+#include "api.h"
+#include "copy.h"
+
+namespace cascadekv::device {
+using Mapping = ascend::Mapping;
+using Block = ascend::Block;
+
+struct Layout {
+  ascend::Layout planes;
+  bool mla = false;
+  uint64_t bytes = 0;
+  static constexpr bool scratch = false;
+  void init(const Geometry& g);
+  Queue* open(const Geometry& g, const uint64_t* streams,
+              const uint64_t*) const;
+  int save(const Geometry&, const Op&, const int64_t* map, void* dst,
+           bool snapshot, Stream stream) const;
+};
+
+struct Transfer {
+  const ascend::Layout* layout;
+  uint64_t token_bytes() const {
+    return (layout->width[0] + layout->width[1]) * (layout->pools.size() / 2);
+  }
+  static constexpr bool trace = false;
+  int submit(Block*, const TransferRange*, int, Stream, void*, Event*) const;
+};
+}  // namespace cascadekv::device

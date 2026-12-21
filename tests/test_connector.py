@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace as NS
 
+from cascadekv import _cascadekv as native
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
@@ -169,7 +170,9 @@ class ConnectorTest(unittest.TestCase):
                 worker = self.connector(worker=True, stage=stage, async_restore=True)
                 self.assertEqual(
                     worker._layers,
-                    ("a", "b") if stage in ("cc_scheduler", "full") else (),
+                    ("a", "b")
+                    if native.DEVICE == "cuda" and stage in ("cc_scheduler", "full")
+                    else (),
                 )
 
     def test_async_scheduling_requires_long_lived_pins(self):
@@ -245,6 +248,7 @@ class ConnectorTest(unittest.TestCase):
 
 
 class WriteScheduleTest(unittest.TestCase):
+    @unittest.skipUnless(native.DEVICE == "cuda", "CUDA early export")
     def test_complete_and_incomplete_callbacks(self):
         from unittest.mock import MagicMock, patch
 

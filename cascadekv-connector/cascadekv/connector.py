@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from hashlib import sha256
 from os import getenv, getuid
 
-import torch
 from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -15,6 +14,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 
 from . import _cascadekv as native
 
+if native.DEVICE == "npu":
+    from .ascend import DeviceAdapter
+else:
+    from .cuda import DeviceAdapter
+
 
 @dataclass
 class TransferPlan(KVConnectorMetadata):
@@ -23,8 +27,8 @@ class TransferPlan(KVConnectorMetadata):
     groups: list[tuple[str, int]]
 
 
-class CascadeKVConnector(KVConnectorBase_V1):
-    """Single-node tensor-parallel connector. The engine owns the GPU pages."""
+class CascadeKVConnector(DeviceAdapter, KVConnectorBase_V1):
+    """Single-node tensor-parallel connector. The engine owns the device pages."""
 
     def __init__(self, vllm_config, role, kv_cache_config=None):
         super().__init__(vllm_config, role, kv_cache_config)
@@ -63,6 +67,7 @@ class CascadeKVConnector(KVConnectorBase_V1):
         # Different prefill splits can change BF16 MLA values for the same prefix.
         if self._mla:
             layout += (vllm_config.scheduler_config.max_num_batched_tokens,)
+        layout += self.layout_tag
         self._fingerprint = sha256(repr(layout).encode()).hexdigest()
         save_decode = self._options.get("save_decode", False)
         if not isinstance(save_decode, bool):
@@ -83,16 +88,13 @@ class CascadeKVConnector(KVConnectorBase_V1):
         engine = sha256(self._kv_transfer_config.engine_id.encode()).hexdigest()
         self._path = f"/dev/shm/cascadekv-{getuid()}-{engine}"
         self._worker = self._index = None
-        self._export = None
-        self._remaining = None
-        self._early = False
-        self._layers = ()
-        if (
-            role == KVConnectorRole.WORKER
-            and stage in ("cc_scheduler", "full")
-            and vllm_config.model_config.enforce_eager
-        ):
-            self._layers = tuple(kv_cache_config.kv_cache_groups[0].layer_names)
+        if self.early_export:
+            self._init_export(
+                role == KVConnectorRole.WORKER,
+                stage,
+                model,
+                kv_cache_config.kv_cache_groups[0].layer_names,
+            )
         if role == KVConnectorRole.SCHEDULER:
             self._index = native.Index(
                 self._path,
@@ -105,14 +107,6 @@ class CascadeKVConnector(KVConnectorBase_V1):
                 self._socket,
                 self._fingerprint,
             )
-
-    @property
-    def prefer_cross_layer_blocks(self):
-        return not self._mla
-
-    @classmethod
-    def get_required_kvcache_layout(cls, vllm_config):
-        return None if vllm_config.model_config.use_mla else "NHD"
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         stride = native.BLOCK_TOKENS // self._page
@@ -164,15 +158,18 @@ class CascadeKVConnector(KVConnectorBase_V1):
         self._index.drop(request.request_id)
         return False, None
 
-    def _register(self, pools, layers, blocks, page, width):
+    def _register(self, pools, layers, blocks, page, width, value_width=0):
         if page != self._page or not all(
-            t.is_cuda and t.is_contiguous() for t in pools
+            t.device.type == native.DEVICE
+            and t.device == pools[0].device
+            and t.is_contiguous()
+            for t in pools
         ):
             raise ValueError(
-                "Unsupported GPU page geometry or non-contiguous KV layout"
+                "Unsupported device page geometry or non-contiguous KV layout"
             )
-        if self._layers and len(self._layers) == layers:
-            self._export = torch.cuda.Stream(device=pools[0].device)
+        if self.early_export:
+            self._open_export(pools[0].device, layers)
         self._worker = native.Worker(
             self._path,
             self._profile,
@@ -190,32 +187,14 @@ class CascadeKVConnector(KVConnectorBase_V1):
             self._async,
             self._socket,
             self._fingerprint,
+            value_width,
+            self._mla,
         )
-
-    def register_cross_layers_kv_cache(self, kv_cache, attn_backend):
-        order = attn_backend.get_kv_cache_stride_order(
-            include_num_layers_dimension=True
-        )
-        if tuple(order) != (2, 0, 1, 3, 4, 5) or kv_cache.shape[2] != 2:
-            raise ValueError("Expected a FlashAttention NHD cross-layer pool")
-        blocks, layers, _, page, heads, dim = kv_cache.shape
-        self._register(
-            [kv_cache], layers, blocks, page, heads * dim * kv_cache.element_size()
-        )
-
-    def register_kv_caches(self, kv_caches):
-        pools = list(kv_caches.values())
-        if not self._mla or len(pools) < 2 or pools[0].ndim != 3:
-            raise ValueError("Expected uniform MLA tensors or a cross-layer NHD pool")
-        if any(t.shape != pools[0].shape or t.dtype != pools[0].dtype for t in pools):
-            raise ValueError("MLA layers must have uniform shape and dtype")
-        blocks, page, dim = pools[0].shape
-        self._register(pools, len(pools), blocks, page, dim * pools[0].element_size())
 
     def start_load_kv(self, forward_context, **kwargs):
         plan = self._get_connector_metadata()
-        self._remaining = set(self._layers) if plan.writes and self._export else None
-        self._early = False
+        if self.early_export:
+            self._prepare_save(plan.writes)
         if plan.groups:
             self._worker.submit(plan.reads, plan.groups)
         elif plan.reads:
@@ -230,27 +209,6 @@ class CascadeKVConnector(KVConnectorBase_V1):
 
     def wait_for_layer_load(self, layer_name):
         pass  # All layers are ready before forward.
-
-    def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs):
-        # Every KV layer is immutable for this step after its attention op.
-        # Export while the final MLP runs. Skipped hooks use wait_for_save.
-        if not self._remaining:
-            return
-        self._remaining.discard(layer_name)
-        if not self._remaining:
-            self._export.wait_stream(torch.cuda.current_stream())
-            plan = self._get_connector_metadata()
-            self._worker.save(plan.writes, self._export.cuda_stream)
-            self._early = True
-
-    def wait_for_save(self):
-        if self._early:
-            torch.cuda.current_stream().wait_stream(self._export)
-            self._early = False
-            return
-        plan = self._get_connector_metadata()
-        if plan.writes:
-            self._worker.save(plan.writes, torch.cuda.current_stream().cuda_stream)
 
     def shutdown(self):
         try:

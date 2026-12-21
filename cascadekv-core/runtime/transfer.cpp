@@ -2,27 +2,21 @@
 #include "transfer.h"
 #include "ckv/profile.h"
 
-#include <cuda_runtime_api.h>
+#include "backend.h"
 
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
-#include <cstring>
 #include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
 
-#include "cuda/cross_layer.h"
-#include "cuda/mla.h"
-
 namespace cascadekv {
 using Lock = std::unique_lock<std::mutex>;
 constexpr int kStreams = 2;
-constexpr int kBatch = 4;
-constexpr int kTokens = 256;
 
 int64_t Now() {
   using namespace std::chrono;
@@ -33,12 +27,14 @@ int64_t Now() {
 struct Job;
 void FinishNative(Job* j);
 
-struct DiskPin {
+struct BlockState {
+  device::Mapping map;
+  device::Block input;
   ckv::Ticket ticket;
   int pending;
 };
 struct Job {
-  DiskPin* pin = nullptr;
+  BlockState* block;
   Profile profile{};
   FenceTiming fence{};
   Lane* lane = nullptr;
@@ -47,8 +43,6 @@ struct Job {
   bool leased = false;
   Row io{};
   uint64_t block_id, buffer_ref, buffer_offset, bytes, block_offset, rid;
-  MlaBlock block;
-  int64_t slots[kTokens];
   Result result{};
   // Admission is held through GPU retirement, even when reads finish out of
   // order.
@@ -88,13 +82,11 @@ struct Fifo {
   }
 };
 
-constexpr int kMaxDepth = 4;
-
 // A slot stays occupied until its waiter has consumed the event. All H2D
-// launches and scratch-buffer reuse are ordered on the same CUDA stream.
+// launches and scratch-buffer reuse are ordered on the same device stream.
 struct Flight {
-  cudaEvent_t event = nullptr;
-  cudaEvent_t marks[3 * kBatch]{};
+  device::Event event = nullptr;
+  device::Event marks[3 * kBatch]{};
   Job* jobs[kBatch];
   int count, status;
 };
@@ -107,16 +99,11 @@ struct Pipeline {
 };
 
 struct Queue {
-  bool trace_device = false;
   int depth = 1;
   Pipeline pipes[kStreams];
   std::thread waiters[kStreams];
-  uint64_t ptrs[64];
-  int64_t layers, width, capacity, scratch_bytes;
+  device::Transfer transfer;
   int device, batch;
-  void* pool = nullptr;
-  int64_t page_tokens = 0;
-  bool batched = true;
   std::mutex mu;
   std::condition_variable ready;
   Fifo pending;
@@ -142,26 +129,21 @@ struct Queue {
   }
 
   // Only the waiter holds a reference to an issued slot during synchronization.
-  // Do not hold the queue mutex over CUDA calls.
-  void Finish(Flight& slot, int index, cudaStream_t stream) {
+  // Do not hold the queue mutex over device calls.
+  void Finish(Flight& slot, int index, device::Stream stream) {
     const auto wait_start = Now();
     int rc = slot.status;
     if (!rc) {
-      rc = cudaEventSynchronize(slot.event);
-      if (rc) cudaStreamSynchronize(stream);
+      rc = device::wait(slot.event);
+      if (rc) device::drain(stream);
     }
     const auto completed = Now();
-    if (!rc && trace_device) {
+    if (!rc && transfer.trace) {
       for (int i = 0; i < slot.count; ++i) {
         Job* job = slot.jobs[i];
-        if (!job->result.copies) continue;
-        auto* m = slot.marks + 3 * i;
-        float dma, scatter;
-        if (cudaEventElapsedTime(&dma, m[0], m[1]) == cudaSuccess &&
-            cudaEventElapsedTime(&scatter, m[1], m[2]) == cudaSuccess) {
-          job->profile.dma_ns = int64_t(dma * 1e6f);
-          job->profile.scatter_ns = int64_t(scatter * 1e6f);
-        }
+        if (job->result.copies)
+          device::measure(slot.marks + 3 * i, job->profile.dma_ns,
+                          job->profile.scatter_ns);
       }
     }
     // Signal only the owning request. Each in-flight slot has a single waiter.
@@ -176,15 +158,15 @@ struct Queue {
 
   static void Exit(Pipeline& p) {
     for (auto& slot : p.slots) {
-      if (slot.event) cudaEventDestroy(slot.event);
+      if (slot.event) device::destroy_event(slot.event);
       for (auto mark : slot.marks)
-        if (mark) cudaEventDestroy(mark);
+        if (mark) device::destroy_event(mark);
     }
   }
 
-  void Retire(int index, cudaStream_t stream) {
+  void Retire(int index, device::Stream stream) {
     auto& p = pipes[index];
-    cudaSetDevice(device);
+    device::select(device);
     for (;;) {
       Lock lock(mu);
       p.recorded.wait(lock, [&] { return p.retired < p.issued || p.sealed; });
@@ -199,19 +181,18 @@ struct Queue {
     Exit(p);
   }
 
-  void Work(int index, cudaStream_t stream, void* scratch) {
+  void Work(int index, device::Stream stream, void* scratch) {
     auto& p = pipes[index];
-    int init = cudaSetDevice(device);
+    int init = device::select(device);
     for (int i = 0; !init && i < depth; ++i)
-      init =
-          cudaEventCreateWithFlags(&p.slots[i].event, cudaEventDisableTiming);
-    if (trace_device) {
+      init = device::create_event(&p.slots[i].event);
+    if (transfer.trace) {
       for (int i = 0; !init && i < depth; ++i)
         for (int k = 0; !init && k < 3 * batch; ++k)
-          init = cudaEventCreate(&p.slots[i].marks[k]);
+          init = device::create_timer(&p.slots[i].marks[k]);
     }
     for (;;) {
-      MlaBlock blocks[kBatch];
+      device::Block blocks[kBatch];
       int n = 0;
       int64_t dequeued;
       auto& slot = p.slots[p.issued % depth];
@@ -224,58 +205,25 @@ struct Queue {
         if (!pending.head) break;
         while (pending.head && n < batch) {
           jobs[n] = pending.Pop();
-          blocks[n] = jobs[n]->block;
+          blocks[n] = jobs[n]->block->input;
           ++n;
         }
         dequeued = Now();
       }
 
-      auto submit = [&](MlaBlock* b, int count) {
-        if (pool) {
-          // The pool already spans all layers. Reuse the page-major planner
-          // and place one event after all the copies in this batch.
-          auto copy = batched ? cascadekv_cross_layer_dma_batch
-                              : cascadekv_cross_layer_dma;
-          for (int i = 0; i < count; ++i) {
-            auto* j = jobs[b - blocks + i];
-            if (j->bytes < 2ull * layers * width * b[i].tokens) {
-              int rc = cascadekv_cross_layer_dma_range(
-                  pool, const_cast<void*>(b[i].host), b[i].slots, layers,
-                  b[i].tokens, width, capacity, page_tokens, b[i].skip, 1,
-                  device, stream, &b[i].copies, j->block_offset, j->bytes,
-                  batched);
-              if (rc) return rc;
-              continue;
-            }
-            int status = copy(pool, const_cast<void*>(b[i].host), b[i].slots,
-                              layers, b[i].tokens, width, capacity, page_tokens,
-                              b[i].skip, 1, device, stream, &b[i].copies);
-            if (status) return status;
-          }
-          return 0;
-        }
-        MlaRange ranges[kBatch];
-        for (int i = 0; i < count; ++i) {
-          auto* j = jobs[b - blocks + i];
-          ranges[i] = {j->block_offset, j->bytes};
-        }
-        auto* marks = trace_device ? slot.marks + 3 * (b - blocks) : nullptr;
-        return RestoreMlaTimed(ptrs, b, count, layers, width, capacity, device,
-                               stream, scratch, scratch_bytes, marks, ranges);
-      };
+      TransferRange ranges[kBatch];
+      for (int i = 0; i < n; ++i)
+        ranges[i] = {jobs[i]->block_offset, jobs[i]->bytes};
       const auto start = Now();
-      int rc = init ? init : submit(blocks, n);
-      if (rc == -1) {
-        // The batch contains aliases. Preserve FIFO order on this stream.
-        for (int i = 0; i < n; ++i)
-          if ((rc = submit(blocks + i, 1)) != 0) break;
-      }
+      int rc = init ? init
+                    : transfer.submit(blocks, ranges, n, stream, scratch,
+                                      transfer.trace ? slot.marks : nullptr);
       const auto submitted = Now();
-      if (!rc) rc = cudaEventRecord(slot.event, stream);
+      if (!rc) rc = device::record(slot.event, stream);
       const auto recorded = Now();
       if (rc && !init) {
         // A partial launch without a fence must drain before publishing it.
-        int drain = cudaStreamSynchronize(stream);
+        int drain = device::drain(stream);
         if (drain) rc = drain;
       }
       slot.status = rc;
@@ -312,7 +260,7 @@ struct Request {
   std::condition_variable done;
   std::vector<Job*> jobs;
   std::vector<Job> pieces;
-  std::vector<DiskPin> pins;
+  std::vector<BlockState> blocks;
   Request* next = nullptr;
 };
 
@@ -447,11 +395,11 @@ static Request* Begin(int parts, Lane* l, Queue* q, const Input* items, int n,
     if (parts > 1) {
       auto piece = d.chunk_bytes ? d.chunk_bytes : d.bytes / parts;
       if (d.tokens != 256 || !piece || (piece | d.bytes) % 4096 ||
-          d.bytes != d.tokens * q->width * q->layers * (q->pool ? 2 : 1) ||
+          d.bytes != d.tokens * q->transfer.token_bytes() ||
           (d.bytes - 1) / piece + 1 != uint64_t(parts))
         return nullptr;
     }
-    if (!d.bytes || !d.tokens || d.tokens > kTokens || d.skip > d.tokens ||
+    if (!d.bytes || !d.tokens || d.tokens > kBlock || d.skip > d.tokens ||
         d.start > static_cast<uint64_t>(len) ||
         d.tokens > static_cast<uint64_t>(len) - d.start)
       return nullptr;
@@ -466,7 +414,7 @@ static Request* Begin(int parts, Lane* l, Queue* q, const Input* items, int n,
     }
     req = l->recycled;
     req->jobs.reserve(n * parts);
-    req->pins.resize(n);
+    req->blocks.resize(n);
     req->pieces.resize(n * (parts - 1) + borrowed);
     l->outstanding.reserve(l->regions.size() * parts);
   } catch (...) {
@@ -481,7 +429,10 @@ static Request* Begin(int parts, Lane* l, Queue* q, const Input* items, int n,
     const auto& d = items[i];
     int idx = -1;
     Job* head;
-    req->pins[i] = {d.disk_pin, parts};
+    // All chunks borrow one immutable mapping until the request retires.
+    auto& block = req->blocks[i];
+    block.ticket = d.disk_pin;
+    block.pending = parts;
     if (d.window.host) {
       // Shared staging and MLA windows both have their own host storage.
       head = &req->pieces[n * (parts - 1) + --borrowed];
@@ -491,11 +442,13 @@ static Request* Begin(int parts, Lane* l, Queue* q, const Input* items, int n,
       head = &l->jobs[idx];
     }
     const auto& s = d.window.host ? d.window : l->regions[idx];
+    block.input = block.map.prepare(reinterpret_cast<void*>(s.host),
+                                    map + d.start, d.tokens, d.skip);
     auto bytes = parts > 1 && d.chunk_bytes ? d.chunk_bytes : d.bytes / parts;
     for (int part = 0; part < parts; ++part) {
       Job* j = !part ? head : &req->pieces[i * (parts - 1) + part - 1];
       j->lane = l;
-      j->pin = d.disk_pin.lease ? &req->pins[i] : nullptr;
+      j->block = &block;
       j->leased = true;
       req->jobs.push_back(j);
       j->request = req;
@@ -513,10 +466,6 @@ static Request* Begin(int parts, Lane* l, Queue* q, const Input* items, int n,
       j->buffer_offset = s.offset + offset;
       j->bytes = std::min(bytes, d.bytes - offset);
       j->block_offset = offset;
-      if (!part)
-        std::memcpy(j->slots, map + d.start, d.tokens * sizeof(int64_t));
-      j->block = {reinterpret_cast<void*>(s.host), head->slots,
-                  int64_t(d.tokens), int64_t(d.skip), 0};
       if (chunked || !l->serial_reads || i == 0) l->Enqueue(j);
     }
   }
@@ -685,7 +634,9 @@ extern "C" int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle) {
       j->io.ready = Now();
       // Completion order can differ from chunk order. The queue owner
       // hands the last successful completion to metadata outside l->mu.
-      if (j->pin && !--j->pin->pending) l->completed.push_back(j->pin->ticket);
+      auto& block = *j->block;
+      if (block.ticket.lease && !--block.pending)
+        l->completed.push_back(block.ticket);
     }
     if (error || j->request->ablation) {
       auto* r = j->request;
@@ -805,64 +756,23 @@ extern "C" int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle) {
   }
 }
 
-static Queue* CreateQueue(void* pool, int64_t page_tokens, bool batched,
-                          const uint64_t* ptrs, int64_t layers, int64_t width,
-                          int64_t capacity, int device, int batch,
-                          const uint64_t* streams, const uint64_t* scratch,
-                          int64_t bytes, int depth) {
-  if (depth < 1 || depth > kMaxDepth) return nullptr;
-  if (!streams || layers <= 0 || width <= 0 || width > 65536 || capacity <= 0 ||
-      batch < 1 || batch > kBatch || !streams[0] || !streams[1] ||
-      streams[0] == streams[1])
-    return nullptr;
-  if (!pool &&
-      (!ptrs || !scratch || layers > 64 || bytes < layers * width * kTokens ||
-       !scratch[0] || !scratch[1] || scratch[0] == scratch[1]))
-    return nullptr;
-  try {
-    auto q = std::make_unique<Queue>();
-    if (!pool) std::memcpy(q->ptrs, ptrs, layers * sizeof(uint64_t));
-    q->pool = pool;
-    q->page_tokens = page_tokens;
-    q->batched = batched;
-    q->layers = layers;
-    q->width = width;
-    q->capacity = capacity;
-    q->device = device;
-    q->batch = batch;
-    q->scratch_bytes = bytes;
-    q->depth = depth;
-    const char* trace = std::getenv("CASCADEKV_DEVICE_TRACE");
-    q->trace_device = scratch && trace && std::strcmp(trace, "1") == 0;
-    for (int i = 0; i < kStreams; ++i) {
-      auto stream = reinterpret_cast<cudaStream_t>(streams[i]);
-      if (depth > 1)
-        q->waiters[i] = std::thread(&Queue::Retire, q.get(), i, stream);
-      q->workers[i] =
-          std::thread(&Queue::Work, q.get(), i, stream,
-                      pool ? nullptr : reinterpret_cast<void*>(scratch[i]));
-    }
-    return q.release();
-  } catch (...) {
-    return nullptr;
+Queue* device::start_queue(const Transfer& transfer, int id, int batch,
+                           int depth, const uint64_t* streams,
+                           const uint64_t* scratch) {
+  auto owner = std::make_unique<Queue>();
+  auto* q = owner.get();
+  q->transfer = transfer;
+  q->device = id;
+  q->batch = batch;
+  q->depth = depth;
+  for (int i = 0; i < kStreams; ++i) {
+    auto stream = reinterpret_cast<device::Stream>(streams[i]);
+    if (q->depth > 1) q->waiters[i] = std::thread(&Queue::Retire, q, i, stream);
+    q->workers[i] =
+        std::thread(&Queue::Work, q, i, stream,
+                    scratch ? reinterpret_cast<void*>(scratch[i]) : nullptr);
   }
-}
-
-extern "C" Queue* cascadekv_mla_queue_create_pipelined(
-    const uint64_t* ptrs, int64_t layers, int64_t width, int64_t capacity,
-    int device, int batch, const uint64_t* streams, const uint64_t* scratch,
-    int64_t bytes, int depth) {
-  return CreateQueue(nullptr, 0, true, ptrs, layers, width, capacity, device,
-                     batch, streams, scratch, bytes, depth);
-}
-
-extern "C" Queue* cascadekv_cross_queue_create_pipelined(
-    void* pool, int64_t layers, int64_t width, int64_t capacity, int device,
-    int batch, const uint64_t* streams, int64_t page_tokens, int batched,
-    int depth) {
-  if (!pool || page_tokens <= 0) return nullptr;
-  return CreateQueue(pool, page_tokens, batched, nullptr, layers, width,
-                     capacity, device, batch, streams, nullptr, 0, depth);
+  return owner.release();
 }
 
 extern "C" void cascadekv_queue_destroy(Queue* q) {

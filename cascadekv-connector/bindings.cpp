@@ -27,8 +27,16 @@ std::vector<Op> unpack(const py::bytes& packed) {
 }  // namespace
 
 PYBIND11_MODULE(_cascadekv, m) {
+#ifdef CKV_TEST_STORAGE
+  m.attr("TEST_STORAGE") = CKV_TEST_STORAGE;
+#endif
   m.attr("OP_BYTES") = sizeof(Op);
   m.attr("BLOCK_TOKENS") = kBlock;
+#ifdef CKV_ASCEND
+  m.attr("DEVICE") = "npu";
+#else
+  m.attr("DEVICE") = "cuda";
+#endif
   py::enum_<Stage>(m, "Stage")
       .value("base", Stage::Base)
       .value("cc", Stage::CC)
@@ -57,14 +65,15 @@ PYBIND11_MODULE(_cascadekv, m) {
                        int ranks, int device, int page, int layers, int width,
                        int blocks, int capacity, int staging_gib, Stage stage,
                        std::vector<uint64_t> pools, bool async,
-                       std::string metadata_socket, std::string fingerprint) {
+                       std::string metadata_socket, std::string fingerprint,
+                       int value_width, bool mla) {
         if (staging_gib < 1 || staging_gib > 1024)
           throw std::invalid_argument("invalid staging GiB");
         py::gil_scoped_release release;
-        return std::make_unique<Worker>(
-            Geometry{rank, ranks, device, page, layers, width, blocks, capacity,
-                     uint64_t(staging_gib) << 30, stage, profile, directory,
-                     pools, async, metadata_socket, fingerprint});
+        return std::make_unique<Worker>(Geometry{
+            rank, ranks, device, page, layers, width, blocks, capacity,
+            uint64_t(staging_gib) << 30, stage, profile, directory, pools,
+            async, metadata_socket, fingerprint, value_width, mla});
       }))
       .def("restore",
            [](Worker& w, py::bytes plan) {

@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "../device.h"
+#include "api.h"
+#include <algorithm>
+
+namespace cascadekv::device {
+using Block = TransferBlock;
+struct Mapping {
+  int64_t slots[kBlock];
+  Block prepare(void* host, const int64_t* map, int64_t tokens, int64_t skip) {
+    std::copy_n(map, tokens, slots);
+    return {host, slots, tokens, skip, 0};
+  }
+};
+
+struct Layout {
+  bool mla = false;
+  uint64_t bytes = 0;
+  bool scratch = false;
+  void init(const Geometry& g);
+  Queue* open(const Geometry&, const uint64_t* streams,
+              const uint64_t* scratch_ids) const;
+  int save(const Geometry&, const Op&, const int64_t* map, void* dst,
+           bool snapshot, Stream stream) const;
+};
+
+struct Transfer {
+  uint64_t ptrs[64]{};
+  void* pool = nullptr;
+  int64_t layers, width, capacity, page_tokens, scratch_bytes;
+  int device;
+  bool batched, trace;
+  uint64_t token_bytes() const { return layers * width * (pool ? 2 : 1); }
+  int submit(TransferBlock*, const TransferRange*, int, Stream, void*,
+             Event*) const;
+};
+}  // namespace cascadekv::device

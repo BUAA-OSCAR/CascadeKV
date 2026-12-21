@@ -11,9 +11,11 @@ struct Geometry {
   uint64_t staging_bytes;
   Stage stage;
   std::string profile, directory;
-  std::vector<uint64_t> pools;  // One NHD pool, or one pointer per MLA layer.
+  std::vector<uint64_t> pools;  // CUDA pool(s) or two Ascend planes per layer.
   bool async = false;
   std::string metadata_socket, fingerprint;
+  int value_width = 0;
+  bool mla = false;
 };
 class Worker {
  public:

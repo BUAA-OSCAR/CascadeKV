@@ -4,6 +4,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <fstream>
+#include <filesystem>
 #include <unistd.h>
 
 using namespace ckv;
@@ -48,7 +49,8 @@ struct Disk : SnapshotDevice {
   }
 };
 void config() {
-  std::string path = "/tmp/ckv-profile-" + std::to_string(getpid()) + ".json";
+  auto path = std::filesystem::temp_directory_path() /
+              ("ckv-profile-" + std::to_string(getpid()) + ".json");
   auto profile = [&](const char* extra) {
     std::ofstream(path)
         << R"({"devices":["ffff:ff:1f.7"],"cores":[1],"ranks":1,"capacity":8,"shm_id":2,"block_bytes":4096,"offset_mib":4,"allow_raw_nvme":true,"replicated_mla":false,"read_priority":true,)"

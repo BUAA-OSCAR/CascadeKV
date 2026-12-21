@@ -3,7 +3,7 @@
 #include "ckv/profile.h"
 #include "ckv/flight.h"
 
-#include <cuda_runtime_api.h>
+#include "backend.h"
 
 #include <algorithm>
 #include <chrono>
@@ -14,10 +14,6 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
-
-#include "cuda/cross_layer.h"
-#include "cuda/mla.h"
-#include "transfer.h"
 
 namespace cascadekv {
 namespace {
@@ -55,6 +51,7 @@ struct Write {
 
 struct Worker::State {
   Geometry g;
+  device::Layout layout;
   ckv_io_t* client = nullptr;
   Queue* queue = nullptr;
   Lane* lane = nullptr;
@@ -80,7 +77,7 @@ struct Worker::State {
     auto offset = shard * bytes;
     return {uintptr_t(write_base) + offset, CKV_WRITE_REGION, offset};
   }
-  cudaStream_t streams[2]{};
+  device::Stream streams[2]{};
   void* scratch[2]{};
   std::unique_ptr<CpuBarrier> barrier;
   std::mutex mutex;
@@ -99,18 +96,18 @@ struct Worker::State {
   Clock::time_point first, last;
   std::deque<Write> buffered;
   struct Copy {
-    cudaEvent_t done;
+    device::Event done;
     Clock::time_point started;
     std::vector<Write> batch;
   };
   std::deque<Copy> pending_copies;
   struct Snapshot {
     void* gpu = nullptr;
-    cudaEvent_t ready = nullptr, free = nullptr;
+    device::Event ready = nullptr, free = nullptr;
   };
   std::vector<Snapshot> ring;
   size_t next = 0;
-  cudaStream_t outbound = nullptr;
+  device::Stream outbound = nullptr;
   std::exception_ptr error;
   std::unique_ptr<std::FILE, decltype(&std::fclose)> trace{nullptr,
                                                            std::fclose};
@@ -128,11 +125,11 @@ struct Worker::State {
 
   void init(const Geometry& shape) {
     g = shape;
-    mla = g.pools.size() > 1;
     if (g.page < 16 || kBlock % g.page || g.layers < 1 || g.width < 1 ||
-        g.blocks < 1 || g.rank < 0 || g.rank >= g.ranks || g.capacity < 1 ||
-        g.pools.empty() || (mla && int(g.pools.size()) != g.layers))
+        g.blocks < 1 || g.rank < 0 || g.rank >= g.ranks || g.capacity < 1)
       throw std::invalid_argument("bad KV geometry");
+    layout.init(g);
+    mla = layout.mla;
     if (auto* prefix = std::getenv("CASCADEKV_IO_TRACE"); prefix && *prefix) {
       auto path = std::string(prefix) + "." + std::to_string(g.rank) + ".csv";
       trace.reset(std::fopen(path.c_str(), "wx"));
@@ -140,7 +137,7 @@ struct Worker::State {
       std::setvbuf(trace.get(), nullptr, _IOLBF, 0);
       std::fputs("kind,bytes,queued_ns,start_ns,end_ns\n", trace.get());
     }
-    check(cudaSetDevice(g.device), "select device");
+    check(device::select(g.device), "select device");
     shared = std::make_unique<ckv::Metadata>(
         g.metadata_socket, g.profile, g.directory, g.fingerprint, g.rank,
         g.ranks, g.capacity, g.stage == Stage::Full);
@@ -154,7 +151,7 @@ struct Worker::State {
       throw std::invalid_argument(
           "replicated storage requires verified MLA with shared metadata");
 
-    bytes = uint64_t(g.layers) * g.width * kBlock * (mla ? 1 : 2);
+    bytes = layout.bytes;
     unit = m.io_unit_size;
     if (!unit || bytes % unit || bytes % 4096 || bytes != m.block_bytes ||
         m.capacity_bytes / bytes < uint64_t(g.capacity) ||
@@ -181,32 +178,29 @@ struct Worker::State {
                  parts ? m.read_qd : 1u);
     // Scheduler and Full share the write path regardless of read chunking.
     if (aggregate && g.width % 16 == 0 && (!mla || g.layers <= 64)) {
-      check(cudaStreamCreateWithFlags(&outbound, cudaStreamNonBlocking),
-            "D2H stream");
+      check(device::create_stream(&outbound), "D2H stream");
       // One 2048-token prefill step, bounded by the host staging pool.
       ring.resize(std::min<size_t>(8, g.staging_bytes / bytes));
       for (auto& slot : ring) {
-        check(cudaMalloc(&slot.gpu, bytes), "save snapshot");
-        check(cudaEventCreateWithFlags(&slot.ready, cudaEventDisableTiming),
-              "snapshot ready");
-        check(cudaEventCreateWithFlags(&slot.free, cudaEventDisableTiming),
-              "snapshot free");
+        check(device::allocate(&slot.gpu, bytes), "save snapshot");
+        check(device::create_event(&slot.ready), "snapshot ready");
+        check(device::create_event(&slot.free), "snapshot free");
       }
     }
     std::fprintf(stderr,
                  "CascadeKV rank %d async_restore=%d snapshot_slots=%zu\n",
                  g.rank, int(g.async), ring.size());
     check(ckv_alloc(client, g.staging_bytes, &base, &ref), "allocate staging");
-    check(cudaHostRegister(base, g.staging_bytes, 0), "pin staging");
+    check(device::pin(base, g.staging_bytes), "pin staging");
     pinned = true;
     if (m.write_bytes) {
-      check(cudaHostRegister(m.write_base, m.write_bytes, 0),
+      check(device::pin(m.write_base, m.write_bytes),
             "pin shared write staging");
       write_base = m.write_base;
       write_bytes = m.write_bytes;
     }
     if (m.shared_bytes) {
-      check(cudaHostRegister(m.shared_base, m.shared_bytes, 0),
+      check(device::pin(m.shared_base, m.shared_bytes),
             "pin shared MLA staging");
       shared_base = m.shared_base;
       shared_bytes = m.shared_bytes;
@@ -218,26 +212,17 @@ struct Worker::State {
                  : cascadekv_lane_create_serial(client, slots.data(),
                                                 slots.size());
     if (!lane) throw std::runtime_error("cannot allocate read lane");
-    uint64_t stream_ids[2], scratch_ids[2]{};
+    uint64_t stream_ids[2];
+    uint64_t scratch_ids[2]{};
     for (int i = 0; i < 2; ++i) {
-      check(cudaStreamCreateWithFlags(&streams[i], cudaStreamNonBlocking),
-            "create CUDA stream");
+      check(device::create_stream(&streams[i]), "create transfer stream");
       stream_ids[i] = uintptr_t(streams[i]);
-      if (mla) {
-        check(cudaMalloc(&scratch[i], bytes), "allocate scatter scratch");
+      if (layout.scratch) {
+        check(device::allocate(&scratch[i], bytes), "allocate scatter scratch");
         scratch_ids[i] = uintptr_t(scratch[i]);
       }
     }
-    // During async prefill, let vLLM's small block-table copies run between
-    // KV batches. Each cross-layer stream waits for its own batch to finish.
-    const int cross_depth = g.async && aggregate ? 1 : 4;
-    queue =
-        mla ? cascadekv_mla_queue_create_pipelined(
-                  g.pools.data(), g.layers, g.width, int64_t(g.blocks) * g.page,
-                  g.device, 4, stream_ids, scratch_ids, bytes, 4)
-            : cascadekv_cross_queue_create_pipelined(
-                  reinterpret_cast<void*>(g.pools[0]), g.layers, g.width,
-                  g.blocks, g.device, 4, stream_ids, g.page, 1, cross_depth);
+    queue = layout.open(g, stream_ids, scratch_ids);
     if (!queue) throw std::runtime_error("cannot create DMA queue");
     owner = std::thread([this, core = m.core] { io_loop(core); });
     if (!parts || g.async) {
@@ -262,25 +247,25 @@ struct Worker::State {
       owner.join();
     }
     for (auto& copy : pending_copies) {
-      cudaEventSynchronize(copy.done);
-      cudaEventDestroy(copy.done);
+      device::wait(copy.done);
+      device::destroy_event(copy.done);
     }
-    if (outbound) cudaStreamSynchronize(outbound);
+    if (outbound) device::drain(outbound);
     for (auto& slot : ring) {
-      if (slot.ready) cudaEventDestroy(slot.ready);
-      if (slot.free) cudaEventDestroy(slot.free);
-      if (slot.gpu) cudaFree(slot.gpu);
+      if (slot.ready) device::destroy_event(slot.ready);
+      if (slot.free) device::destroy_event(slot.free);
+      if (slot.gpu) device::release(slot.gpu);
     }
-    if (outbound) cudaStreamDestroy(outbound);
+    if (outbound) device::destroy_stream(outbound);
     if (queue) cascadekv_queue_destroy(queue);
     if (lane) cascadekv_lane_destroy(lane);
     for (auto p : scratch)
-      if (p) cudaFree(p);
+      if (p) device::release(p);
     for (auto stream : streams)
-      if (stream) cudaStreamDestroy(stream);
-    if (write_base) cudaHostUnregister(write_base);
-    if (shared_base) cudaHostUnregister(shared_base);
-    if (pinned) cudaHostUnregister(base);
+      if (stream) device::destroy_stream(stream);
+    if (write_base) device::unpin(write_base);
+    if (shared_base) device::unpin(shared_base);
+    if (pinned) device::unpin(base);
     if (ref) ckv_free(client, ref);
     if (client) ckv_close(client);
   }
@@ -327,14 +312,14 @@ struct Worker::State {
     while (!pending_copies.empty()) {
       auto event = pending_copies.front().done;
       lock.unlock();
-      auto status = cudaEventQuery(event);
+      auto status = device::query(event);
       lock.lock();
-      if (status == cudaErrorNotReady) return;
+      if (status == device::pending) return;
       check(status, "D2H completion");
       auto& copy = pending_copies.front();
       publish(copy.batch, copy.started);
       pending_copies.pop_front();
-      check(cudaEventDestroy(event), "D2H event release");
+      check(device::destroy_event(event), "D2H event release");
       space.notify_all();
     }
   }
@@ -347,7 +332,7 @@ struct Worker::State {
         if (sched_setaffinity(0, sizeof(mask), &mask))
           throw std::runtime_error("cannot pin NVMe worker");
       }
-      if (aggregate) check(cudaSetDevice(g.device), "writeback GPU");
+      if (aggregate) check(device::select(g.device), "writeback device");
       // Base issues one block at a time even when a step saves many blocks.
       const size_t write_depth = g.stage == Stage::Base ? 1 : 4;
       std::deque<Write> ready;
@@ -580,51 +565,28 @@ struct Worker::State {
       throw std::runtime_error("invalid cache op");
     for (int t = 0; t < kBlock; t += g.page) {
       int64_t page = op.pages[t / g.page];
-      if (page >= g.blocks) throw std::out_of_range("GPU page");
+      if (page >= g.blocks) throw std::out_of_range("device page");
       for (int i = 0; i < g.page; ++i) map[t + i] = page * g.page + i;
     }
   }
 
-  void copy_out(const Op& op, int stage, cudaStream_t stream) {
+  void copy_out(const Op& op, int stage, device::Stream stream) {
     int64_t map[kBlock];
     mapping(op, map);
     auto dst =
         reinterpret_cast<char*>(op.stage ? window(op).host : slots[stage].host);
     if (outbound) {
       auto& slot = ring[next++ % ring.size()];
-      check(cudaStreamWaitEvent(stream, slot.free, 0), "reuse snapshot");
-      check(GatherSnapshot(g.pools.data(), mla, g.layers, g.width, g.page,
-                           op.pages.data(), slot.gpu, stream),
-            "pack snapshot");
-      check(cudaEventRecord(slot.ready, stream), "seal snapshot");
-      check(cudaStreamWaitEvent(outbound, slot.ready, 0), "wait snapshot");
-      check(cudaMemcpyAsync(dst, slot.gpu, bytes, cudaMemcpyDeviceToHost,
-                            outbound),
-            "snapshot D2H");
-      check(cudaEventRecord(slot.free, outbound), "release snapshot");
+      if (device::can_wait_unrecorded || next > ring.size())
+        check(device::wait_on(stream, slot.free), "reuse snapshot");
+      check(layout.save(g, op, map, slot.gpu, true, stream), "pack snapshot");
+      check(device::record(slot.ready, stream), "seal snapshot");
+      check(device::wait_on(outbound, slot.ready), "wait snapshot");
+      check(device::to_host(dst, slot.gpu, bytes, outbound), "snapshot D2H");
+      check(device::record(slot.free, outbound), "release snapshot");
       return;
     }
-    if (!mla) {
-      uint64_t copies = 0;
-      check(cascadekv_cross_layer_dma_batch(
-                reinterpret_cast<void*>(g.pools[0]), dst, map, g.layers, kBlock,
-                g.width, g.blocks, g.page, 0, 0, g.device, stream, &copies),
-            "D2H");
-      return;
-    }
-    for (int t = 0; t < kBlock;) {
-      int end = t + 1;
-      while (end < kBlock && map[end] == map[end - 1] + 1) ++end;
-      for (int layer = 0; layer < g.layers; ++layer) {
-        auto from =
-            reinterpret_cast<const char*>(g.pools[layer]) + map[t] * g.width;
-        check(cudaMemcpyAsync(dst + (layer * kBlock + t) * g.width, from,
-                              (end - t) * g.width, cudaMemcpyDeviceToHost,
-                              stream),
-              "MLA D2H");
-      }
-      t = end;
-    }
+    check(layout.save(g, op, map, dst, false, stream), "D2H");
   }
 };
 
@@ -650,7 +612,7 @@ void Worker::flush() {
 }
 void Worker::save(const std::vector<Op>& writes, uint64_t stream_id) {
   if (writes.empty() || (s->replicated && s->g.rank != 0)) return;
-  auto stream = reinterpret_cast<cudaStream_t>(stream_id);
+  auto stream = reinterpret_cast<device::Stream>(stream_id);
   for (size_t i = 0; i < writes.size();) {
     size_t count = std::min(writes.size() - i, s->slots.size());
     auto needed = private_slots(writes.data() + i, count);
@@ -666,7 +628,7 @@ void Worker::save(const std::vector<Op>& writes, uint64_t stream_id) {
     }
     auto copy_start = s->trace ? Clock::now() : Clock::time_point{};
     std::vector<Write> group;
-    cudaEvent_t done = nullptr;
+    device::Event done = nullptr;
     try {
       group.reserve(count);
       for (size_t k = 0; k < count; ++k) {
@@ -680,21 +642,20 @@ void Worker::save(const std::vector<Op>& writes, uint64_t stream_id) {
         s->copy_out(op, slot, stream);
       }
       if (s->aggregate) {
-        check(cudaEventCreateWithFlags(&done, cudaEventDisableTiming),
-              "create save fence");
-        auto rc = cudaEventRecord(done, s->outbound ? s->outbound : stream);
+        check(device::create_event(&done), "create save fence");
+        auto rc = device::record(done, s->outbound ? s->outbound : stream);
         // Only the producer touches the ring cursor. Fence future H2D on
         // the final gather, leaving SSD reads and snapshot D2H independent.
         // Direct copies still own the original pages until D2H completes.
         auto pages_ready =
             s->outbound ? s->ring[(s->next - 1) % s->ring.size()].ready : done;
         for (auto h2d : s->streams) {
-          if (rc != cudaSuccess) break;
-          rc = cudaStreamWaitEvent(h2d, pages_ready, 0);
+          if (rc != 0) break;
+          rc = device::wait_on(h2d, pages_ready);
         }
         check(rc, "order restore after save");
       } else {
-        check(cudaStreamSynchronize(stream), "save fence");
+        check(device::drain(stream), "save fence");
       }
       {
         std::lock_guard lock(s->mutex);
@@ -717,10 +678,10 @@ void Worker::save(const std::vector<Op>& writes, uint64_t stream_id) {
         s->copying = false;
       }
       s->space.notify_all();
-      auto rc = cudaStreamSynchronize(stream);
-      auto d2h = s->outbound ? cudaStreamSynchronize(s->outbound) : cudaSuccess;
-      if (done) cudaEventDestroy(done);
-      if (rc == cudaSuccess && d2h == cudaSuccess) {
+      auto rc = device::drain(stream);
+      auto d2h = s->outbound ? device::drain(s->outbound) : 0;
+      if (done) device::destroy_event(done);
+      if (rc == 0 && d2h == 0) {
         std::lock_guard lock(s->mutex);
         for (const auto& w : group)
           if (w.stage >= 0) cascadekv_lane_slot(s->lane, w.stage);

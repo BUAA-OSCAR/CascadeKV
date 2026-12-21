@@ -1,0 +1,8 @@
+# CascadeKV functional guide
+
+| Paper | Technique | Source files |
+| --- | --- | --- |
+| §5.2 · Fig. 4 | Asynchronous Chunked I/O Pipeline | [profile.cpp](../cascadekv-core/profile.cpp), [profile.h](../cascadekv-core/include/ckv/profile.h), [nvme.cpp](../cascadekv-core/nvme.cpp), [runtime/transfer.cpp](../cascadekv-core/runtime/transfer.cpp), [runtime/worker.cpp](../cascadekv-core/runtime/worker.cpp)<br>[cuda/backend.cpp](../cascadekv-core/runtime/cuda/backend.cpp), [cuda/cross_layer.cpp](../cascadekv-core/runtime/cuda/cross_layer.cpp), [cuda/mla.cpp](../cascadekv-core/runtime/cuda/mla.cpp), [cuda/scatter.cu](../cascadekv-core/runtime/cuda/scatter.cu)<br>[ascend/backend.cpp](../cascadekv-core/runtime/ascend/backend.cpp), [ascend/copy.cpp](../cascadekv-core/runtime/ascend/copy.cpp) |
+| §5.3 · Fig. 5 | Read-Biased I/O Scheduler | [runtime/worker.cpp](../cascadekv-core/runtime/worker.cpp), [runtime/transfer.cpp](../cascadekv-core/runtime/transfer.cpp), [nvme.cpp](../cascadekv-core/nvme.cpp) |
+| §5.4 · Fig. 6 | KVCache-Native Concurrency Control | [connector.py](../cascadekv-connector/cascadekv/connector.py), [runtime/index.cpp](../cascadekv-core/runtime/index.cpp), [metadata.cpp](../cascadekv-core/metadata.cpp), [server.cpp](../cascadekv-core/server.cpp), [slots.h](../cascadekv-core/include/ckv/slots.h), [runtime/worker.cpp](../cascadekv-core/runtime/worker.cpp), [runtime/transfer.cpp](../cascadekv-core/runtime/transfer.cpp) |
+| §5.5 | Persistence and Consistency | [blob.cpp](../cascadekv-core/blob.cpp), [nvme.cpp](../cascadekv-core/nvme.cpp), [snapshot.cpp](../cascadekv-core/snapshot.cpp), [server.cpp](../cascadekv-core/server.cpp), [slots.h](../cascadekv-core/include/ckv/slots.h) |

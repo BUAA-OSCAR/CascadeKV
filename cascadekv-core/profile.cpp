@@ -3,13 +3,22 @@
 #include "ckv/io.h"
 
 #include <json-c/json.h>
+#include <algorithm>
 #include <memory>
 #include <cmath>
 #include <set>
 #include <stdexcept>
-#include <regex>
+#include <string_view>
 
 namespace ckv {
+static bool valid_bdf(std::string_view bdf) {
+  constexpr auto hex = "0123456789abcdef";
+  return bdf.size() == 12 && bdf[4] == ':' && bdf[7] == ':' && bdf[10] == '.' &&
+         bdf.substr(0, 4).find_first_not_of(hex) == bdf.npos &&
+         bdf.substr(5, 2).find_first_not_of(hex) == bdf.npos &&
+         bdf.substr(8, 2).find_first_not_of(hex) == bdf.npos && bdf[8] <= '1' &&
+         bdf[11] >= '0' && bdf[11] <= '7';
+}
 Profile Profile::load(const char* path) {
   std::unique_ptr<json_object, decltype(&json_object_put)> json(
       json_object_from_file(path), json_object_put);
@@ -42,11 +51,10 @@ Profile Profile::load(const char* path) {
     throw std::invalid_argument(
         "exclusive scratch NVMe access must be explicitly enabled");
   auto* devs = field("devices", json_type_array);
-  const std::regex bdf("[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\\.[0-7]");
   std::set<std::string> used;
   for (size_t i = 0; i < json_object_array_length(devs); i++) {
     const auto* s = json_object_get_string(json_object_array_get_idx(devs, i));
-    if (!s || !std::regex_match(s, bdf) || !used.insert(s).second)
+    if (!s || !valid_bdf(s) || !used.insert(s).second)
       throw std::invalid_argument("missing or duplicate PCIe device");
     p.devices.emplace_back(s);
   }

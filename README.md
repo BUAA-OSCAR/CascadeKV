@@ -30,8 +30,8 @@ GPU eviction or a service restart.
   prefix index across compatible engines on the same host and restores it
   from the latest SPDK Blobstore snapshot after a restart.
 - **Native vLLM Integration.** Use [`--kv-transfer-config`](examples/qwen2.5-14b-tp2/connector.json)
-  on stock vLLM to restore KVCache synchronously or asynchronously across
-  tensor-parallel workers.
+  with CUDA or [vLLM-Ascend](#ascend-npu) for synchronous or asynchronous
+  KVCache restores.
 
 ## Repository guide
 
@@ -42,8 +42,9 @@ The [connector](cascadekv-connector/) passes vLLM requests to the
 | Path | What to look for |
 | --- | --- |
 | [cascadekv-core/](cascadekv-core/) | NVMe striping, Blobstore allocation, queue priorities, shared metadata and index recovery. |
-| [cascadekv-core/runtime/](cascadekv-core/runtime/) | Prefix matching, read and save plans, staging, chunk scheduling, CUDA transfers and writeback. |
-| [cascadekv-connector/](cascadekv-connector/) | vLLM callbacks, GPU tensor registration and Python bindings. |
+| [cascadekv-core/runtime/](cascadekv-core/runtime/) | Shared prefix matching, read and save plans, staging, chunk scheduling and writeback. |
+| [runtime/cuda/](cascadekv-core/runtime/cuda/) and [runtime/ascend/](cascadekv-core/runtime/ascend/) | GPU and NPU backends for KVCache snapshots and host transfers. |
+| [cascadekv-connector/](cascadekv-connector/) | vLLM callbacks, GPU and NPU tensor registration, and Python bindings. |
 | [spdk/](spdk) | Pinned upstream submodule providing the NVMe driver, DMA memory and Blobstore. |
 | [examples/](examples/qwen2.5-14b-tp2/) | `connector.json` configures vLLM integration. `io.json` describes devices, CPU placement and storage geometry. |
 | [tests/](tests/) | Host tests, Python connector checks and a destructive [NVMe hardware test](tests/nvme_roundtrip.cpp). |
@@ -192,6 +193,22 @@ curl -fsS http://127.0.0.1:8000/metrics | grep '^vllm:external_prefix_cache_hits
   release outstanding leases. Remove stale socket or barrier files only
   after confirming their owners have exited.
 
+### Ascend NPU
+
+Use vLLM-Ascend 0.18.0 with matching PyTorch, `torch_npu` and CANN.
+Source the CANN environment. For NVMe storage, follow step 1 and replace
+the pip install command with the following.
+
+```bash
+CMAKE_ARGS="-DCASCADEKV_ASCEND=ON" python -m pip install .
+```
+
+Use a separate storage pool for Ascend. Set `block_bytes` to the size of
+256 tokens of KVCache across all layers on one rank. The connector supports
+contiguous FP16 or BF16 tensor pairs for GQA and MLA. Quantized and NZ
+layouts are unsupported. Start with `--enforce-eager --block-size 128`
+and a fixed numeric `PYTHONHASHSEED`.
+
 ### Development
 
 For MLA debugging, `CASCADEKV_DEVICE_TRACE=1` enables CUDA timing in the
@@ -235,5 +252,5 @@ If you use CascadeKV in your research, please cite our FAST '27 paper.
 
 ## License
 
-CascadeKV is licensed under [Apache 2.0](LICENSE). The [Figure 10 benchmark](AE/Figure10/chunk_pipeline.c)
-is marked BSD-3-Clause. [SPDK and its dependencies](spdk/LICENSE) retain their own licenses.
+CascadeKV is licensed under the [Apache License 2.0](LICENSE).
+[SPDK and its dependencies](spdk/LICENSE) retain their own licenses.

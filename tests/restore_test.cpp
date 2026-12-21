@@ -43,6 +43,7 @@ static std::atomic<bool> tail_seen{false};
 int ScatterMla(const uint64_t*, MlaBlock* jobs, int64_t count, int64_t, int64_t,
                int, void*, void*, int64_t, cudaEvent_t*,
                const MlaRange* ranges) {
+  if (count == 4) return cudaSuccess;  // Disjoint chunks share one batch.
   if (!ranges || count != 1 || jobs->skip != 37) return cudaErrorInvalidValue;
   auto [offset, bytes] = ranges[0];
   if (offset == block / 2 && bytes == mla_bytes - offset)
@@ -154,6 +155,23 @@ int main() {
   uint64_t layers[27],
       scratch[] = {uintptr_t(gpu.data()), uintptr_t(gpu.data() + block)};
   std::fill_n(layers, 27, uintptr_t(gpu.data()));
+  // Out-of-order chunks can share a slot map. Overlaps and independent
+  // mappings that alias the same physical pages must still fall back.
+  MlaBlock batch[4];
+  std::fill_n(batch, 4, MlaBlock{host.data(), map.data(), tokens, 37, 0});
+  MlaRange ranges[] = {{3072, 1024}, {0, 1024}, {2048, 1024}, {1024, 1024}};
+  auto submit = [&] {
+    return RestoreMlaTimed(layers, batch, 4, 27, 1152, tokens, 0, gpu.data(),
+                           host.data(), block, nullptr, ranges);
+  };
+  CHECK(submit() == cudaSuccess);
+  ranges[3].bytes += 16;
+  CHECK(submit() == -1);
+  ranges[3].bytes -= 16;
+  auto alias = map;
+  batch[3].slots = alias.data();
+  CHECK(submit() == -1);
+
   q = cascadekv_mla_queue_create_pipelined(layers, 27, 1152, tokens, 0, 4,
                                            streams, scratch, block, 2);
   auto* lane = cascadekv_lane_create(&client, slots, 1, 2);
