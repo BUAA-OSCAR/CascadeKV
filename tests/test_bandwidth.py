@@ -40,6 +40,18 @@ class Bandwidth(unittest.TestCase):
         for _, start, end, copy, done in samples:
             self.assertTrue(0 < start < end <= copy < done)
 
+    def test_single_rank_and_missing_rank(self):
+        engine = self.root / "engine.json"
+        engine.write_text('{"tensor_parallel_size": 1}')
+        self.emit("rank-0", (100, 10, 20, 30, 40), (40, 50, 60, 60, 70))
+        [row] = bw.measure(self.root, "cascadekv", "vllm")
+        self.assertEqual(row["read_bytes"], 140)
+        self.assertEqual(row["ssd_active_s"], 20e-9)
+        self.assertEqual(row["either_active_s"], 40e-9)
+        engine.write_text('{"tensor_parallel_size": 2}')
+        with self.assertRaises(FileNotFoundError):
+            bw.measure(self.root, "cascadekv", "vllm")
+
     def test_two_ranks_and_shared_fence(self):
         self.emit("rank-0", (100, 10, 30, 50, 70), (100, 15, 20, 50, 70))
         self.emit("rank-1", (100, 20, 40, 45, 60), (100, 55, 65, 80, 90))

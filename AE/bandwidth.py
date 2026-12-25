@@ -69,7 +69,12 @@ def transfers(root, case):
     import numpy as np
 
     if case == "cascadekv":
-        for rank in range(2):
+        # Honor the recorded TP size. Legacy AE runs used two ranks.
+        engine = root / "engine.json"
+        ranks = read(engine).get("tensor_parallel_size", 2) if engine.exists() else 2
+        if type(ranks) is not int or ranks < 1:
+            raise ValueError("invalid tensor_parallel_size")
+        for rank in range(ranks):
             # One row per SSD chunk, with its matching GPU batch.
             samples = load(root / f"rank-{rank}.bin")
             if np.any(samples[:, 0] <= 0) or np.any(samples[:, 2] > samples[:, 3]):
