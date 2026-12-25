@@ -39,8 +39,8 @@ python3 tests/uring_worker.py "$b/ckv-meta" "$b/uring_gpu_test"
 python3 tests/uring_vllm.py /path/to/Qwen2.5-14B "$b/ckv-meta" "$TMPDIR"
 ```
 
-CTest exercises real O_DIRECT files, boundary offsets, 48 MiB and padded
-47 MiB blocks, short reads, CQE aggregation, read priority, a truncated
+CTest exercises real O_DIRECT files, boundary offsets, 48 MiB, 47 MiB
+and 7776 KiB blocks, exact tail transfers, short reads, CQE aggregation, read priority, a truncated
 snapshot, two invalid snapshots, and a host CUDA shim for the full Worker.
 The optional GPU test runs that Worker against CUDA instead. The vLLM smoke
 test uses an offline BF16 model, TP=1, a fixed seed, no parameter offload and
@@ -64,15 +64,30 @@ layout change. Stop the workers before gracefully terminating the owner.
   Verify the mount before starting. Its parent must exist. After initialization,
   reopen the same path with the same physical geometry. An incompatible,
   incomplete or corrupt pool fails closed. No raw NVMe configuration is used.
-- Each blob is one preallocated 1 GiB file. Capacity counts KV blocks. For
-  48 MiB blocks, 21 fit per file and the example reserves two files. Each
-  process currently holds one descriptor per blob. Size the FD limit and
-  shared memory accordingly. Shared write staging uses about 1 GiB at this
-  geometry, in addition to the worker's private staging.
-- The calculated chunk is rounded up to a power of two. A final partial chunk
-  is zero-padded in its staging slot. Both reads and writes issue a single SQE
-  per physical chunk. Kernel splitting is independent. A block write completes
-  once, after every child finishes. The same host pages feed CUDA and direct I/O.
+- Each full file holds the whole number of contiguous KV blocks that
+  brings its size closest to 1 GiB. Ties round up.
+  Its size is the number of assigned blocks times the 4 KiB-aligned payload
+  size. The last file holds only the remaining blocks. With 48 MiB blocks,
+  21 fit per file. With 7776 KiB MLA blocks, 135 fit in 1025.15625 MiB.
+  Each worker holds one descriptor per file. Shared write staging uses
+  about 1 GiB in addition to the worker's private staging.
+- Omit `chunk_sizing.seq_kib` for automatic sizing without a calibration run.
+  On profile load, the backend finds the storage filesystem's block device
+  and reads its queue limits under `/sys/dev/block`. Partitions use the
+  parent queue. The estimate uses the smallest of 1024 KiB, the software and
+  hardware transfer limits, and one segment per base page (capped by
+  `max_segment_size`). Missing limits are ignored. The estimate rounds down
+  to a power of two, with a 4 KiB minimum and 1024 KiB fallback.
+  Set `seq_kib` explicitly to override detection or reopen an existing pool
+  with its original size. The checkpoint identity includes the chunk size.
+- This estimate is a floor for nominal chunk sizing. The pipeline window
+  and 32-piece limit can make chunks larger. Filesystem extent boundaries
+  and kernel limits can still split I/O.
+- Data files and staging share the same packed layout. With a 512 KiB
+  estimate and QD 32, a 7776 KiB block uses 15 full SQEs and one 96 KiB
+  SQE. Each completion is checked against the submitted length.
+- Packed pools use the uring-v2 checkpoint identity. Use a fresh directory
+  for this format. Old padded snapshots are rejected and never migrated in place.
 - One ring per worker uses 128 SQ entries and 256 CQ entries. `read_qd`
   caps combined in-flight data SQEs per worker. With TP=1 this is the
   application depth. The example uses 32, 2 MiB chunks and a 96 MiB pipeline

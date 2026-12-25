@@ -2,13 +2,54 @@
 #include "ckv/profile.h"
 #include "ckv/io.h"
 #include <json-c/json.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
+#include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <set>
 #include <stdexcept>
 
 namespace ckv {
+namespace {
+namespace fs = std::filesystem;
+
+uint32_t default_seq_kib(fs::path path, uint32_t fallback) {
+  // Pool creation may follow profile loading. Use the nearest existing parent.
+  struct stat st {};
+  while (stat(path.c_str(), &st) != 0) {
+    if (errno != ENOENT || path == path.root_path()) return fallback;
+    path = path.parent_path();
+  }
+  auto dev = fs::path("/sys/dev/block") /
+             (std::to_string(major(st.st_dev)) + ":" +
+              std::to_string(minor(st.st_dev)));
+  std::error_code ec;
+  if (fs::exists(dev / "partition", ec)) dev /= "..";
+  auto queue = dev / "queue";
+  auto read_limit = [&](const char* name) -> uint64_t {
+    uint64_t value = 0;
+    std::ifstream in(queue / name);
+    return in >> value && value <= UINT32_MAX ? value : 0;
+  };
+  auto sectors = read_limit("max_sectors_kb");
+  auto hw = read_limit("max_hw_sectors_kb");
+  auto segments = read_limit("max_segments");
+  auto segment_bytes = read_limit("max_segment_size");
+  auto page = sysconf(_SC_PAGESIZE);
+  auto seq = queue_seq_kib(fallback, sectors, hw, segments, segment_bytes,
+                           page > 0 ? page : 4096);
+  std::fprintf(stderr, "CascadeKV io_uring dev=%u:%u seq_kib=%u (%s)\n",
+               major(st.st_dev), minor(st.st_dev), seq,
+               sectors || hw || (segments && segment_bytes) ? "queue" : "fallback");
+  return seq;
+}
+}  // namespace
+
 Profile Profile::load(const char* path) {
   std::unique_ptr<json_object, decltype(&json_object_put)> root(
       json_object_from_file(path), json_object_put);
@@ -42,11 +83,15 @@ Profile Profile::load(const char* path) {
   p.snapshot_interval_ms = integer("snapshot_interval_ms", 1, INT32_MAX, 5000);
   p.read_qd = integer("read_qd", 1, 128, 32);
   p.priority = json_object_get_boolean(get("read_priority", json_type_boolean));
-  p.seq_kib = 512;
   if (json_object_get_boolean(
           json_object_object_get(root.get(), "replicated_mla")))
     throw std::invalid_argument("replicated MLA requires SPDK");
-  if (auto* params = json_object_object_get(root.get(), "chunk_sizing")) {
+  auto* params = json_object_object_get(root.get(), "chunk_sizing");
+  if (params && !json_object_is_type(params, json_type_object))
+    throw std::invalid_argument("chunk_sizing");
+  if (!params || !json_object_object_get(params, "seq_kib"))
+    p.seq_kib = default_seq_kib(p.storage_path, p.seq_kib);
+  if (params) {
     auto number = [&](const char* name, double def) {
       auto* v = json_object_object_get(params, name);
       if (!v) return def;
@@ -57,8 +102,6 @@ Profile Profile::load(const char* path) {
         throw std::invalid_argument(name);
       return n;
     };
-    if (!json_object_is_type(params, json_type_object))
-      throw std::invalid_argument("chunk_sizing");
     p.control_us = number("control_us", p.control_us);
     p.ssd_gib_s = number("ssd_gib_s", p.ssd_gib_s);
     p.h2d_gib_s = number("h2d_gib_s", p.h2d_gib_s);
@@ -98,7 +141,7 @@ uint64_t Profile::chunk_bytes() const {
   return size;
 }
 std::string Profile::storage_identity() const {
-  return "uring-v1/" + std::to_string(ranks) + "/" + std::to_string(capacity) +
+  return "uring-v2/" + std::to_string(ranks) + "/" + std::to_string(capacity) +
          "/" + std::to_string(block_bytes) + "/" +
          std::to_string(chunk_bytes()) + "/" + storage_path;
 }

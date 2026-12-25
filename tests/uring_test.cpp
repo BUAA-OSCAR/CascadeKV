@@ -31,24 +31,42 @@ struct Scratch {
     fs::remove_all(path, err);
   }
 };
-void run(uint64_t block) {
+void run(uint64_t block, uint64_t expected_piece, uint64_t last,
+         uint32_t override_kib = 1024) {
+  const auto capacity = last + 1;
   Scratch tmp;
   const auto config = tmp.path / "io.json";
   auto path = tmp.path / "store";
-  std::ofstream(config) << R"({"backend":"io_uring","storage_path":)" << path
+  std::ofstream file_config(config);
+  file_config << R"({"backend":"io_uring","storage_path":)" << path
                         << R"(,"block_bytes":)" << block
-                        << R"(,"capacity":22,"read_qd":32,"ranks":1,
-         "read_priority":true,"cores":[0],"snapshot_core":1})";
+                        << R"(,"capacity":)" << capacity
+                        << R"(,"read_qd":32,"ranks":1,
+         "read_priority":true,"cores":[0],"snapshot_core":1)";
+  if (override_kib)
+    file_config << R"(,"chunk_sizing":{"seq_kib":)" << override_kib << "}";
+  file_config << "}";
+  file_config.close();
   auto cfg = Profile::load(config.c_str());
+  if (override_kib) REQUIRE(cfg.seq_kib == override_kib);
+  REQUIRE(cfg.seq_kib >= 4 && !(cfg.seq_kib & (cfg.seq_kib - 1)));
   auto name = "test-" + std::to_string(getpid());
   auto piece = cfg.chunk_bytes(), stride = cfg.slot_bytes();
-  REQUIRE(piece == 2 * MiB && stride == 48 * MiB);
-  REQUIRE(file::locate(21, stride).offset == 20 * stride);
-  REQUIRE(file::locate(22, stride).file == 1 &&
-          !file::locate(22, stride).offset);
+  REQUIRE(piece == expected_piece && stride == block);
+  REQUIRE(file::blocks_per_blob(stride) == last);
+  auto distance = [&](uint64_t n) {
+    auto size = n * block;
+    return std::max(size, file::target_blob_size) -
+           std::min(size, file::target_blob_size);
+  };
+  REQUIRE(distance(last) <= distance(last - 1));
+  REQUIRE(distance(last) <= distance(last + 1));
+  REQUIRE(file::locate(last, stride).offset == (last - 1) * stride);
+  REQUIRE(file::locate(capacity, stride).file == 1 &&
+          !file::locate(capacity, stride).offset);
   auto device = open_snapshot_device(cfg, name);
   const auto identity = cfg.storage_identity();
-  Snapshot state(*device, 22, 1, identity);
+  Snapshot state(*device, capacity, 1, identity);
   REQUIRE(state.load().empty());
   ckv_io_t* c = nullptr;
   REQUIRE(!ckv_open(config.c_str(), 0, 1, name.c_str(), &c));
@@ -82,48 +100,58 @@ void run(uint64_t block) {
   };
   REQUIRE(ckv_read(c, 0, ref, 0, 0, piece, &id) == -EINVAL);
   REQUIRE(ckv_read(c, 1, ref, 1, 0, piece, &id) == -EINVAL);
-  REQUIRE(ckv_read(c, 23, ref, 0, 0, piece, &id) == -EINVAL);
-  REQUIRE(!ckv_write(c, 21, ref, 0, 0, block, &id));
+  REQUIRE(ckv_read(c, capacity + 1, ref, 0, 0, piece, &id) == -EINVAL);
+  auto first = path / "data/blob_000000.dat";
+  auto second = path / "data/blob_000001.dat";
+  REQUIRE(fs::file_size(first) == last * block);
+  REQUIRE(fs::file_size(second) == block);
+  // Keep the adjacent slot intact while writing a non-full final piece.
+  b[block] = 0xa5;
+  shared[block] = 0xa5;
+  REQUIRE(!ckv_write(c, last, ref, 0, 0, block, &id));
   expected[id] = block;
-  REQUIRE(!ckv_write(c, 22, CKV_WRITE_REGION, 0, 0, block, &id));
+  REQUIRE(!ckv_write(c, capacity, CKV_WRITE_REGION, 0, 0, block, &id));
   expected[id] = block;
   REQUIRE(ckv_free(c, ref) == -EBUSY);
   drain();
+  REQUIRE(b[block] == 0xa5 && shared[block] == 0xa5);
+  REQUIRE(fs::file_size(first) == last * block);
+  REQUIRE(fs::file_size(second) == block);
   std::memset(b, 0xff, 2 * stride);
   for (unsigned j = 0; j < 2; j++)
     for (uint64_t pos = 0; pos < block; pos += piece) {
       auto len = std::min(piece, block - pos);
-      REQUIRE(!ckv_read(c, 21 + j, ref, j * stride + pos, pos, len, &id));
+      REQUIRE(!ckv_read(c, last + j, ref, j * stride + pos, pos, len, &id));
       expected[id] = len;
     }
   drain();
   REQUIRE(ckv_read_bytes(c) == 2 * block);
   for (size_t i = 0; i < stride; ++i) {
-    REQUIRE(b[i] == (i < block ? i / piece + 1 : 0));
-    REQUIRE(b[i + stride] == (i < block ? 200 - i / piece : 0));
+    REQUIRE(b[i] == i / piece + 1);
+    REQUIRE(b[i + stride] == 200 - i / piece);
   }
   auto stats = ckv_uring_counters(c);
-  REQUIRE(stats.reads == 48 && stats.writes == 48 && stats.completed == 96);
-  REQUIRE(stats.peak == 32 && !stats.outstanding);
+  const auto count = 2 * ((block + piece - 1) / piece);
+  REQUIRE(stats.reads == count && stats.writes == count &&
+          stats.completed == 2 * count);
+  REQUIRE(stats.peak == std::min<uint64_t>(32, count) && !stats.outstanding);
   std::printf("SQEs read=%lu write=%lu peak=%u\n", stats.reads, stats.writes,
               stats.peak);
   // A competing write must wait for foreground reads, then make progress.
   REQUIRE(!ckv_write(c, 1, ref, 0, 0, block, &id));
   expected[id] = block;
-  REQUIRE(!ckv_read(c, 22, ref, stride, 0, block, &id));
+  REQUIRE(!ckv_read(c, capacity, ref, stride, 0, block, &id));
   expected[id] = block;
   ckv_result result{};
   REQUIRE(ckv_poll(c, &result, 1) == 0);
-  REQUIRE(ckv_uring_counters(c).writes == 48);
+  REQUIRE(ckv_uring_counters(c).writes == count);
   drain();
-  // Truncate the unused tail of the second scratch file to induce short I/O.
-  auto second = path / "data/blob_000001.dat";
-  fs::resize_file(second, stride);
-  REQUIRE(!ckv_read(c, 22, ref, 0, 0, block, &id));
+  // EOF on the payload boundary is valid. A missing 4 KiB must fail.
+  REQUIRE(!ckv_read(c, capacity, ref, 0, 0, block, &id));
   expected[id] = block;
   drain();
-  fs::resize_file(second, stride - piece);
-  REQUIRE(!ckv_read(c, 22, ref, 0, 0, block, &id));
+  fs::resize_file(second, block - 4096);
+  REQUIRE(!ckv_read(c, capacity, ref, 0, 0, block, &id));
   int rc = 0;
   do {
     rc = ckv_poll(c, &result, 1);
@@ -131,38 +159,56 @@ void run(uint64_t block) {
   REQUIRE(rc == 1 && result.request_id == id && result.status == -EIO &&
           !result.completed_bytes);
   REQUIRE(!ckv_uring_counters(c).outstanding);
-  fs::resize_file(second, file::blob_size);
+  fs::resize_file(second, block);
   REQUIRE(!ckv_free(c, ref));
   owner.reset();
-  state.save({{0, 1, "key-a", {21}}});  // A, generation 2
-  state.save({{1, 2, "key-b", {22}}});  // B, generation 3
+  state.save({{0, 1, "key-a", {last}}});  // A, generation 2
+  state.save({{1, 2, "key-b", {capacity}}});  // B, generation 3
+  device.reset();
+  REQUIRE(identity.find("uring-v2/") == 0);
+  device = open_snapshot_device(cfg, name);
+  bool wrong_layout = false;
+  try {
+    auto legacy = "uring-v1/" + identity.substr(9);
+    Snapshot(*device, capacity, 1, legacy).load();
+  } catch (const std::runtime_error&) {
+    wrong_layout = true;
+  }
+  REQUIRE(wrong_layout);
   device.reset();
   auto meta = path / "metadata";
   fs::resize_file(meta / "snapshot_B.dat", 4097);
   device = open_snapshot_device(cfg, name);
-  Snapshot recovered(*device, 22, 1, identity);
+  Snapshot recovered(*device, capacity, 1, identity);
   auto rows = recovered.load();
   REQUIRE(rows.size() == 1 && rows[0].key == "key-a" &&
-          rows[0].extents.at(0) == 21);
+          rows[0].extents.at(0) == last);
   device.reset();
   for (auto filename : {"snapshot_A.dat", "snapshot_B.dat"})
     fs::resize_file(meta / filename, 0);
   device = open_snapshot_device(cfg, name);
   bool rejected = false;
   try {
-    Snapshot(*device, 22, 1, identity).load();
+    Snapshot(*device, capacity, 1, identity).load();
   } catch (const std::runtime_error&) {
     rejected = true;
   }
   REQUIRE(rejected);
   std::printf(
-      "PASS block=%lu chunk=%lu stride=%lu cross-file, padding, CQE, snapshot "
+      "PASS block=%lu chunk=%lu stride=%lu cross-file, exact tail, CQE, snapshot "
       "recovery\n",
       block, piece, stride);
 }
 int main() try {
-  run(48 * MiB);
-  run(47 * MiB);
+  REQUIRE(queue_seq_kib(1024, 1280, 2048, 128, UINT32_MAX, 4096) == 512);
+  REQUIRE(queue_seq_kib(1024, 768, 2048, 256, UINT32_MAX, 4096) == 512);
+  REQUIRE(queue_seq_kib(1024, 2048, 256, 256, 4096, 4096) == 256);
+  REQUIRE(queue_seq_kib(1024, 0, 0, 0, 0, 4096) == 1024);
+  REQUIRE(queue_seq_kib(1024, 4096, 4096, 512, 65536, 4096) == 1024);
+  run(48 * MiB, 2 * MiB, 21, 0);
+  run(47 * MiB, 2 * MiB, 22);
+  run(7776 * 1024, MiB, 135);
+  run(7776 * 1024, MiB / 2, 135, 512);
 } catch (const std::exception& e) {
   std::fprintf(stderr, "uring test: %s\n", e.what());
   return 1;

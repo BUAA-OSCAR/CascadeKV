@@ -156,7 +156,7 @@ struct Worker::State {
 #ifdef CKV_URING
     slot_bytes = m.slot_bytes;
     if (slot_bytes < bytes || g.staging_bytes < slot_bytes)
-      throw std::invalid_argument("staging cannot hold a padded block");
+      throw std::invalid_argument("staging cannot hold a KV block");
 #endif
     unit = m.io_unit_size;
     if (!unit || bytes % unit || bytes % 4096 || bytes != m.block_bytes ||

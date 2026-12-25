@@ -11,8 +11,6 @@
   "snapshot_interval_ms": 5000,
   "chunk_sizing": {
     "control_us": 20,
-    "ssd_gib_s": 9.413,
-    "h2d_gib_s": 24,
-    "seq_kib": 512
+    "h2d_gib_s": 24
   }
 }

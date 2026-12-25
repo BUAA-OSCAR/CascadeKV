@@ -6,13 +6,27 @@
 #include <vector>
 
 namespace ckv {
+#ifdef CKV_URING
+// Estimate one scatter/gather segment per base page, without assuming
+// adjacent physical pages. Round down so power-of-two sizing fits the limit.
+inline uint32_t queue_seq_kib(uint32_t fallback, uint64_t max_kib,
+                              uint64_t hw_kib, uint64_t segments,
+                              uint64_t segment_bytes, uint64_t page_bytes) {
+  uint64_t limit = fallback;
+  if (max_kib) limit = std::min(limit, max_kib);
+  if (hw_kib) limit = std::min(limit, hw_kib);
+  if (segments && segment_bytes)
+    limit = std::min(limit, segments * std::min(segment_bytes, page_bytes) / 1024);
+  uint32_t seq = 4;
+  while (seq <= limit / 2) seq *= 2;
+  return seq;
+}
+#endif
 struct Profile {
 #ifdef CKV_URING
   std::string storage_path;
-  uint64_t slot_bytes() const {
-    auto piece = chunk_bytes();
-    return ((block_bytes + piece - 1) / piece) * piece;
-  }
+  // Both staging and file slots use the exact 4 KiB-aligned payload size.
+  uint64_t slot_bytes() const { return block_bytes; }
 #endif
   std::vector<std::string> devices;
   std::vector<int> cores;

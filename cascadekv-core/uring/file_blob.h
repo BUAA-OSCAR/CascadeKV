@@ -23,9 +23,14 @@ struct Fd {
 struct Address {
   uint64_t file, offset;
 };
-constexpr uint64_t blob_size = 1ull << 30;
+constexpr uint64_t target_blob_size = 1ull << 30;
+inline uint64_t blocks_per_blob(uint64_t stride) {
+  // Round the number of complete KV blocks to the nearest integer, ties up.
+  // Profile::load guarantees 0 < stride <= 1 GiB.
+  return (target_blob_size + stride / 2) / stride;
+}
 inline Address locate(uint64_t id, uint64_t stride) {
-  auto count = blob_size / stride;
+  auto count = blocks_per_blob(stride);
   return {(id - 1) / count, (id - 1) % count * stride};
 }
 uint64_t stage_bytes(const Profile&);

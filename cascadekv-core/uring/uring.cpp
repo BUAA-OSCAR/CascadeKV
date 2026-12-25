@@ -12,6 +12,11 @@
 
 namespace {
 using Clock = std::chrono::steady_clock;
+struct Request;
+struct Completion {
+  Request* parent;
+  uint64_t length;
+};
 struct Request {
   uint64_t id, offset, size, issued = 0;
   int fd, error = 0;
@@ -19,6 +24,9 @@ struct Request {
   bool write;
   unsigned pending = 0;
   Clock::time_point queued;
+  // CQEs may arrive out of order. All full SQEs share an immutable tag;
+  // a short final SQE carries its own expected length until the parent drains.
+  Completion full{}, tail{};
   bool ready() const { return !error && issued < size; }
 };
 struct Mapping {
@@ -94,17 +102,16 @@ struct ckv_io {
       return -EINVAL;
     if (!shared && region != 1) return -EINVAL;
     auto& mem = shared ? stage : local;
-    const uint64_t padded = (len + chunk - 1) / chunk * chunk;
-    if (!mem.base || off > mem.size || padded > mem.size - off ||
+    if (!mem.base || off > mem.size || len > mem.size - off ||
         off % stride != pos)
       return -EINVAL;
     auto where = ckv::file::locate(id, stride);
-    if (write && len < padded)
-      std::memset(mem.base + off + len, 0, padded - len);
     auto* q = free.back();
     free.pop_back();
     *q = {++sequence, where.offset + pos, len,   0, pool.files[where.file],
           0,          mem.base + off,     write, 0, Clock::now()};
+    q->full = {q, chunk};
+    q->tail = {q, len % chunk};
     active.push_back(q);
     *out = q->id;
     return 0;
@@ -116,16 +123,16 @@ struct ckv_io {
       auto* sqe = io_uring_get_sqe(&ring);
       if (!sqe) break;
       auto* ptr = q.data + q.issued;
+      auto& tag = q.size - q.issued < chunk ? q.tail : q.full;
       if (q.write) {
-        io_uring_prep_write(sqe, q.fd, ptr, chunk, q.offset + q.issued);
+        io_uring_prep_write(sqe, q.fd, ptr, tag.length, q.offset + q.issued);
         ++writing;
       } else {
-        io_uring_prep_read(sqe, q.fd, ptr, chunk, q.offset + q.issued);
-        bytes.fetch_add(std::min(chunk, q.size - q.issued),
-                        std::memory_order_relaxed);
+        io_uring_prep_read(sqe, q.fd, ptr, tag.length, q.offset + q.issued);
+        bytes.fetch_add(tag.length, std::memory_order_relaxed);
       }
-      io_uring_sqe_set_data(sqe, &q);
-      q.issued += chunk;
+      io_uring_sqe_set_data(sqe, &tag);
+      q.issued += tag.length;
       ++q.pending;
       ++stats.outstanding;
       stats.peak = std::max(stats.peak, stats.outstanding);
@@ -172,8 +179,9 @@ struct ckv_io {
     unsigned head, count = 0;
     io_uring_cqe* cqe;
     io_uring_for_each_cqe(&ring, head, cqe) {
-      auto* q = static_cast<Request*>(io_uring_cqe_get_data(cqe));
-      if (cqe->res != int(chunk) && !q->error)
+      auto* tag = static_cast<Completion*>(io_uring_cqe_get_data(cqe));
+      auto* q = tag->parent;
+      if (cqe->res != int(tag->length) && !q->error)
         q->error = cqe->res < 0 ? cqe->res : -EIO;
       --q->pending;
       --stats.outstanding;

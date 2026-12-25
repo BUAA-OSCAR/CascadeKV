@@ -26,11 +26,11 @@ int directory(const std::string& path, bool create) {
   return open(path.c_str(), O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
 }
 
-void allocate(int fd) {
-  int rc = posix_fallocate(fd, 0, blob_size);
+void allocate(int fd, uint64_t bytes) {
+  int rc = posix_fallocate(fd, 0, bytes);
   if (rc)
     throw std::system_error(rc, std::generic_category(),
-                            "preallocate 1 GiB blob");
+                            "preallocate data blob");
   check(fdatasync(fd), "sync new blob");
 }
 void validate(int fd, const std::string& path, uint64_t length) {
@@ -39,15 +39,18 @@ void validate(int fd, const std::string& path, uint64_t length) {
   if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid() ||
       uint64_t(st.st_size) != length)
     throw std::runtime_error("unexpected file geometry or ownership: " + path);
+}
+void validate_direct(int fd, const std::string& path) {
 #ifdef STATX_DIOALIGN
-  if (length == blob_size) {
-    struct statx x {};
-    if (!statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &x) &&
-        (x.stx_mask & STATX_DIOALIGN) &&
-        (!x.stx_dio_mem_align || !x.stx_dio_offset_align ||
-         4096 % x.stx_dio_mem_align || 4096 % x.stx_dio_offset_align))
-      throw std::runtime_error("unsupported O_DIRECT alignment: " + path);
-  }
+  struct statx x {};
+  if (!statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &x) &&
+      (x.stx_mask & STATX_DIOALIGN) &&
+      (!x.stx_dio_mem_align || !x.stx_dio_offset_align ||
+       4096 % x.stx_dio_mem_align || 4096 % x.stx_dio_offset_align))
+    throw std::runtime_error("unsupported O_DIRECT alignment: " + path);
+#else
+  (void)fd;
+  (void)path;
 #endif
 }
 }  // namespace
@@ -71,15 +74,21 @@ Pool::Pool(const Profile& cfg, const std::string& name, bool owner)
   if (owner)
     check(flock(data, LOCK_EX | LOCK_NB), "pool still has live workers");
   if (!owner) check(flock(data, LOCK_SH | LOCK_NB), "pool is being recovered");
-  auto count = locate(cfg.extent_count(), cfg.slot_bytes()).file + 1;
-  for (uint64_t i = 0; i < count; ++i) {
+  const auto stride = cfg.slot_bytes();
+  const auto per_file = blocks_per_blob(stride);
+  auto remaining = cfg.extent_count();
+  for (uint64_t i = 0; remaining; ++i) {
+    const auto blocks = std::min(remaining, per_file);
+    const auto bytes = blocks * stride;
     char file[64];
     snprintf(file, sizeof(file), "blob_%06lu.dat", i);
     auto flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_DIRECT;
     if (fresh) flags |= O_CREAT | O_EXCL;
     files.emplace_back(openat(data, file, flags, 0600), file);
-    if (fresh) allocate(files.back());
-    validate(files.back(), file, blob_size);
+    if (fresh) allocate(files.back(), bytes);
+    validate(files.back(), file, bytes);
+    validate_direct(files.back(), file);
+    remaining -= blocks;
   }
   if (fresh) check(fsync(data), "sync blob directory");
   // Probe DIO on hosts with older statx headers. Metadata and workers
