@@ -120,6 +120,13 @@ class PrefillTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             prefill.snapshot_core({"AE_SNAPSHOT_CORE": "4"}, 0x30)
 
+    def test_single_gpu_prompt_length(self):
+        prompts, order = workloads.offline_inputs(32)
+        self.assertEqual(len(prompts), 30)
+        self.assertTrue(all(len(p) == 32 for p in prompts))
+        self.assertEqual(sorted(order), sorted(list(range(30)) * 3))
+        self.assertEqual(workloads.offline_inputs(33)[1], order)
+
     def test_offline_timing(self):
         prompts = [[4], [7]]
         order = [1, 0, 0]

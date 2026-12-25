@@ -24,21 +24,21 @@ def token_hash(tokens):
     return hashlib.sha256(array("I", tokens)).hexdigest()
 
 
-def offline_inputs():
+def offline_inputs(prompt_tokens=100_000):
     rng = random.Random(20260908)
     prompts = []
     for i in range(30):
         child = random.Random(rng.randrange(1 << 62) ^ i)
-        prompts.append([child.randrange(1000, 21000) for _ in range(100_000)])
+        prompts.append([child.randrange(1000, 21000) for _ in range(prompt_tokens)])
     order = list(range(30)) * 3
     random.Random(20260903).shuffle(order)
     return prompts, order
 
 
-def offline(options):
+def offline(options, prompt_tokens=100_000):
     from vllm import LLM, SamplingParams
 
-    prompts, order = offline_inputs()
+    prompts, order = offline_inputs(prompt_tokens)
     hashes = [token_hash(tokens) for tokens in prompts]
     engine = LLM(**options, disable_log_stats=False)
     bandwidth.check_mooncake(os.environ)
@@ -216,5 +216,8 @@ def sharegpt(url, model, source, history, trace_root=None):
 
 if __name__ == "__main__":
     root = Path(sys.argv[1])
-    results = offline(json.loads((root / "engine.json").read_bytes()))
+    prompt_tokens = int(os.environ.get("AE_VLLM_PROMPT_TOKENS", "100000"))
+    if prompt_tokens < 1:
+        raise ValueError("AE_VLLM_PROMPT_TOKENS must be positive")
+    results = offline(json.loads((root / "engine.json").read_bytes()), prompt_tokens)
     (root / "offline.json").write_text(json.dumps(results) + "\n")

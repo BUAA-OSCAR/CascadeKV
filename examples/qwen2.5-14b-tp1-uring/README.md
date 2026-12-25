@@ -48,6 +48,39 @@ the full pipeline. It evicts the two initial shared staging entries, clears
 the engine prefix cache, checks the 512-token hit and the generated token,
 then requires 48 storage reads of 2 MiB in the native trace.
 
+## Figure 8 vLLM benchmark on one A100
+
+Run from the repository root after the build above. Use the AE vLLM
+environment, numactl, and an idle GPU and scratch SSD. The launcher uses
+the local .venv if available. CKV_PREFIX selects the installation and
+VLLM_PYTHON can select an instrumented vLLM package directory.
+
+~~~bash
+ex=examples/qwen2.5-14b-tp1-uring
+"$ex/run-vllm.sh" --dry-run
+"$ex/run-vllm.sh"
+~~~
+
+Use --config /path/to/benchmark.json to change the model root, dedicated
+mount, GPU or NUMA placement. Use --output /path/to/new-run for a new
+output directory. Preview mode only prints the resolved settings.
+The benchmark uses benchmark.json and the connector template. The separate
+28-block io.json example is for the small persistent pool below.
+
+The default benchmark preallocates approximately 1 TiB in a unique temporary
+directory on /mnt/pm1743. It requires at least 4 GiB additional headroom.
+Normal shutdown releases only that temporary pool. No partition, filesystem,
+or driver changes are made. It uses BF16, TP=1, zero weight offload, full
+KV offload, 22 GiB staging, automatic chunk sizing and read QD 32.
+The AE_VLLM_PROMPT_TOKENS override uses 32,768 tokens for this 40 GiB GPU.
+The standard AE workload still defaults to 100,000. Both use 30 prompts,
+three passes in seeded shuffled order, and 16 generated tokens per request.
+
+Each run writes engine.json, io.json, requests.json, summary.json, logs,
+rank-0.bin and bandwidth.json under build/fig8-qwen-tp1/run-* by default.
+Bandwidth uses the upstream per-chunk interval unions in GiB/s. The
+temporary pool and socket names in these records describe the finished run.
+
 ## Run with persistent data
 
 Copy both JSON examples and edit the absolute paths, CPU IDs and capacity.
