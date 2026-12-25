@@ -111,7 +111,10 @@ Pool::Pool(const Profile& cfg, const std::string& name, bool owner)
     if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1)
       throw std::runtime_error("unsafe shared staging");
     check(ftruncate(stage, 0), "reset orphan staging");
-    int rc = posix_fallocate(stage, 0, length + 4096);
+    int rc;
+    do {
+      rc = posix_fallocate(stage, 0, length + 4096);
+    } while (rc == EINTR);
     if (rc) {
       shm_unlink(stage_name.c_str());
       throw std::system_error(rc, std::generic_category(),
