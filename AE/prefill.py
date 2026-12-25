@@ -13,6 +13,7 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
+import bandwidth
 from common import process, read, wait_for, write
 from devices import AE
 from prefill_backends import (
@@ -119,11 +120,14 @@ def measure(root, history, workload, config, env):
     log = root / "server.log"
     with process(prefix + server(config, port), log, env) as proc:
         wait_for(proc, healthy, 1200)
+        bandwidth.check_mooncake(env)
+        endpoint = url + "/v1/chat/completions"
         prompts = sharegpt(
-            url + "/v1/chat/completions",
+            endpoint,
             config["model"],
             Path(env["SHAREGPT"]),
             history,
+            root if env.get("AE_BANDWIDTH_DIR") else None,
         )
     return online_rows(log, prompts)
 
@@ -207,6 +211,9 @@ def report(parent, figure, model, workload):
             writer.writeheader()
             writer.writerows(rows)
 
+    if figure == "7-8":
+        bandwidth.report(parent, CASES[figure], workload)
+
 
 def main(figure):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -252,7 +259,15 @@ def main(figure):
     gpus = [gpu.strip() for gpu in env["CUDA_VISIBLE_DEVICES"].split(",")]
     if len(gpus) != 2 or not all(gpus) or gpus[0] == gpus[1]:
         parser.error("set AE_GPUS to two distinct GPU identifiers")
-    for key in ("CASCADEKV_IO_TRACE", "LMCACHE_CONFIG_FILE", "MOONCAKE_CONFIG_PATH"):
+    for key in (
+        "CASCADEKV_IO_TRACE",
+        "LMCACHE_CONFIG_FILE",
+        "MOONCAKE_CONFIG_PATH",
+        "AE_BANDWIDTH_DIR",
+        "MOONCAKE_URING_READ_METRICS",
+        "MOONCAKE_OFFLOAD_LOCAL_STAGING",
+        "MOONCAKE_OFFLOAD_LOCAL_HOST_COPY",
+    ):
         env.pop(key, None)
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp) if args.dry_run else parent / case
@@ -264,6 +279,10 @@ def main(figure):
             ).is_file():
                 parser.error("check MODEL_ROOT and the model directory name")
             root.mkdir(parents=True)
+        if figure == "7-8" and not args.dry_run:
+            env["AE_BANDWIDTH_DIR"] = str(root)
+            if case == "mooncake":
+                env["MOONCAKE_URING_READ_METRICS"] = "1"
         with storage(root, model, case, env, args.dry_run) as connector:
             config = options(model, case, connector, env)
             write(root / "engine.json", config)
@@ -283,4 +302,7 @@ def main(figure):
             rows=rows,
         ),
     )
+    if figure == "7-8":
+        for data in bandwidth.measure(root, case, workload):
+            print(json.dumps(data))
     print(f"{case}  {summary['requests']} requests  {summary['prefill_ms']:.4f} ms")

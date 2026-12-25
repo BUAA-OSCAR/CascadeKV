@@ -10,6 +10,10 @@ from common import process, read, wait_for, write
 from devices import AE, disk_device, spdk_profile
 
 GIB = 1 << 30
+SSD_HOST_GIB = 50
+MOONCAKE_SEGMENT_GIB = 10
+MOONCAKE_CLIENT_GIB = 1
+MOONCAKE_OFFLOAD_GIB = 1
 MODELS = {
     "qwen2.5": ("Qwen2.5-14B", 24576),
     "deepseek": ("deepseek-V2-Lite-16b", 7776),
@@ -65,7 +69,7 @@ def native(root, model, backend, mask, bdev, core):
         kv_connector_extra_config=dict(
             stage=stage,
             capacity=capacity,
-            staging_gib=25 if backend in STAGES else 22,
+            staging_gib=25,
             io_config=str(profile.resolve()),
             cache_namespace=f"ae-{model}",
             metadata_socket=str(root.resolve() / "meta.sock"),
@@ -78,7 +82,15 @@ def lmcache(root, backend, env, cache):
     config = dict(
         chunk_size=256,
         local_cpu=backend in ("cpu", "disk"),
-        max_local_cpu_size={"cpu": 100, "disk": 50, "gds": 0, "mooncake": 38}[backend],
+        max_local_cpu_size={
+            "cpu": 100,
+            "disk": SSD_HOST_GIB,
+            "gds": 0,
+            "mooncake": SSD_HOST_GIB
+            - MOONCAKE_SEGMENT_GIB
+            - MOONCAKE_CLIENT_GIB
+            - MOONCAKE_OFFLOAD_GIB,
+        }[backend],
         use_layerwise=False,
         save_unfull_chunk=True,
         py_enable_gc=False,
@@ -93,14 +105,17 @@ def lmcache(root, backend, env, cache):
         config.update(
             gds_path=str(cache),
             gds_path_sharding="by_gpu",
-            cufile_buffer_size=8192,
+            cufile_buffer_size=12 * 1024,
             extra_config=dict(
                 save_only_first_rank=False, use_cufile=True, use_direct_io=True
             ),
         )
         write(
             root / "cufile.json",
-            dict(properties=dict(allow_compat_mode=False, rdma_dynamic_routing=False)),
+            dict(
+                properties=dict(allow_compat_mode=False, rdma_dynamic_routing=False),
+                fs={"generic": {"posix_unaligned_writes": False}},
+            ),
         )
         env["CUFILE_ENV_PATH_JSON"] = str(root / "cufile.json")
     elif backend == "mooncake":
@@ -114,8 +129,8 @@ def lmcache(root, backend, env, cache):
                 metadata_server="http://127.0.0.1:8005/metadata",
                 protocol="tcp",
                 master_server_address="127.0.0.1:50051",
-                global_segment_size=10 * GIB,
-                local_buffer_size=GIB,
+                global_segment_size=MOONCAKE_SEGMENT_GIB * GIB,
+                local_buffer_size=MOONCAKE_CLIENT_GIB * GIB,
                 transfer_timeout=900,
                 mooncake_prefer_local_alloc=True,
                 mooncake_ssd_offload_path=str(cache),
@@ -125,13 +140,17 @@ def lmcache(root, backend, env, cache):
             MOONCAKE_OFFLOAD_USE_URING="true",
             MOONCAKE_OFFLOAD_FILE_STORAGE_PATH=str(cache),
             MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR="bucket_storage_backend",
-            MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=str(GIB),
+            MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=str(MOONCAKE_OFFLOAD_GIB * GIB),
             MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES=str(512 * GIB),
             MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE=str(512 * GIB),
             MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES=str(512 * GIB),
             MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS="1",
             MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS="10000",
         )
+    if backend in ("disk", "mooncake"):
+        # MLA otherwise creates the storage pool only on rank 0.
+        config["extra_config"]["save_only_first_rank"] = False
+        config["lookup_server_worker_ids"] = [0, 1]
     write(root / "lmcache.yaml", config)
     env.update(
         LMCACHE_CONFIG_FILE=str(root / "lmcache.yaml"), LMCACHE_USE_EXPERIMENTAL="True"
