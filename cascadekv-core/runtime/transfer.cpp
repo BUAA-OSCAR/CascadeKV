@@ -282,7 +282,11 @@ struct Lane {
   Job* last = nullptr;
 
   // Keep the byte limit through GPU retirement, independently of SSD QD.
+#ifdef CKV_URING
+  static constexpr uint64_t kBudget = 96ull << 20;
+#else
   static constexpr uint64_t kBudget = 32ull << 20;
+#endif
   unsigned read_qd;
   uint64_t used = 0;
 

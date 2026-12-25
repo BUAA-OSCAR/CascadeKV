@@ -59,7 +59,7 @@ struct Worker::State {
   uint64_t ref = 0, bytes = 0, unit = 0;
   bool pinned = false, mla = false;
   int parts = 1;
-  uint64_t chunk = 0;
+  uint64_t chunk = 0, slot_bytes = 0;
   std::vector<Region> slots;
   std::unique_ptr<ckv::Metadata> shared;
   bool replicated = false;
@@ -72,9 +72,9 @@ struct Worker::State {
   }
   Region window(const Op& op) const {
     auto shard = replicated ? op.stage - 1 : (op.stage - 1) * g.ranks + g.rank;
-    if (op.flight || shard >= write_bytes / bytes)
+    if (op.flight || shard >= write_bytes / slot_bytes)
       throw std::runtime_error("invalid shared staging window");
-    auto offset = shard * bytes;
+    auto offset = shard * slot_bytes;
     return {uintptr_t(write_base) + offset, CKV_WRITE_REGION, offset};
   }
   device::Stream streams[2]{};
@@ -152,6 +152,12 @@ struct Worker::State {
           "replicated storage requires verified MLA with shared metadata");
 
     bytes = layout.bytes;
+    slot_bytes = bytes;
+#ifdef CKV_URING
+    slot_bytes = m.slot_bytes;
+    if (slot_bytes < bytes || g.staging_bytes < slot_bytes)
+      throw std::invalid_argument("staging cannot hold a padded block");
+#endif
     unit = m.io_unit_size;
     if (!unit || bytes % unit || bytes % 4096 || bytes != m.block_bytes ||
         m.capacity_bytes / bytes < uint64_t(g.capacity) ||
@@ -205,7 +211,7 @@ struct Worker::State {
       shared_base = m.shared_base;
       shared_bytes = m.shared_bytes;
     }
-    for (uint64_t off = 0; off + bytes <= g.staging_bytes; off += bytes)
+    for (uint64_t off = 0; off + slot_bytes <= g.staging_bytes; off += slot_bytes)
       slots.push_back({uintptr_t(base) + off, ref, off});
     lane = parts ? cascadekv_lane_create(client, slots.data(), slots.size(),
                                          m.read_qd)
@@ -379,6 +385,9 @@ struct Worker::State {
         // consumes read completions and returns all other request ids here.
         const bool writing_ssd = !inflight.empty() || !ready.empty();
         const int idle = writing_ssd ? 0 : (pending ? 1 : 2);
+#ifdef CKV_URING
+        ckv_write_pressure(client, high_water, drain);
+#endif
         int n = cascadekv_lane_drive(lane, out, idle);
         if (n < 0) check(n, "poll NVMe");
         shared->read_done(completed_reads(lane));

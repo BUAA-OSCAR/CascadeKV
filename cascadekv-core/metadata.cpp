@@ -189,11 +189,13 @@ std::vector<Ticket> Metadata::call(uint32_t op, const std::string& payload) {
   std::lock_guard lock(mutex_);
   std::string packet(1, static_cast<char>(op));
   packet += payload;
-  if (send(fd_, packet.data(), packet.size(), MSG_NOSIGNAL) !=
+  if (TEMP_FAILURE_RETRY(send(fd_, packet.data(), packet.size(), MSG_NOSIGNAL)) !=
       ssize_t(packet.size()))
     throw std::runtime_error("metadata send failed");
   std::array<char, 1 + sizeof(Ticket) * max_keys> reply;
-  auto n = recv(fd_, reply.data(), reply.size(), MSG_TRUNC);
+  // An io_uring task-work notification may interrupt a blocking RPC.
+  // Retry only the receive: replaying a successful Commit is not required.
+  auto n = TEMP_FAILURE_RETRY(recv(fd_, reply.data(), reply.size(), MSG_TRUNC));
   if (n <= 0 || n > ssize_t(reply.size()))
     throw std::runtime_error("metadata service disconnected");
   if (reply[0]) throw std::runtime_error(std::string(reply.data() + 1, n - 1));
@@ -226,15 +228,15 @@ void Metadata::notify(char op, const std::vector<Ticket>& tickets) {
   msg.msg_iov = data;
   msg.msg_iovlen = 2;
   if (tickets.size() > max_keys ||
-      sendmsg(completions_, &msg, MSG_NOSIGNAL) != ssize_t(1 + bytes))
+      TEMP_FAILURE_RETRY(sendmsg(completions_, &msg, MSG_NOSIGNAL)) != ssize_t(1 + bytes))
     throw std::runtime_error("cannot send read completions");
 }
 void Metadata::flush() {
   // Multiple senders, but only a flush can consume a reply.
   std::lock_guard lock(mutex_);
   char op = Flush, reply;
-  if (send(completions_, &op, 1, MSG_NOSIGNAL) != 1 ||
-      recv(completions_, &reply, 1, MSG_TRUNC) != 1 || reply != op)
+  if (TEMP_FAILURE_RETRY(send(completions_, &op, 1, MSG_NOSIGNAL)) != 1 ||
+      TEMP_FAILURE_RETRY(recv(completions_, &reply, 1, MSG_TRUNC)) != 1 || reply != op)
     throw std::runtime_error("metadata completion fence failed");
 }
 void Metadata::release(const std::vector<Ticket>& t) {

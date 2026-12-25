@@ -16,6 +16,9 @@ struct ckv_layout {
   void* write_base = nullptr;
   uint64_t write_bytes = 0;
   uint32_t read_qd = 0;
+#ifdef CKV_URING
+  uint64_t slot_bytes = 0;
+#endif
 };
 struct ckv_result {
   uint64_t request_id;
@@ -31,6 +34,15 @@ int ckv_open(const char* profile, uint32_t rank, uint32_t ranks,
              const char* pool, ckv_io_t**);
 uint64_t ckv_read_bytes(ckv_io_t*);
 int ckv_maintain(ckv_io_t*);
+#ifdef CKV_URING
+void ckv_write_pressure(ckv_io_t*, bool high_water, bool drain);
+// Single-owner counters, in application SQEs (not hardware commands).
+struct ckv_uring_stats {
+  uint64_t reads = 0, writes = 0, completed = 0;
+  unsigned outstanding = 0, peak = 0;
+};
+ckv_uring_stats ckv_uring_counters(ckv_io_t*);
+#endif
 void ckv_close(ckv_io_t*);
 int ckv_get_layout(ckv_io_t*, ckv_layout*);
 int ckv_alloc(ckv_io_t*, uint64_t bytes, void** host, uint64_t* region);

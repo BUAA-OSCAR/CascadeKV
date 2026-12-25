@@ -7,6 +7,13 @@
 
 namespace ckv {
 struct Profile {
+#ifdef CKV_URING
+  std::string storage_path;
+  uint64_t slot_bytes() const {
+    auto piece = chunk_bytes();
+    return ((block_bytes + piece - 1) / piece) * piece;
+  }
+#endif
   std::vector<std::string> devices;
   std::vector<int> cores;
   uint32_t ranks, capacity, shm_id;

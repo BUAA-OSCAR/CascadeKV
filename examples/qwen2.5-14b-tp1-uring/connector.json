@@ -1,0 +1,14 @@
+{
+  "kv_connector": "CascadeKVConnector",
+  "kv_connector_module_path": "cascadekv.connector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "io_config": "/absolute/path/to/io.json",
+    "metadata_socket": "/absolute/path/to/metadata.sock",
+    "cache_namespace": "qwen2.5-14b-bf16-uring-v1",
+    "capacity": 28,
+    "staging_gib": 1,
+    "stage": "full",
+    "async_restore": true
+  }
+}

@@ -178,6 +178,11 @@ class Directory {
   // until a newer committed image no longer names the slot.
   std::vector<bool> covered;
   std::vector<uint32_t> held;
+#ifdef CKV_URING
+  // A released mapping must disappear from both durable generations.
+  std::vector<uint32_t> previous_retirements;
+  bool pressure = false;
+#endif
   std::condition_variable_any wake;
   bool dirty = false, closing = false;
   std::thread checkpointer;
@@ -186,12 +191,25 @@ class Directory {
     if (!covered[id]) return false;
     covered[id] = false;
     held.push_back(id);
+#ifdef CKV_URING
+    if (held.size() >= std::max(1u, (cfg.capacity - Slots::target(cfg.capacity))/2)) {
+      pressure = true;
+      wake.notify_one();
+    }
+#endif
     dirty = true;
     return true;
   }
   void checkpoint_loop() {
     using namespace std::chrono;
     try {
+#ifdef CKV_URING
+      cpu_set_t cpus;
+      CPU_ZERO(&cpus);
+      CPU_SET(cfg.snapshot_core,&cpus);
+      if (sched_setaffinity(0,sizeof(cpus),&cpus))
+        throw std::system_error(errno,std::generic_category(),"pin file checkpointer");
+#endif
       const auto period = milliseconds(cfg.snapshot_interval_ms);
       auto next = steady_clock::now() + period;
       std::vector<IndexRow> rows;
@@ -199,7 +217,13 @@ class Directory {
         // Concurrent RPCs can update read pins, lease state and the LRU.
         // Only this thread touches checkpoint bookkeeping in shared mode.
         std::shared_lock lock(pool.mutex);
+#ifdef CKV_URING
+        wake.wait_until(lock, next, [&] { return closing || pressure; });
+        if (pressure) next = steady_clock::now();
+        pressure = false;
+#else
         wake.wait_until(lock, next, [&] { return closing; });
+#endif
         if (closing && !dirty) return;
         auto start = steady_clock::now();
         next += period;
@@ -233,8 +257,18 @@ class Directory {
                      rows.size(), retiring.size(),
                      duration_cast<microseconds>(copied - start).count(),
                      duration_cast<microseconds>(end - start).count());
+#ifdef CKV_URING
+        std::unique_lock write(pool.mutex);
+        retiring.swap(previous_retirements);
+        if (!previous_retirements.empty()) {
+          dirty = true;
+          // Advance one more generation even with an idle index.
+          pressure = true;
+        }
+#else
         if (retiring.empty()) continue;
         std::unique_lock write(pool.mutex);
+#endif
         for (auto id : retiring) {
           release_mapping(id);
           pool.release(id);

@@ -1,0 +1,18 @@
+{
+  "backend": "io_uring",
+  "storage_path": "/mnt/pm1743/ckv-uring-qwen",
+  "ranks": 1,
+  "cores": [48],
+  "snapshot_core": 49,
+  "capacity": 28,
+  "block_bytes": 50331648,
+  "read_qd": 32,
+  "read_priority": true,
+  "snapshot_interval_ms": 5000,
+  "chunk_sizing": {
+    "control_us": 20,
+    "ssd_gib_s": 9.413,
+    "h2d_gib_s": 24,
+    "seq_kib": 512
+  }
+}
