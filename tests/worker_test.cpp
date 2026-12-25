@@ -49,13 +49,37 @@ static std::atomic<size_t> peak_reads{0}, peak_writes{0};
 int GatherSnapshot(const uint64_t* pools, bool mla, int layers, int width,
                    int page, const uint32_t* pages, void* output,
                    cudaStream_t) {
-  if (mla) return cudaErrorInvalidValue;
   ++snapshots;
-  size_t stride = page * layers * 2 * width;
-  for (int i = 0; i < 256 / page; i++)
-    std::memcpy(static_cast<char*>(output) + i * stride,
-                reinterpret_cast<const char*>(pools[0]) + pages[i] * stride,
-                stride);
+  auto* dst = static_cast<char*>(output);
+  size_t stride = page * width * (mla ? 1 : layers * 2);
+  for (int layer = 0; layer < (mla ? layers : 1); ++layer) {
+    auto* src = reinterpret_cast<const char*>(pools[layer]);
+    for (int i = 0; i < kBlock / page; ++i) {
+      std::memcpy(dst, src + pages[i] * stride, stride);
+      dst += stride;
+    }
+  }
+  return cudaSuccess;
+}
+
+// The snapshot dependency test uses chunks aligned to whole MLA rows.
+int ScatterMla(const uint64_t* pools, MlaBlock* jobs, int64_t count, int64_t,
+               int64_t width, int, void*, void*, int64_t, cudaEvent_t*,
+               const MlaRange* ranges) {
+  for (int i = 0; i < count; ++i) {
+    auto& job = jobs[i];
+    auto [offset, bytes] = ranges[i];
+    if (offset % width || bytes % width) return cudaErrorInvalidValue;
+    for (auto pos = offset; pos < offset + bytes; pos += width) {
+      auto row = pos / width;
+      int token = row % job.tokens;
+      if (token < job.skip) continue;
+      auto* dst = reinterpret_cast<char*>(pools[row / job.tokens]);
+      std::memcpy(dst + job.slots[token] * width,
+                  static_cast<const char*>(job.host) + pos, width);
+    }
+    job.copies = 1;
+  }
   return cudaSuccess;
 }
 static std::atomic<int> writes{0}, reads{0};
@@ -693,29 +717,21 @@ void bandwidth_trace(const char* directory = nullptr) {
   chunk_bytes = block / 2;
 }
 
-void protect_overlapping_snapshot() {
+void protect_overlapping_snapshot(bool mla) {
   TestPool pool(2, 1);
   auto scheduler = pool.client("page-wait", -1);
   std::vector<unsigned char> gpu(3 * block, 7);
-  Worker worker({0,
-                 1,
-                 0,
-                 16,
-                 16,
-                 1024,
-                 48,
-                 2,
-                 4 * block,
-                 Stage::Full,
-                 pool.cfg,
-                 "page-wait",
-                 {uintptr_t(gpu.data())},
-                 true,
-                 pool.socket,
-                 "test"});
+  const int layers = mla ? 32 : 16;
+  std::vector<uint64_t> pools;
+  for (int i = 0; i < (mla ? layers : 1); ++i)
+    pools.push_back(uintptr_t(gpu.data() + i * gpu.size() / layers));
+  Worker worker({0, 1, 0, 16, layers, 1024, 48, 2, 4 * block, Stage::Full,
+                 pool.cfg, "page-wait", pools, true, pool.socket, "test", 0,
+                 mla});
   auto t = scheduler.reserve({"a", "b"});
   worker.save({operation(t[0])}, 0);
   worker.flush();
+  std::fill(gpu.begin(), gpu.end(), 0);
   waits.clear();
   hold_dma = true;
   worker.save({operation(t[1], 16)}, 0);
@@ -738,6 +754,12 @@ void protect_overlapping_snapshot() {
         waits[3].second == ready && waits[2].first != waits[3].first);
   hold_dma = false;
   worker.flush();
+  const size_t stride = gpu.size() / pools.size() / 48;
+  for (auto pool : pools) {
+    auto* data = reinterpret_cast<const unsigned char*>(pool);
+    CHECK(data[16 * stride] == 0);  // Skipped page.
+    CHECK(data[31 * stride] == 7 && data[32 * stride] == 7);
+  }
 }
 
 void failed_save(Stage stage) {
@@ -785,7 +807,8 @@ int main(int argc, char** argv) {
   failed_save(Stage::Base);
   failed_save(Stage::Full);
   completions();
-  protect_overlapping_snapshot();
+  protect_overlapping_snapshot(false);
+  protect_overlapping_snapshot(true);
   borrowed();
   early_reuse();
   staged_hit(false);

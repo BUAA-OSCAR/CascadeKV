@@ -223,7 +223,7 @@ struct Worker::State {
     // Scheduler and Full share the write path regardless of read chunking.
     if (aggregate && g.width % 16 == 0 && (!mla || g.layers <= 64)) {
 #ifndef CKV_ASCEND
-      if (parts && g.async && !mla) destinations.resize(g.blocks);
+      if (parts && g.async) destinations.resize(g.blocks);
 #endif
       check(device::create_stream(&outbound), "D2H stream");
       // One 2048-token prefill step, bounded by the host staging pool.
