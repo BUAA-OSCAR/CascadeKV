@@ -37,7 +37,7 @@ class PrefillTest(unittest.TestCase):
 
     def test_profiles(self):
         for model, capacity in zip(MODELS, [21845, 69042, 43690], strict=True):
-            for stage in STAGES:
+            for stage in (*STAGES, "cascadekv"):
                 config = native(
                     self.root,
                     model,
@@ -47,9 +47,11 @@ class PrefillTest(unittest.TestCase):
                     2,
                 )
                 args = config["kv_connector_extra_config"]
-                self.assertEqual(args["stage"], stage)
+                self.assertEqual(
+                    args["stage"], "full" if stage == "cascadekv" else stage
+                )
                 self.assertEqual(args["staging_gib"], 25)
-                self.assertIs(args["async_restore"], False)
+                self.assertIs(args["async_restore"], stage == "cascadekv")
                 options = prefill.options(model, stage, config, {"MODEL_ROOT": "."})
                 self.assertIs(options["async_scheduling"], False)
                 cfg = prefill.read(Path(args["io_config"]))
@@ -67,9 +69,23 @@ class PrefillTest(unittest.TestCase):
             env = {}
             connector = lmcache(self.root, case, env, self.root)
             self.assertEqual(connector["kv_connector"], "LMCacheConnectorV1")
-            self.assertEqual(
-                prefill.read(Path(env["LMCACHE_CONFIG_FILE"]))["chunk_size"], 256
-            )
+            config = prefill.read(Path(env["LMCACHE_CONFIG_FILE"]))
+            self.assertEqual(config["chunk_size"], 256)
+            if case in ("disk", "mooncake"):
+                extra = config["extra_config"]
+                self.assertFalse(extra["save_only_first_rank"])
+                self.assertEqual(config["lookup_server_worker_ids"], [0, 1])
+                budget = config["max_local_cpu_size"] << 30
+                if case == "mooncake":
+                    budget += extra["global_segment_size"] + extra["local_buffer_size"]
+                    budget += int(env["MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES"])
+                self.assertEqual(budget, 50 << 30)
+            if case == "gds":
+                self.assertEqual(config["cufile_buffer_size"], 12288)
+                self.assertFalse(config["local_cpu"])
+                self.assertTrue(config["extra_config"]["use_direct_io"])
+                cufile = prefill.read(Path(env["CUFILE_ENV_PATH_JSON"]))
+                self.assertFalse(cufile["properties"]["allow_compat_mode"])
             cmd = prefill.server(
                 prefill.options("qwen3", case, connector, {"MODEL_ROOT": "."}), 1234
             )

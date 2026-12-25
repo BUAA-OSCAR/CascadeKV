@@ -6,6 +6,7 @@
 #include "backend.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -99,8 +100,37 @@ struct Worker::State {
     device::Event done;
     Clock::time_point started;
     std::vector<Write> batch;
+    device::Event guard = nullptr;  // borrowed from the snapshot ring
   };
   std::deque<Copy> pending_copies;
+  std::vector<uint64_t> destinations;
+  uint64_t restore_epoch = 0;
+
+  // Called by the producer under mutex, before publishing a restore group.
+  // A completed D2H has already released all pages in its source snapshot.
+  void protect_sources(const std::vector<Op>& ops) {
+    if (destinations.empty() || pending_copies.empty()) return;
+    ++restore_epoch;
+    for (const auto& op : ops)
+      for (int i = op.skip / g.page; i < kBlock / g.page; ++i)
+        destinations.at(op.pages[i]) = restore_epoch;
+    for (auto& copy : pending_copies) {
+      if (!copy.guard) continue;
+      auto conflict = [&](const Write& w) {
+        auto first = w.op.pages.begin();
+        return std::any_of(first, first + kBlock / g.page, [&](uint32_t page) {
+          return destinations[page] == restore_epoch;
+        });
+      };
+      if (std::any_of(copy.batch.begin(), copy.batch.end(), conflict)) {
+        // A reused ring event can only strengthen the dependency: its
+        // producer waits for the previous outbound copy before re-recording.
+        for (auto stream : streams)
+          check(device::wait_on(stream, copy.guard), "protect snapshot source");
+        copy.guard = nullptr;  // both streams order all later copies
+      }
+    }
+  }
   struct Snapshot {
     void* gpu = nullptr;
     device::Event ready = nullptr, free = nullptr;
@@ -111,6 +141,8 @@ struct Worker::State {
   std::exception_ptr error;
   std::unique_ptr<std::FILE, decltype(&std::fclose)> trace{nullptr,
                                                            std::fclose};
+
+  decltype(trace) bandwidth{nullptr, std::fclose};
 
   // One file per rank. R/W are NVMe operations. S and B mark staging and
   // batch release. G records GPU queue, submission and fence observation.
@@ -130,6 +162,12 @@ struct Worker::State {
       throw std::invalid_argument("bad KV geometry");
     layout.init(g);
     mla = layout.mla;
+    if (auto* dir = std::getenv("AE_BANDWIDTH_DIR"); dir && *dir) {
+      auto path = std::string(dir) + "/rank-" + std::to_string(g.rank) + ".bin";
+      bandwidth.reset(std::fopen(path.c_str(), "wbx"));
+      if (!bandwidth) throw std::runtime_error("cannot create " + path);
+      std::setvbuf(bandwidth.get(), nullptr, _IONBF, 0);
+    }
     if (auto* prefix = std::getenv("CASCADEKV_IO_TRACE"); prefix && *prefix) {
       auto path = std::string(prefix) + "." + std::to_string(g.rank) + ".csv";
       trace.reset(std::fopen(path.c_str(), "wx"));
@@ -178,6 +216,9 @@ struct Worker::State {
                  parts ? m.read_qd : 1u);
     // Scheduler and Full share the write path regardless of read chunking.
     if (aggregate && g.width % 16 == 0 && (!mla || g.layers <= 64)) {
+#ifndef CKV_ASCEND
+      if (parts && g.async && !mla) destinations.resize(g.blocks);
+#endif
       check(device::create_stream(&outbound), "D2H stream");
       // One 2048-token prefill step, bounded by the host staging pool.
       ring.resize(std::min<size_t>(8, g.staging_bytes / bytes));
@@ -460,7 +501,7 @@ struct Worker::State {
       for (size_t k = 0; k < count; ++k)
         mapping(ops[k], map.data() + k * kBlock);
       std::vector<Row> rows;
-      if (trace) rows.resize(count * std::max(1, parts));
+      if (trace || bandwidth) rows.resize(count * std::max(1, parts));
       Request* req;
       {
         std::unique_lock lock(mutex);
@@ -500,18 +541,28 @@ struct Worker::State {
           throw;
         }
       }
-      int rc = cascadekv_lane_finish(lane, req, trace ? rows.data() : nullptr,
-                                     nullptr, nullptr, nullptr, 0);
+      int rc =
+          cascadekv_lane_finish(lane, req, rows.empty() ? nullptr : rows.data(),
+                                nullptr, nullptr, nullptr, 0);
       check(rc, "restore");
       std::vector<ckv::Ticket> tickets;
       for (size_t k = 0; k < count; ++k)
         if (ops[k].stage || ops[k].flight)
           tickets.push_back({ops[k].version, ops[k].lease, ops[k].slot});
       shared->buffer_done(tickets);
+      // Emit paired SSD and GPU intervals once per completed restore.
+      // Host hits and fused followers did not issue a physical read.
+      using Sample = std::array<int64_t, 5>;
+      std::vector<Sample> samples;
+      if (bandwidth) samples.reserve(rows.size());
       int pieces = std::max(1, parts);
       for (size_t k = 0; k < rows.size(); ++k) {
         const auto& row = rows[k];
         auto length = std::min(chunk, bytes - (k % pieces) * chunk);
+        if (bandwidth && inputs[k / pieces].block_id && !row.joined)
+          samples.push_back({static_cast<int64_t>(length), row.start, row.burst,
+                             row.gpu.start, row.gpu.completed});
+        if (!trace) continue;
         if (!inputs[k / pieces].block_id)
           record('H', length, row.queued, row.gpu.start, row.gpu.completed);
         else
@@ -520,6 +571,10 @@ struct Worker::State {
         if (mla)
           record('G', length, row.gpu.queued, row.gpu.start, row.gpu.completed);
       }
+      if (!samples.empty() &&
+          std::fwrite(samples.data(), sizeof(Sample), samples.size(),
+                      bandwidth.get()) != samples.size())
+        throw std::runtime_error("cannot write bandwidth trace");
     }
   }
 
@@ -628,7 +683,7 @@ void Worker::save(const std::vector<Op>& writes, uint64_t stream_id) {
     }
     auto copy_start = s->trace ? Clock::now() : Clock::time_point{};
     std::vector<Write> group;
-    device::Event done = nullptr;
+    device::Event done = nullptr, guard = nullptr;
     try {
       group.reserve(count);
       for (size_t k = 0; k < count; ++k) {
@@ -644,14 +699,17 @@ void Worker::save(const std::vector<Op>& writes, uint64_t stream_id) {
       if (s->aggregate) {
         check(device::create_event(&done), "create save fence");
         auto rc = device::record(done, s->outbound ? s->outbound : stream);
-        // Only the producer touches the ring cursor. Fence future H2D on
-        // the final gather, leaving SSD reads and snapshot D2H independent.
-        // Direct copies still own the original pages until D2H completes.
+        // Snapshot sources are reusable after the final gather. A direct
+        // copy holds the source pages until D2H completes.
         auto pages_ready =
             s->outbound ? s->ring[(s->next - 1) % s->ring.size()].ready : done;
-        for (auto h2d : s->streams) {
-          if (rc != 0) break;
-          rc = device::wait_on(h2d, pages_ready);
+        if (!s->destinations.empty()) {
+          guard = pages_ready;
+        } else {
+          for (auto h2d : s->streams) {
+            if (rc != 0) break;
+            rc = device::wait_on(h2d, pages_ready);
+          }
         }
         check(rc, "order restore after save");
       } else {
@@ -662,7 +720,7 @@ void Worker::save(const std::vector<Op>& writes, uint64_t stream_id) {
         s->healthy();
         if (done) {
           auto& copy = s->pending_copies.emplace_back();
-          copy = {done, copy_start, std::move(group)};
+          copy = {done, copy_start, std::move(group), guard};
         } else {
           s->publish(group, copy_start);
         }
@@ -729,6 +787,7 @@ void Worker::submit(std::vector<Op> reads,
   s->ensure_barrier();
   std::unique_lock lock(s->mutex);
   s->healthy();
+  s->protect_sources(reads);
   offset = 0;
   auto charge = charges.begin();
   for (const auto& [rid, n] : groups) {

@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import sys
@@ -11,6 +12,7 @@ import time
 from array import array
 from pathlib import Path
 
+import bandwidth
 from Figure2.prepare import prepare
 
 SHAREGPT_SHA256 = "35f0e213ce091ed9b9af2a1f0755e9d39f9ccec34ab281cd4ca60d70f6479ba4"
@@ -39,6 +41,7 @@ def offline(options):
     prompts, order = offline_inputs()
     hashes = [token_hash(tokens) for tokens in prompts]
     engine = LLM(**options, disable_log_stats=False)
+    bandwidth.check_mooncake(os.environ)
     outputs = engine.generate(
         [{"prompt_token_ids": prompts[i]} for i in order],
         SamplingParams(temperature=0, ignore_eos=True, min_tokens=16, max_tokens=16),
@@ -109,7 +112,7 @@ async def replay(url, tokenizer, sessions, phase, path):
     record = not path.exists()
     frozen = source.copy() if record else json.loads(path.read_bytes())
     if any(frozen[k] != v for k, v in source.items()):
-        raise ValueError(f"ShareGPT sessions differ from {path}")
+        raise ValueError(f"Workload sessions differ from {path}")
     replies = frozen.setdefault("replies", {})
     prompts = {}
     slots = asyncio.Semaphore(64)
@@ -137,7 +140,8 @@ async def replay(url, tokenizer, sessions, phase, path):
     # Late turns must not reuse a connection closed by the server's idle timeout.
     connector = aiohttp.TCPConnector(limit=0, force_close=True)
     async with aiohttp.ClientSession(
-        connector=connector, timeout=aiohttp.ClientTimeout(total=900)
+        connector=connector,
+        timeout=aiohttp.ClientTimeout(total=900),
     ) as http:
         await asyncio.gather(
             *(session(i, s["user_turns"]) for i, s in enumerate(sessions))
@@ -187,7 +191,7 @@ def online_rows(log, prompts):
     ]
 
 
-def sharegpt(url, model, source, history):
+def sharegpt(url, model, source, history, trace_root=None):
     from transformers import AutoTokenizer
 
     data = prepare(source, 4096)
@@ -200,6 +204,8 @@ def sharegpt(url, model, source, history):
         replay(url, tokenizer, sessions, "populate", history / "populate.json")
     )
     time.sleep(10)
+    if trace_root is not None:
+        (trace_root / "replay_ns.json").write_text(str(time.monotonic_ns()))
     prompts.update(
         asyncio.run(
             replay(url, tokenizer, sessions[:64], "measure", history / "benchmark.json")

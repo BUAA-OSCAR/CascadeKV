@@ -7,7 +7,8 @@ Run the experiments from the repository root. Install the
 | --- | --- | --- |
 | [1](Figure1/) | Single-request replay and SPDK reference | Bandwidth per transfer stage (GiB/s) |
 | [2](Figure2/) | ShareGPT replay with LMCache Disk | RAID read and write time series (GB/s) |
-| [7–8](Figure7-8/) | End-to-end backend comparison | Mean prefill and TTFT (ms), prefill reduction (%) |
+| [7](Figure7-8/) | Prefill latency | Mean prefill and TTFT (ms), prefill reduction (%) |
+| [8](Figure7-8/README.md#figure-8-bandwidth) | KVCache loading | SSD read and end-to-end bandwidth (GiB/s) |
 | [9](Figure9/) | CascadeKV ablation | Mean prefill and TTFT (ms), prefill reduction by stage (%) |
 | [10](Figure10/) | Single-block SPDK and CUDA pipeline | Latency and speedup by chunk size |
 | [11](Figure11/) | Continuous eviction under a paced writer | Bandwidth and paired loss by concurrency |
@@ -77,6 +78,9 @@ nonstandard CUDA installation.
 
 ## Figures 7–9
 
+Figures 7–9 cover only ShareGPT and the vLLM benchmark.
+The Coding Agent trace used in the paper is private.
+
 Install the connector with `python -m pip install '.[vllm]'` and follow the
 [baseline instructions](patches/). Check that `ckv-meta` is on `PATH`.
 Choose two GPUs and three CPU cores on the same NUMA node. Set `AE_IO_MASK`
@@ -86,12 +90,11 @@ The driver reserves the same three cores across backends. Figures 7–8 use
 asynchronous CascadeKV restores. Figure 9 uses synchronous restores for all
 four stages. Both drivers keep vLLM scheduling synchronous.
 
-Figures 7–8 use 22 GiB of private staging per rank. Allow at least 46 GiB
-of free hugepages for TP2. Figure 9 uses 25 GiB per rank across all models
-and stages. Reserve 54 GiB of 2 MiB hugepages on the selected NUMA node
-for TP2, including space for shared buffers and SPDK.
+Figures 7–9 use 25 GiB of private staging per rank. For TP2, reserve
+56 GiB of 2 MiB hugepages on the selected NUMA node to leave space for
+shared buffers and SPDK.
 Each rank uses up to 512 GiB of SSD space plus Blobstore metadata.
-Supply the weights and ShareGPT trace separately. See [Figures 7–8](Figure7-8/)
+Supply model weights and dataset files separately. See [Figures 7–8](Figure7-8/)
 and [Figure 9](Figure9/) for commands. Use `--dry-run` to inspect generated
 profiles without starting services. For a live CascadeKV run, check
 `ckv-meta.log` in the case directory.
@@ -104,7 +107,7 @@ profiles without starting services. For a live CascadeKV run, check
    three Figure 1 cases, Figure 2, the Disk, GDS and Mooncake arms of
    Figures 7–8 and the Figure 11 Disk arm. The CPU baseline can run in either mode. For the paper's
    storage layout, use ext4 with `noatime` and 128 KiB RAID stripes.
-3. Run the Figure 1 and Figure 11 report commands. A partial run keeps its
+3. Run the report commands for Figures 1, 7–8 and 11. A partial run keeps its
    raw data. Do not combine rows across configurations.
 
 Use the same `OUT` across both modes. The two groups can also use separate
