@@ -2,6 +2,7 @@
 
 import csv
 import json
+import re
 import warnings
 from pathlib import Path
 
@@ -64,6 +65,33 @@ def check_mooncake(env):
         mooncake_reads(Path(env["AE_BANDWIDTH_DIR"]))
 
 
+def cpu_misses(root):
+    """Missing transfer files are valid only for a verified all-miss run."""
+    requests = root / "requests.json"
+    log = root / ("server.log" if (root / "server.log").exists() else "engine.log")
+    if not requests.exists() or not log.exists():
+        return False
+    ids = {row["request_id"] for row in read(requests)["rows"]}
+    if log.name == "engine.log":
+        # Offline output IDs include the prompt index after the request index.
+        ids = {key.split("-", 1)[0] for key in ids}
+    seen = set()
+    backend = False
+    with log.open(errors="replace") as stream:
+        for line in stream:
+            if "Created backend: LocalCPUBackend" in line:
+                backend = True
+            if "Retrieved " in line:
+                return False
+            if "LMCache hit tokens:" not in line:
+                continue
+            if not re.search(r"LMCache hit tokens: 0, need to load: 0\b", line):
+                return False
+            key = line.partition("Reqid: ")[2].split(",", 1)[0]
+            seen.add(key.removeprefix("chatcmpl-").rsplit("-", 1)[0])
+    return backend and bool(ids) and seen == ids
+
+
 def transfers(root, case):
     """Yield reads and GPU batches as (bytes, start_ns, end_ns) arrays."""
     import numpy as np
@@ -79,7 +107,11 @@ def transfers(root, case):
     if case == "disk" and (root / "short-read").exists():
         raise ValueError(f"short disk read, invalid bandwidth measurement in {root}")
     paths = list(root.glob("worker-*.bin"))
-    if not paths:
+    if not paths or (case == "cpu" and not any(p.stat().st_size for p in paths)):
+        if case == "cpu" and cpu_misses(root):
+            empty = np.empty((0, 3), dtype="<i8")
+            yield empty, empty
+            return
         raise ValueError("no LMCache trace, check the LMCache v0.4.3 patch")
     workers = [load(path) for path in paths]
     if case == "mooncake":
@@ -163,6 +195,10 @@ def report(parent, cases, workload):
             raise ValueError(f"unexpected bandwidth rows for {case}")
         if any("e2e_bytes" not in row for row in data):
             raise ValueError(f"missing e2e_bytes in {case}/bandwidth.json")
+        if case == "cpu":
+            for row in data:
+                if not row["e2e_bytes"] and row["e2e_gib_s"] is None:
+                    row["e2e_gib_s"] = "N/A"
         rows.extend(data)
     with (parent / "bandwidth.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=rows[0])

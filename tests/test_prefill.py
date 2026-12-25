@@ -67,7 +67,7 @@ class PrefillTest(unittest.TestCase):
                 self.assertFalse(cfg["replicated_mla"])
         for case in prefill.BASELINES[:-1]:
             env = {}
-            connector = lmcache(self.root, case, env, self.root)
+            connector = lmcache(self.root, "qwen3", case, env, self.root)
             self.assertEqual(connector["kv_connector"], "LMCacheConnectorV1")
             config = prefill.read(Path(env["LMCACHE_CONFIG_FILE"]))
             self.assertEqual(config["chunk_size"], 256)
@@ -77,6 +77,9 @@ class PrefillTest(unittest.TestCase):
                 self.assertEqual(config["lookup_server_worker_ids"], [0, 1])
                 budget = config["max_local_cpu_size"] << 30
                 if case == "mooncake":
+                    self.assertEqual(config["max_local_cpu_size"], 10)
+                    self.assertEqual(extra["global_segment_size"], 38 << 30)
+                    self.assertEqual(env["MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT"], "1")
                     budget += extra["global_segment_size"] + extra["local_buffer_size"]
                     budget += int(env["MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES"])
                 self.assertEqual(budget, 50 << 30)
@@ -91,6 +94,21 @@ class PrefillTest(unittest.TestCase):
             )
             self.assertIn("--no-async-scheduling", cmd)
             self.assertIn("--enable-prefix-caching", cmd)
+
+    def test_cpu_pool_budget(self):
+        for model in MODELS:
+            with self.subTest(model=model):
+                env = {}
+                with prefill.storage(self.root, model, "cpu", env, True):
+                    config = prefill.read(Path(env["LMCACHE_CONFIG_FILE"]))
+                self.assertTrue(config["local_cpu"])
+                single = config.get("extra_config", {}).get(
+                    "save_only_first_rank", False
+                )
+                self.assertEqual(single, model == "deepseek")
+                self.assertEqual(
+                    config["max_local_cpu_size"] * (1 if single else 2), 200
+                )
 
     def test_service(self):
         env = {"AE_IO_MASK": "0x30", "AE_SNAPSHOT_CORE": "9"}

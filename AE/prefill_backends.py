@@ -11,7 +11,7 @@ from devices import AE, disk_device, spdk_profile
 
 GIB = 1 << 30
 SSD_HOST_GIB = 50
-MOONCAKE_SEGMENT_GIB = 10
+MOONCAKE_SEGMENT_GIB = 38
 MOONCAKE_CLIENT_GIB = 1
 MOONCAKE_OFFLOAD_GIB = 1
 MODELS = {
@@ -78,12 +78,13 @@ def native(root, model, backend, mask, bdev, core):
     )
 
 
-def lmcache(root, backend, env, cache):
+def lmcache(root, model, backend, env, cache):
     config = dict(
         chunk_size=256,
         local_cpu=backend in ("cpu", "disk"),
         max_local_cpu_size={
-            "cpu": 100,
+            # DeepSeek MLA keeps a single copy on rank 0.
+            "cpu": 200 if model == "deepseek" else 100,
             "disk": SSD_HOST_GIB,
             "gds": 0,
             "mooncake": SSD_HOST_GIB
@@ -95,7 +96,9 @@ def lmcache(root, backend, env, cache):
         save_unfull_chunk=True,
         py_enable_gc=False,
     )
-    if backend == "disk":
+    if backend == "cpu" and model == "deepseek":
+        config["extra_config"] = dict(save_only_first_rank=True)
+    elif backend == "disk":
         config.update(
             local_disk=f"file://{cache}",
             max_local_disk_size=512,
@@ -142,6 +145,7 @@ def lmcache(root, backend, env, cache):
             MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR="bucket_storage_backend",
             MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=str(MOONCAKE_OFFLOAD_GIB * GIB),
             MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES=str(512 * GIB),
+            MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT="1",
             MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE=str(512 * GIB),
             MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES=str(512 * GIB),
             MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS="1",
@@ -194,7 +198,7 @@ def storage(root, model, backend, env, dry_run):
                             tempfile.TemporaryDirectory(prefix="ae-", dir=raid)
                         )
                     )
-            connector = lmcache(root, backend, env, cache)
+            connector = lmcache(root, model, backend, env, cache)
             if backend == "mooncake" and not dry_run:
                 if any(port_open(p) for p in (50051, 8005, 9003)):
                     raise RuntimeError(

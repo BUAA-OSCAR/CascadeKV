@@ -30,7 +30,7 @@
              logger.info("Mooncake store setup completed successfully")
 
          except ValueError as e:
-@@ -355,12 +367,22 @@
+@@ -355,12 +367,26 @@
              return [None] * len(keys)
 
          try:
@@ -40,12 +40,16 @@
 -                self.store.batch_get_into, key_strs, buffer_ptrs, buffer_sizes
 -            )
 -            logger.debug(f"batch_get_into returned: {bytes_read_list}")
-+            # FileStorage reserves the whole batch in its 1 GiB io_uring
-+            # arena. Allow two TP readers plus 4 KiB alignment on both ends.
 +            arena = int(os.getenv("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES", "0"))
 +            limit = len(key_strs) or 1
 +            if arena:
-+                limit = max(1, (arena // 2) // (self.full_chunk_size_bytes + 8192))
++                # FileStorage aligns direct reads and reserves two extra pages.
++                size = ((self.full_chunk_size_bytes + 4095) // 4096 + 2) * 4096
++                # Mooncake 0.3.13 OffsetAllocator uses 3 mantissa bits per bin.
++                step = 1 << max(0, size.bit_length() - 4)
++                slot = (size + step - 1) // step * step
++                # Two TP readers can share an MLA arena. Leave 1/16 free.
++                limit = max(1, (arena - arena // 16) // (2 * slot))
 +            bytes_read_list = []
 +            for first in range(0, len(key_strs), limit):
 +                batch = slice(first, first + limit)
@@ -59,7 +63,7 @@
 
              # Assemble the final result list
              results: list[Optional[MemoryObj]] = [None] * len(keys)
-@@ -374,10 +396,17 @@
+@@ -374,10 +400,17 @@
                      continue
 
                  try:

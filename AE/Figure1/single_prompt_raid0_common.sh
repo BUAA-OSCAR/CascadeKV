@@ -2,8 +2,9 @@
 
 set -euo pipefail
 
-RAID_MD=${RAID_MD:-/dev/md/lmcache_raid0}
-RAID_MOUNT=$(realpath -e -- "${RAID_MOUNT:-/mnt/lmcache-raid0}")
+: "${RAID_MOUNT:?Set RAID_MOUNT to the RAID0 mount point}"
+: "${RAID_MD:?Set RAID_MD to the RAID0 device}"
+RAID_MOUNT=$(realpath -e -- "$RAID_MOUNT")
 
 verify_four_ssd_raid0() {
   local mounted_source md_path md_name raid_level

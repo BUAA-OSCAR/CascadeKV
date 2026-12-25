@@ -61,9 +61,7 @@ def main():
     parser.add_argument("backend", choices=["cascadekv", "disk"])
     parser.add_argument("root", type=Path)
     parser.add_argument("--io-config", type=Path, default=HERE / "io.json")
-    parser.add_argument(
-        "--raid", type=Path, default=Path(os.getenv("RAID_MOUNT", "/mnt/lmcache-raid0"))
-    )
+    parser.add_argument("--raid", type=Path, default=os.getenv("RAID_MOUNT") or None)
     parser.add_argument("--build", type=Path, default=HERE.parents[1] / "build")
     parser.add_argument(
         "--pairs", type=int, default=3, help="valid pairs per concurrency"
@@ -74,6 +72,8 @@ def main():
     args = parser.parse_args()
     if args.pairs < 1 or args.extra_pairs < 0:
         parser.error("need positive pairs and nonnegative extra-pairs")
+    if args.backend == "disk" and args.raid is None:
+        parser.error("set RAID_MOUNT or pass --raid")
     out = args.root / (args.backend + "-1")
     out.mkdir(parents=True, exist_ok=False)
     if args.backend == "cascadekv":

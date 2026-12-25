@@ -1,7 +1,7 @@
 chunk_size: 256
 # Keep the CPU cache disabled so a replay cannot be served by DRAM.
 local_cpu: false
-local_disk: "file:///mnt/lmcache-raid0/single-prompt-vllm-lmcache-buffered"
+local_disk: null  # The runner sets a temporary directory for each run.
 max_local_disk_size: 64
 use_layerwise: false
 save_unfull_chunk: true

@@ -1,6 +1,7 @@
 """Figure 8 checks using host buffers. No GPUs or SSDs needed."""
 
 import csv
+import json
 import os
 import struct
 import subprocess
@@ -65,6 +66,50 @@ class Bandwidth(unittest.TestCase):
         self.assertEqual(row["read_bytes"], 0)
         self.assertEqual(row["e2e_bytes"], 100)
         self.assertAlmostEqual(row["e2e_gib_s"], 100 / bw.GIB / 40e-9)
+
+    def test_cpu_all_misses(self):
+        cpu = self.root / "cpu"
+        cpu.mkdir()
+        ids = ["online-ae-measure-s00000-t01", "online-ae-measure-s00000-t02"]
+        rows = [{"request_id": key} for key in ids]
+        (cpu / "requests.json").write_text(json.dumps({"rows": rows}))
+        log = cpu / "server.log"
+        lines = ["Created backend: LocalCPUBackend"]
+        for key in ids:
+            lines.append(
+                f"Reqid: chatcmpl-{key}-12345678, Total tokens 50000, "
+                "LMCache hit tokens: 0, need to load: 0"
+            )
+        log.write_text("\n".join(lines))
+        [row] = bw.measure(cpu, "cpu", "online")
+        self.assertIsNone(row["e2e_gib_s"])
+        self.assertEqual(row["e2e_bytes"], 0)
+        bw.report(self.root, ["cpu"], "online")
+        with (self.root / "bandwidth.csv").open() as f:
+            self.assertEqual(next(csv.DictReader(f))["e2e_gib_s"], "N/A")
+        for invalid in (
+            lines[:-1],
+            lines[1:],
+            [*lines, "Retrieved 256 tokens"],
+            [lines[0], lines[1], lines[2].replace("hit tokens: 0", "hit tokens: 256")],
+        ):
+            log.write_text("\n".join(invalid))
+            with self.assertRaisesRegex(ValueError, "no LMCache trace"):
+                bw.measure(cpu, "cpu", "online")
+
+    def test_offline_cpu_miss_needs_complete_evidence(self):
+        (self.root / "requests.json").write_text('{"rows":[{"request_id":"0-7"}]}')
+        with self.assertRaisesRegex(ValueError, "no LMCache trace"):
+            bw.measure(self.root, "cpu", "vllm")
+        (self.root / "engine.log").write_text(
+            "Created backend: LocalCPUBackend\n"
+            "Reqid: 0-abcdef12, Total tokens 100000, "
+            "LMCache hit tokens: 0, need to load: 0\n"
+        )
+        [row] = bw.measure(self.root, "cpu", "vllm")
+        self.assertIsNone(row["e2e_gib_s"])
+        with self.assertRaisesRegex(ValueError, "no LMCache trace"):
+            bw.measure(self.root, "disk", "vllm")
 
     def test_cpu_two_ranks_and_mla(self):
         self.emit(

@@ -10,7 +10,6 @@ export PYTHON_BIN=${PYTHON_BIN:-python3}
 export MODEL_ROOT=${MODEL_ROOT:-$HOME/models}
 export ENV_DIR=${ENV_DIR:-$("$PYTHON_BIN" -c 'import sys;print(sys.prefix)')}
 export GPU=${AE_GPUS:-0,1} TP_SIZE=2 PROMPT_LEN=16384
-export RAID_MOUNT=${RAID_MOUNT:-/mnt/lmcache-raid0}
 WORKSPACE_ROOT=$(realpath -m "$2")
 export WORKSPACE_ROOT
 export RESULT_DIR="$WORKSPACE_ROOT/$1"
