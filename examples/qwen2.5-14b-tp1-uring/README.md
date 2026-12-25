@@ -134,3 +134,19 @@ layout change. Stop the workers before gracefully terminating the owner.
   both generations omit them. Recovery validates both images and refreshes
   the older copy before releasing space. Uncheckpointed KV may be lost.
   A/B images protect the index, not the underlying KV data against media loss.
+
+### Two GPUs on a mounted RAID0 filesystem
+
+Use the same build and instrumented vLLM 0.18.0 environment as for TP=1.
+Edit a copy of benchmark-tp2.json to select the model root, two GPUs, two
+I/O cores and a separate snapshot core on the desired NUMA node. Set
+scratch_subdir to an existing writable directory relative to scratch_mount.
+The runner creates a temporary pool there and removes it on exit.
+Each rank uses 25 GiB of staging and about 512 GiB of disk space.
+The workload uses 90 requests with 100,000 prompt tokens and 16 output tokens.
+
+~~~bash
+e=examples/qwen2.5-14b-tp1-uring
+bash "$e/run-vllm.sh" --config "$e/benchmark-tp2.json" --dry-run
+bash "$e/run-vllm.sh" --config "$e/benchmark-tp2.json"
+~~~

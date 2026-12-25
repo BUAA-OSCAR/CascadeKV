@@ -1,0 +1,36 @@
+{
+  "model_root": "/mnt/adminserver-nfsrdma/Model",
+  "scratch_mount": "/mnt/lmcache-raid0",
+  "numa_node": 1,
+  "prompt_tokens": 100000,
+  "staging_gib": 25,
+  "io": {
+    "backend": "io_uring",
+    "ranks": 2,
+    "cores": [
+      48,
+      49
+    ],
+    "snapshot_core": 50,
+    "capacity": 21845,
+    "block_bytes": 25165824,
+    "read_qd": 32,
+    "read_priority": true,
+    "snapshot_interval_ms": 5000
+  },
+  "engine": {
+    "tensor_parallel_size": 2,
+    "dtype": "bfloat16",
+    "gpu_memory_utilization": 0.9,
+    "cpu_offload_gb": 0,
+    "block_size": 16,
+    "max_num_seqs": 64,
+    "max_model_len": 100256,
+    "trust_remote_code": false
+  },
+  "scratch_subdir": "ckv",
+  "gpus": [
+    6,
+    7
+  ]
+}

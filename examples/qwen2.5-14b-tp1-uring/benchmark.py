@@ -1,4 +1,4 @@
-"""Single-GPU Figure 8 vLLM replay using a private, disposable file pool."""
+"""Figure 8 vLLM replay using a private, disposable file pool."""
 
 import argparse
 import json
@@ -19,13 +19,21 @@ from common import process, read, wait_for, write
 
 def configure(cfg, out, pool, socket):
     io = dict(cfg["io"], storage_path=str(pool))
-    if io["backend"] != "io_uring" or io["ranks"] != 1 or len(io["cores"]) != 1:
-        raise ValueError("expected one io_uring rank and one I/O core")
+    devices = [str(i) for i in cfg["gpus"]] if "gpus" in cfg else [str(cfg["gpu"])]
+    tp = io["ranks"]
+    if (io["backend"] != "io_uring" or tp not in (1, 2)
+            or len(devices) != tp or len(set(devices)) != tp
+            or any(not i.isdigit() for i in devices)
+            or len(io["cores"]) != tp or len(set(io["cores"])) != tp
+            or io["snapshot_core"] in io["cores"]):
+        raise ValueError("expected one distinct GPU and I/O core per rank")
+    if io["block_bytes"] * tp != 48 << 20:
+        raise ValueError("Qwen2.5-14B BF16 needs 48 MiB per 256 tokens across ranks")
     env = dict(os.environ, MODEL_ROOT=cfg["model_root"],
-               AE_NUMA_NODE=str(cfg["numa_node"]), AE_IO_MASK=hex(1 << io["cores"][0]),
+               AE_NUMA_NODE=str(cfg["numa_node"]), AE_IO_MASK=hex(sum(1 << i for i in io["cores"])),
                AE_SNAPSHOT_CORE=str(io["snapshot_core"]), AE_BANDWIDTH_DIR=str(out),
                AE_VLLM_PROMPT_TOKENS=str(cfg["prompt_tokens"]),
-               CUDA_VISIBLE_DEVICES=str(cfg["gpu"]), VLLM_ALLOW_LONG_MAX_MODEL_LEN="1")
+               CUDA_VISIBLE_DEVICES=",".join(devices), VLLM_ALLOW_LONG_MAX_MODEL_LEN="1")
     env.pop("CASCADEKV_IO_TRACE", None)
     connector = read(HERE / "connector.json")
     connector["kv_connector_extra_config"].update(
@@ -34,8 +42,8 @@ def configure(cfg, out, pool, socket):
         cache_namespace="ae-qwen2.5", stage="full", async_restore=True)
     engine = prefill.options("qwen2.5", "cascadekv", connector, env)
     engine.update(cfg["engine"])
-    if engine["tensor_parallel_size"] != 1 or engine["cpu_offload_gb"] != 0:
-        raise ValueError("expected TP=1 and no parameter offload")
+    if engine["tensor_parallel_size"] != tp or engine["cpu_offload_gb"] != 0:
+        raise ValueError("expected matching TP and no parameter offload")
     if not 0 < cfg["prompt_tokens"] <= engine["max_model_len"] - 16:
         raise ValueError("leave room for 16 generated tokens")
     return io, engine, env
@@ -50,21 +58,26 @@ def main():
     cfg = read(args.config)
     mount = Path(cfg["scratch_mount"]).resolve()
     meta = Path(os.environ["CKV_PREFIX"]).resolve() / "bin/ckv-meta"
-    parent = ROOT / "build/fig8-qwen-tp1"
+    parent = ROOT / "build" / f"fig8-qwen-tp{cfg['io']['ranks']}"
+    scratch = (mount / cfg.get("scratch_subdir", ".")).resolve()
     if args.dry_run:
         io, engine, _ = configure(cfg, (args.output or parent).resolve(),
-                                  mount / "<temporary-pool>", Path("/tmp/<socket>/meta.sock"))
+                                  scratch / "<temporary-pool>", Path("/tmp/<socket>/meta.sock"))
         print(json.dumps(dict(io=io, engine=engine, prompt_tokens=cfg["prompt_tokens"],
                               executable=str(meta)), indent=2))
         return
     if not mount.is_mount() or mount == Path("/"):
         raise RuntimeError(f"expected a dedicated scratch mount at {mount}")
-    need = cfg["io"]["capacity"] * cfg["io"]["block_bytes"] + (4 << 30)
+    if (not scratch.is_relative_to(mount) or not scratch.is_dir()
+            or scratch.stat().st_dev != mount.stat().st_dev or not os.access(scratch, os.W_OK)):
+        raise RuntimeError(f"expected writable scratch directory on {mount}: {scratch}")
+    io, _, resolved = configure(cfg, parent, scratch, Path("/tmp/meta.sock"))
+    need = io["capacity"] * io["block_bytes"] * io["ranks"] + (4 << 30)
     if shutil.disk_usage(mount).free < need:
         raise RuntimeError("insufficient free space for the preallocated pool")
     if not meta.is_file() or not (Path(cfg["model_root"]) / "Qwen2.5-14B/config.json").is_file():
         raise RuntimeError("check CKV_PREFIX and model_root")
-    busy = subprocess.check_output(["nvidia-smi", "-i", str(cfg["gpu"]),
+    busy = subprocess.check_output(["nvidia-smi", "-i", resolved["CUDA_VISIBLE_DEVICES"],
                                     "--query-compute-apps=pid", "--format=csv,noheader"])
     if busy.strip():
         raise RuntimeError("selected GPU is already in use")
@@ -78,7 +91,7 @@ def main():
     for kind in ("tmp", "cache"):
         (out / kind).mkdir()
     write(out / "benchmark.json", cfg)
-    with tempfile.TemporaryDirectory(dir=mount, prefix="ckv-fig8-") as pool, \
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="ckv-fig8-") as pool, \
             tempfile.TemporaryDirectory(dir="/tmp", prefix="ckv-") as tmp:
         socket = Path(tmp) / "meta.sock"
         io, engine, env = configure(cfg, out, pool, socket)
