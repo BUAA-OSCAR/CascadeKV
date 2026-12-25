@@ -30,3 +30,51 @@
              logger.info("Mooncake store setup completed successfully")
 
          except ValueError as e:
+@@ -355,12 +367,22 @@
+             return [None] * len(keys)
+
+         try:
+-            # Single RPC call for multiple chunks
+-            logger.debug(f"Calling batch_get_into with {len(key_strs)} keys")
+-            bytes_read_list = await asyncio.to_thread(
+-                self.store.batch_get_into, key_strs, buffer_ptrs, buffer_sizes
+-            )
+-            logger.debug(f"batch_get_into returned: {bytes_read_list}")
++            # FileStorage reserves the whole batch in its 1 GiB io_uring
++            # arena. Allow two TP readers plus 4 KiB alignment on both ends.
++            arena = int(os.getenv("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES", "0"))
++            limit = len(key_strs) or 1
++            if arena:
++                limit = max(1, (arena // 2) // (self.full_chunk_size_bytes + 8192))
++            bytes_read_list = []
++            for first in range(0, len(key_strs), limit):
++                batch = slice(first, first + limit)
++                sizes = await asyncio.to_thread(
++                    self.store.batch_get_into,
++                    key_strs[batch], buffer_ptrs[batch], buffer_sizes[batch],
++                )
++                if len(sizes) != len(key_strs[batch]):
++                    raise RuntimeError("incomplete Mooncake batch_get_into result")
++                bytes_read_list.extend(sizes)
+
+             # Assemble the final result list
+             results: list[Optional[MemoryObj]] = [None] * len(keys)
+@@ -374,10 +396,17 @@
+                     continue
+
+                 try:
+-                    results[i] = self.reshape_partial_chunk(
++                    obj = self.reshape_partial_chunk(
+                         memory_objs[i],  # type: ignore
+                         n_read,
+                     )
++                    if n_read < self.full_chunk_size_bytes:
++                        # Shrink the logical view, keeping the allocation size intact.
++                        if len(self.meta_shapes) != 1:
++                            raise ValueError("expected one KVCache tensor group")
++                        obj.meta.shapes = [obj.meta.shape]
++                        obj.group_prefix_sum = [0, n_read]
++                    results[i] = obj
+                 except Exception as exc:
+                     logger.error(f"Reshape failed for key {keys[i]}: {exc}")
+                     memory_objs[i].ref_count_down()  # type: ignore

@@ -121,10 +121,10 @@ index e83277b..5fae79b 100644
                  LOG(WARNING) << "Failed to register buffer with UringFile";
              }
 diff --git a/mooncake-store/src/real_client.cpp b/mooncake-store/src/real_client.cpp
-index 565e74e..228a5f2 100644
+index 5a93169..101d085 100644
 --- a/mooncake-store/src/real_client.cpp
 +++ b/mooncake-store/src/real_client.cpp
-@@ -6924,10 +6924,71 @@ RealClient::batch_get_into_offload_object_internal(
+@@ -6895,10 +6895,76 @@ RealClient::batch_get_into_offload_object_internal(
          }
          response->pointers[0] += read_range->source_offset;
      }
@@ -135,8 +135,13 @@ index 565e74e..228a5f2 100644
 +    // local SSD.  In that case the returned staging pointers belong to this
 +    // process, so routing the copy through the TCP Transfer Engine is both
 +    // unnecessary and much slower than the existing local memcpy path.
++    static const bool allow_local_staging = [] {
++        const char* value = std::getenv("MOONCAKE_OFFLOAD_LOCAL_STAGING");
++        return value && std::string_view(value) == "1";
++    }();
 +    const bool local_staging =
-+        !local_batch && target_rpc_service_addr == local_rpc_addr &&
++        allow_local_staging && !local_batch &&
++        target_rpc_service_addr == local_rpc_addr &&
 +        client_->CanUseLocalMemcpy(response->transfer_engine_addr);
 +    const char* host_copy_env =
 +        std::getenv("MOONCAKE_OFFLOAD_LOCAL_HOST_COPY");
@@ -200,7 +205,7 @@ index 565e74e..228a5f2 100644
      auto elapsed_time = static_cast<uint64_t>(
          std::chrono::duration_cast<std::chrono::milliseconds>(end_time -
 diff --git a/mooncake-store/src/uring_file.cpp b/mooncake-store/src/uring_file.cpp
-index 3a47f0a..1eddccd 100644
+index 3a47f0a..7678842 100644
 --- a/mooncake-store/src/uring_file.cpp
 +++ b/mooncake-store/src/uring_file.cpp
 @@ -5,6 +5,7 @@
@@ -295,3 +300,13 @@ index 3a47f0a..1eddccd 100644
              total += res.value();
              if (!is_write && res.value() == 0) break;  // read EOF
              if (is_write && res.value() == 0) {
+@@ -857,6 +917,9 @@ tl::expected<void, ErrorCode> UringFile::datasync() {
+ // ---------------------------------------------------------------------------
+
+ bool UringFile::register_global_buffer(void* buffer, size_t length) {
++    if (uring_read_metrics_enabled()) {
++        LOG(INFO) << "[MOONCAKE_URING_METRICS_ENABLED]";
++    }
+     if (!buffer || length == 0) {
+         LOG(ERROR)
+             << "[UringFile::register_global_buffer] invalid buffer or length";

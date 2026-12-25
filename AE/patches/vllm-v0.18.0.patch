@@ -1,3 +1,29 @@
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index ea2c2a6cd..078991154 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -619,7 +619,10 @@ class Scheduler(SchedulerInterface):
+                             step_skipped_waiting.prepend_request(request)
+                             continue
+
+-                        request.num_external_computed_tokens = ext_tokens
++                        # Prompt metrics use the first admission's cached count.
++                        # Only the current allocation uses hits after preemption.
++                        if not request.num_preemptions:
++                            request.num_external_computed_tokens = ext_tokens
+                         num_external_computed_tokens = ext_tokens
+
+                         connector_prefix_cache_queries = (
+@@ -2192,7 +2195,8 @@ class Scheduler(SchedulerInterface):
+                     req_num_computed_tokens - request.num_computed_tokens
+                 )
+                 total_affected_tokens += num_affected_tokens
+-                request.num_external_computed_tokens -= num_affected_tokens
++                if not request.num_preemptions:
++                    request.num_external_computed_tokens -= num_affected_tokens
+                 # collect invalid block and all downstream dependent blocks
+                 if evict_blocks:
+                     blocks_to_evict.update(req_block_ids[idx:])
 diff --git a/vllm/v1/engine/output_processor.py b/vllm/v1/engine/output_processor.py
 index f9e965092..cff13bc3a 100644
 --- a/vllm/v1/engine/output_processor.py

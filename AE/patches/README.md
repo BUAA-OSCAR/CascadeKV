@@ -24,8 +24,10 @@ python -c 'import lmcache; print(lmcache.__file__)'
 
 ## Figures 7–9
 
-For ShareGPT, apply the per-request timing patch in the vLLM 0.18.0 checkout
-used by the server. Use the matching vLLM binaries.
+Apply the patch to the vLLM 0.18.0 checkout used by all workloads. It logs
+per-request timing for ShareGPT and keeps prompt cache counters consistent
+when a preempted request resumes with a different external hit count.
+Use the matching vLLM binaries.
 
 ```bash
 git -C "$VLLM_ROOT" apply "$PWD/AE/patches/vllm-v0.18.0.patch"
@@ -34,15 +36,34 @@ export PYTHONPATH="$VLLM_ROOT:${PYTHONPATH:-}"
 
 For Mooncake SSD, build the Mooncake release below and enable SSD offload
 in the LMCache v0.4.3 connector. Apply the Mooncake patch on top of
-`lmcache-v0.4.3.patch`. Use a working cuFile installation for GDS.
+`lmcache-v0.4.3.patch`. The LMCache patches record read and GPU
+transfer intervals when the Figures 7–8 driver sets `AE_BANDWIDTH_DIR`.
+GDS uses a 12 GiB registered GPU buffer per rank with the CPU cache and
+cuFile compatibility mode disabled. The patch selects the GDS allocator
+in this configuration.
 
 ```bash
 git -C "$LMCACHE_ROOT" apply "$PWD/AE/patches/lmcache-mooncake-ssd.patch"
 ```
 
-## SGLang and Mooncake for Figure 1
+## SGLang (Figure 1) and Mooncake (Figures 1 and 7–8)
 
 Set `SGLANG_ROOT` and `MOONCAKE_ROOT` to the corresponding checkout directories.
+Use separate Mooncake builds for Figure 1 and Figures 7–8.
+
+For **Figures 7–8**, apply only the io_uring instrumentation to a clean
+v0.3.13 checkout and rebuild Mooncake. Use the upstream transfer path.
+The driver enables `MOONCAKE_URING_READ_METRICS` and clears the Figure 1
+local copy settings. Startup checks for the io_uring instrumentation before
+submitting the workload.
+
+```bash
+git -C "$MOONCAKE_ROOT" apply --include='mooncake-store/src/uring_file.cpp' \
+  "$PWD/AE/patches/cascadekv_mooncake.patch"
+```
+
+For **Figure 1**, point `MOONCAKE_ROOT` at a second clean checkout and apply
+the full patches below. Only this driver enables local staging copies.
 
 | Component | Release tag | Upstream commit (SHA-1) |
 | --- | --- | --- |
@@ -51,7 +72,8 @@ Set `SGLANG_ROOT` and `MOONCAKE_ROOT` to the corresponding checkout directories.
 
 ```bash
 git -C "$SGLANG_ROOT" apply "$PWD/AE/patches/sglang-base.patch" &&
-git -C "$SGLANG_ROOT" apply "$PWD/AE/patches/cascadekv_sglang.patch" &&
+git -C "$SGLANG_ROOT" apply "$PWD/AE/patches/cascadekv_sglang.patch"
+
 git -C "$MOONCAKE_ROOT" apply "$PWD/AE/patches/cascadekv_mooncake.patch"
 ```
 
