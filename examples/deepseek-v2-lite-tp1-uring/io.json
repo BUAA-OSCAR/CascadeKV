@@ -1,0 +1,14 @@
+{
+  "backend": "io_uring",
+  "storage_path": "/mnt/pm1743/ckv-uring-deepseek-v2-lite",
+  "ranks": 1,
+  "cores": [
+    48
+  ],
+  "snapshot_core": 49,
+  "capacity": 135,
+  "block_bytes": 7962624,
+  "read_qd": 32,
+  "read_priority": true,
+  "snapshot_interval_ms": 5000
+}

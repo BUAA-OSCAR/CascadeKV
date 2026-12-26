@@ -32,7 +32,7 @@ struct Scratch {
   }
 };
 void run(uint64_t block, uint64_t expected_piece, uint64_t last,
-         uint32_t override_kib = 1024) {
+         double control_us = 0) {
   const auto capacity = last + 1;
   Scratch tmp;
   const auto config = tmp.path / "io.json";
@@ -43,8 +43,10 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
                         << R"(,"capacity":)" << capacity
                         << R"(,"read_qd":32,"ranks":1,
          "read_priority":true,"cores":[0],"snapshot_core":1)";
-  if (override_kib)
-    file_config << R"(,"chunk_sizing":{"seq_kib":)" << override_kib << "}";
+  if (control_us)
+    file_config << R"(,"chunk_sizing":{"method":"paper","ssd_gib_s":8,)"
+                << R"("h2d_gib_s":16,"dseq_kib":128,"ssd_count":2,)"
+                << R"("stripe_kib":128,"control_us":)" << control_us << "}";
   file_config << "}";
   file_config.close();
   auto cfg = Profile::load(config.c_str());
@@ -73,8 +75,6 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
   REQUIRE(limited.kbudget_bytes == 96 * MiB);
   REQUIRE(limited.identity() != cfg.identity());
   REQUIRE(limited.storage_identity() == cfg.storage_identity());
-  if (override_kib) REQUIRE(cfg.seq_kib == override_kib);
-  REQUIRE(cfg.seq_kib >= 4 && !(cfg.seq_kib & (cfg.seq_kib - 1)));
   auto name = "test-" + std::to_string(getpid());
   auto piece = cfg.chunk_bytes(), stride = cfg.slot_bytes();
   REQUIRE(piece == expected_piece && stride == block);
@@ -226,15 +226,11 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
       block, piece, stride);
 }
 int main() try {
-  REQUIRE(queue_seq_kib(1024, 1280, 2048, 128, UINT32_MAX, 4096) == 512);
-  REQUIRE(queue_seq_kib(1024, 768, 2048, 256, UINT32_MAX, 4096) == 512);
-  REQUIRE(queue_seq_kib(1024, 2048, 256, 256, 4096, 4096) == 256);
-  REQUIRE(queue_seq_kib(1024, 0, 0, 0, 0, 4096) == 1024);
-  REQUIRE(queue_seq_kib(1024, 4096, 4096, 512, 65536, 4096) == 1024);
-  run(48 * MiB, 2 * MiB, 21, 0);
-  run(47 * MiB, 2 * MiB, 22);
+  run(48 * MiB, MiB, 21);
+  run(47 * MiB, 2 * MiB, 22, 4);
   run(7776 * 1024, MiB, 135);
-  run(7776 * 1024, MiB / 2, 135, 512);
+  run(7776 * 1024, MiB / 2, 135, 2);
+  run(48 * MiB, MiB / 2, 21, .25);
 } catch (const std::exception& e) {
   std::fprintf(stderr, "uring test: %s\n", e.what());
   return 1;

@@ -209,6 +209,12 @@ contiguous FP16 or BF16 tensor pairs for GQA and MLA. Quantized and NZ
 layouts are unsupported. Start with `--enforce-eager --block-size 128`
 and a fixed numeric `PYTHONHASHSEED`.
 
+### Optional io_uring backend
+
+SPDK is the default. For CUDA file storage, see the [io_uring guide](docs/io_uring.md)
+with examples for [Qwen2.5-14B](examples/qwen2.5-14b-tp1-uring/README.md)
+and [DeepSeek-V2-Lite-16B](examples/deepseek-v2-lite-tp1-uring/README.md).
+
 ### Development
 
 For MLA debugging, `CASCADEKV_DEVICE_TRACE=1` enables CUDA timing in the

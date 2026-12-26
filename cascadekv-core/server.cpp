@@ -374,6 +374,25 @@ class Directory {
       throw std::runtime_error("pool id failed");
     auto name = "shared-" + std::to_string(epoch);
     device = open_snapshot_device(cfg, name);
+#ifdef CKV_URING
+    if (!cfg.calibration_input.empty() && cfg.load_pool_calibration()) {
+      cfg.calibration_input.clear();
+      layout = cfg.identity();
+      std::fprintf(stderr, "CascadeKV calibrated new pool chunk_bytes=%lu\n",
+                   cfg.chunk_bytes());
+    } else if (cfg.calibrated_pool) {
+      std::fprintf(stderr, "CascadeKV reused pool calibration chunk_bytes=%lu\n",
+                   cfg.chunk_bytes());
+    } else if (cfg.paper_chunk_bytes) {
+      std::fprintf(stderr, "CascadeKV using offline calibration, skipping probe, "
+                           "chunk_bytes=%lu\n", cfg.chunk_bytes());
+    } else {
+      std::fprintf(stderr, "CascadeKV %s, using fallback chunk_bytes=%lu\n",
+                   cfg.calibration_input.empty() ? "automatic calibration disabled" :
+                                                   "existing pool without calibration",
+                   cfg.chunk_bytes());
+    }
+#endif
     auto shards = cfg.replicated ? 1u : cfg.ranks;
     stage_slots = stage_count(cfg.capacity, cfg.block_bytes, shards);
     publication =
@@ -600,6 +619,22 @@ int serve(Profile config, const std::string& path) {
 }
 }  // namespace
 int main(int argc, char** argv) try {
+#ifdef CKV_URING
+  const bool probe = argc == 4 && std::string(argv[1]) == "--auto-calibrate";
+  if (argc != 3 && !probe)
+    throw std::invalid_argument(
+        "usage: ckv-meta [--auto-calibrate] io.json /absolute/path/to/socket");
+  const char* path = argv[argc - 2];
+  auto cfg = ckv::Profile::load(path);
+#ifdef CKV_HAS_CALIBRATOR
+  // Explicit --auto-calibrate also respects complete offline measurements.
+  if (!cfg.paper_chunk_bytes && (probe || cfg.auto_calibrate))
+    cfg.calibration_input = path;
+#else
+  if (probe)
+    throw std::invalid_argument("automatic calibration requires a CUDA io_uring build");
+#endif
+#else
   const bool fresh =
       argc == 4 && std::string(argv[1]) == "--recreate-blobstore";
   if (argc != 3 && !fresh)
@@ -608,6 +643,7 @@ int main(int argc, char** argv) try {
         "/absolute/path/to/socket");
   auto cfg = ckv::Profile::load(argv[argc - 2]);
   cfg.recreate_blobstore = fresh;
+#endif
   return serve(std::move(cfg), argv[argc - 1]);
 } catch (const std::exception& e) {
   fprintf(stderr, "ckv-meta: %s\n", e.what());

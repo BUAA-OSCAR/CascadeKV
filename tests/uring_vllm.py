@@ -60,6 +60,7 @@ def main():
         root = Path(temp).resolve()
         sock, profile, connector = root / "meta.sock", root / "io.json", root / "connector.json"
         cfg = json.loads((sample / "io.json").read_text())
+        cfg["auto_calibrate"] = False  # Fixed 1 MiB trace assertions.
         cfg["storage_path"] = str(root / "pool")
         profile.write_text(json.dumps(cfg))
         opts = json.loads((sample / "connector.json").read_text())
@@ -86,7 +87,7 @@ def main():
         reads = [int(r["bytes"]) for r in rows if r["kind"] == "R"]
         writes = [int(r["bytes"]) for r in rows if r["kind"] == "W"]
         print("trace reads", len(reads), sum(reads), "writes", len(writes), sum(writes))
-        if reads != [2 << 20] * 48 or not writes:
+        if reads != [1 << 20] * 96 or not writes:
             raise RuntimeError("expected exactly two 48 MiB blocks read from storage")
         print("PASS TP=1 io_uring external KV restore")
 

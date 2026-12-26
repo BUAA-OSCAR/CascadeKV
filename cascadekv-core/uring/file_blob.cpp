@@ -5,8 +5,11 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <sched.h>
 #include <filesystem>
 #include <cstdio>
+#include <chrono>
 #include <string_view>
 
 namespace ckv::file {
@@ -16,6 +19,47 @@ uint64_t stage_bytes(const Profile& cfg) {
          cfg.shards();
 }
 namespace {
+// Run the installed sibling in a short-lived process. The metadata
+// server never acquires a CUDA context. No shell or PATH lookup.
+std::string probe(const Profile& cfg) {
+  const auto exe = std::filesystem::read_symlink("/proc/self/exe").parent_path()
+                   / "ckv-calibrate";
+  if (access(exe.c_str(), X_OK))
+    throw std::runtime_error("auto_calibrate requires ckv-calibrate beside ckv-meta");
+  Fd output(memfd_create("ckv-calibration", MFD_CLOEXEC), "calibration output");
+  cpu_set_t cpu;
+  CPU_ZERO(&cpu);
+  CPU_SET(cfg.cores.front(), &cpu);
+  auto pid = fork();
+  check(pid, "start ckv-calibrate");
+  if (!pid) {
+    if (sched_setaffinity(0, sizeof(cpu), &cpu) ||
+        dup2(output, STDOUT_FILENO) < 0)
+      _exit(126);
+    execl(exe.c_str(), "ckv-calibrate", cfg.calibration_input.c_str(),
+          static_cast<char*>(nullptr));
+    _exit(127);
+  }
+  int status;
+  check(TEMP_FAILURE_RETRY(waitpid(pid, &status, 0)), "wait for ckv-calibrate");
+  if (!WIFEXITED(status) || WEXITSTATUS(status))
+    throw std::runtime_error("automatic calibration failed, check the visible GPU, "
+                             "I/O CPU, scratch mount and ckv-calibrate diagnostics");
+  check(lseek(output, 0, SEEK_SET), "rewind calibration");
+  return cfg.validate_probe(output);
+}
+
+void publish_calibration(int root, const std::string& record) {
+  constexpr auto tmp = "calibration.json.tmp";
+  Fd fd(openat(root, tmp, O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY | O_CLOEXEC,
+               0600), "create calibration");
+  auto n = TEMP_FAILURE_RETRY(write(fd, record.data(), record.size()));
+  if (n != ssize_t(record.size())) throw std::runtime_error("short calibration write");
+  check(fdatasync(fd), "sync calibration");
+  check(renameat(root, tmp, root, "calibration.json"), "publish calibration");
+  check(fsync(root), "sync calibration directory");
+}
+
 int directory(const std::string& path, bool create) {
   if (create && mkdir(path.c_str(), 0700) == 0) {
     auto parent = std::filesystem::path(path).parent_path();
@@ -59,9 +103,25 @@ Pool::Pool(const Profile& cfg, const std::string& name, bool owner)
     : root(directory(cfg.storage_path, owner), cfg.storage_path) {
   if (name.empty() || name.size() > 128 || name.find('/') != std::string::npos)
     throw std::invalid_argument("bad pool name");
+  std::string calibration;
   if (owner) {
     check(flock(root, LOCK_EX | LOCK_NB), "pool already open");
     fresh = std::filesystem::is_empty(cfg.storage_path);
+    // Existing layouts must never be changed by a missing calibration file.
+    if (fresh && !cfg.calibration_input.empty()) {
+      std::fprintf(stderr,
+          "CascadeKV: new pool without offline measurements. Starting automatic "
+          "calibration on CPU %d, visible GPU 0 (256 MiB temporary file).\n"
+          "CascadeKV: startup waits for calibration. To skip it next time, "
+          "prepare a profile offline with ckv-calibrate io.json > io.calibrated.json\n",
+          cfg.cores.front());
+      const auto start = std::chrono::steady_clock::now();
+      calibration = probe(cfg);
+      const auto elapsed = std::chrono::steady_clock::now() - start;
+      std::fprintf(stderr, "CascadeKV: automatic calibration completed in %.3f s, "
+                           "saving calibration.json for reuse.\n",
+                   std::chrono::duration<double>(elapsed).count());
+    }
   }
   auto path = cfg.storage_path + "/data";
   data.fd = directory(path, fresh);
@@ -91,6 +151,7 @@ Pool::Pool(const Profile& cfg, const std::string& name, bool owner)
     remaining -= blocks;
   }
   if (fresh) check(fsync(data), "sync blob directory");
+  if (!calibration.empty()) publish_calibration(root, calibration);
   // Probe DIO on hosts with older statx headers. Metadata and workers
   // use the same 4 KiB address and offset alignment.
   if (owner) {

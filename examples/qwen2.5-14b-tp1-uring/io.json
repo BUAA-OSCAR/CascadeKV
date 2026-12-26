@@ -8,9 +8,5 @@
   "block_bytes": 50331648,
   "read_qd": 32,
   "read_priority": true,
-  "snapshot_interval_ms": 5000,
-  "chunk_sizing": {
-    "control_us": 20,
-    "h2d_gib_s": 24
-  }
+  "snapshot_interval_ms": 5000
 }

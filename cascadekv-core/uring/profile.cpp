@@ -1,54 +1,126 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ckv/profile.h"
 #include "ckv/io.h"
-#include <json-c/json.h>
+#include "paper_chunk.h"
+#include "file_blob.h"
+#include <fcntl.h>
 #include <sys/stat.h>
-#include <sys/sysmacros.h>
-#include <unistd.h>
-#include <cerrno>
-#include <cmath>
-#include <cstdio>
+#include <json-c/json.h>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <set>
 #include <stdexcept>
 
 namespace ckv {
 namespace {
-namespace fs = std::filesystem;
-
-uint32_t default_seq_kib(fs::path path, uint32_t fallback) {
-  // Pool creation may follow profile loading. Use the nearest existing parent.
-  struct stat st {};
-  while (stat(path.c_str(), &st) != 0) {
-    if (errno != ENOENT || path == path.root_path()) return fallback;
-    path = path.parent_path();
+uint64_t calibrated_chunk(json_object* root, uint64_t block_bytes) try {
+  json_object* params = nullptr;
+  if (json_object_object_get_ex(root, "chunk_sizing", &params) &&
+      !json_object_is_type(params, json_type_object))
+    throw std::invalid_argument("chunk_sizing must be an object");
+  // The only sizing policy is paper. Allow an explicit method for
+  // previously calibrated profiles and reject incomplete measurements.
+  json_object* method = nullptr;
+  const bool named = params && json_object_object_get_ex(params, "method", &method);
+  if (named && (!json_object_is_type(method, json_type_string) ||
+                std::string(json_object_get_string(method)) != "paper"))
+    throw std::invalid_argument(
+        "io_uring supports only paper sizing");
+  if (params && json_object_object_length(params) > int(named)) {
+    json_object* old = nullptr;
+    if (json_object_object_get_ex(params, "seq_kib", &old))
+      throw std::invalid_argument("paper mode uses dseq_kib per SSD, not seq_kib");
+    auto measured = [&](const char* key) {
+      auto* v = json_object_object_get(params, key);
+      if (!json_object_is_type(v, json_type_double) &&
+          !json_object_is_type(v, json_type_int))
+        throw std::invalid_argument(std::string("missing or invalid ") + key);
+      return json_object_get_double(v);
+    };
+    auto geometry = [&](const char* key) -> uint64_t {
+      auto* v = json_object_object_get(params, key);
+      if (!json_object_is_type(v, json_type_int) || json_object_get_int64(v) <= 0)
+        throw std::invalid_argument(std::string("missing or invalid ") + key);
+      return json_object_get_int64(v);
+    };
+    PaperInputs inputs{measured("ssd_gib_s"), measured("h2d_gib_s"),
+                       measured("control_us"), geometry("dseq_kib"),
+                       geometry("ssd_count"), geometry("stripe_kib")};
+    json_object* upper = nullptr;
+    if (json_object_object_get_ex(params, "dseq_max_kib", &upper))
+      inputs.dseq_max_kib = geometry("dseq_max_kib");
+    return paper_chunk(block_bytes, inputs).bytes;
   }
-  auto dev = fs::path("/sys/dev/block") /
-             (std::to_string(major(st.st_dev)) + ":" +
-              std::to_string(minor(st.st_dev)));
-  std::error_code ec;
-  if (fs::exists(dev / "partition", ec)) dev /= "..";
-  auto queue = dev / "queue";
-  auto read_limit = [&](const char* name) -> uint64_t {
-    uint64_t value = 0;
-    std::ifstream in(queue / name);
-    return in >> value && value <= UINT32_MAX ? value : 0;
-  };
-  auto sectors = read_limit("max_sectors_kb");
-  auto hw = read_limit("max_hw_sectors_kb");
-  auto segments = read_limit("max_segments");
-  auto segment_bytes = read_limit("max_segment_size");
-  auto page = sysconf(_SC_PAGESIZE);
-  auto seq = queue_seq_kib(fallback, sectors, hw, segments, segment_bytes,
-                           page > 0 ? page : 4096);
-  std::fprintf(stderr, "CascadeKV io_uring dev=%u:%u seq_kib=%u (%s)\n",
-               major(st.st_dev), minor(st.st_dev), seq,
-               sectors || hw || (segments && segment_bytes) ? "queue" : "fallback");
-  return seq;
+  return 0;
+} catch (const std::invalid_argument& e) {
+  throw std::invalid_argument(std::string(e.what()) +
+      "\nRemove incomplete chunk_sizing to auto-calibrate a new CUDA pool."
+      "\nTo fill chunk_sizing offline, run on idle hardware (example):"
+      "\n  ckv-calibrate io.json > io.calibrated.json"
+      "\nUse your input path and a new output file. Restart with the new profile."
+      "\nFor the 1 MiB fallback, omit chunk_sizing and set auto_calibrate to false.");
 }
 }  // namespace
+
+// Store only the verified measurements and immutable geometry. Retain
+// the selected size so changes to rounding cannot silently reopen a pool.
+std::string Profile::validate_probe(int fd) const {
+  std::unique_ptr<json_object, decltype(&json_object_put)> obj(
+      json_object_from_fd(fd), json_object_put);
+  if (!json_object_is_type(obj.get(), json_type_object))
+    throw std::runtime_error("ckv-calibrate returned invalid JSON");
+  auto* dir = json_object_object_get(obj.get(), "storage_path");
+  if (!json_object_is_type(dir, json_type_string) ||
+      storage_path != json_object_get_string(dir) ||
+      json_object_get_int64(json_object_object_get(obj.get(), "block_bytes")) !=
+          int64_t(block_bytes))
+    throw std::runtime_error("I/O profile changed during calibration");
+  auto bytes = calibrated_chunk(obj.get(), block_bytes);
+  if (!bytes || (kbudget_bytes && kbudget_bytes < bytes))
+    throw std::runtime_error("invalid calibration or insufficient kbudget_mib");
+  std::unique_ptr<json_object, decltype(&json_object_put)> result(
+      json_object_new_object(), json_object_put);
+  json_object_object_add(result.get(), "chunk_sizing",
+      json_object_get(json_object_object_get(obj.get(), "chunk_sizing")));
+  json_object_object_add(result.get(), "block_bytes", json_object_new_int64(block_bytes));
+  json_object_object_add(result.get(), "chunk_bytes", json_object_new_int64(bytes));
+  json_object_object_add(result.get(), "ranks", json_object_new_int64(ranks));
+  return json_object_to_json_string_ext(result.get(), JSON_C_TO_STRING_PRETTY);
+}
+
+bool Profile::load_pool_calibration() {
+  const auto cache = storage_path + "/calibration.json";
+  file::Fd saved;
+  saved.fd = open(cache.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (saved.fd >= 0) {
+    struct stat st{};
+    file::check(fstat(saved, &st), "stat pool calibration");
+    if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
+        st.st_size <= 0 || st.st_size > 8192)
+      throw std::runtime_error("invalid pool calibration file");
+    std::unique_ptr<json_object, decltype(&json_object_put)> record(
+        json_object_from_fd(saved), json_object_put);
+    if (!json_object_is_type(record.get(), json_type_object))
+      throw std::runtime_error("invalid pool calibration JSON");
+    auto matches = [&](const char* key, int64_t expected) {
+      auto* v = json_object_object_get(record.get(), key);
+      return json_object_is_type(v, json_type_int) && json_object_get_int64(v) == expected;
+    };
+    try {
+      paper_chunk_bytes = calibrated_chunk(record.get(), block_bytes);
+    } catch (const std::invalid_argument&) {
+      throw std::runtime_error("invalid measurements in " + cache);
+    }
+    if (!paper_chunk_bytes || !matches("chunk_bytes", paper_chunk_bytes) ||
+        !matches("block_bytes", block_bytes) || !matches("ranks", ranks))
+      throw std::runtime_error("pool calibration geometry mismatch");
+    calibrated_pool = true;
+    return true;
+  } else if (errno != ENOENT) {
+    file::check(-1, "open pool calibration");
+  }
+  return false;
+}
 
 Profile Profile::load(const char* path) {
   std::unique_ptr<json_object, decltype(&json_object_put)> root(
@@ -89,29 +161,17 @@ Profile Profile::load(const char* path) {
   if (json_object_get_boolean(
           json_object_object_get(root.get(), "replicated_mla")))
     throw std::invalid_argument("replicated MLA requires SPDK");
-  auto* params = json_object_object_get(root.get(), "chunk_sizing");
-  if (params && !json_object_is_type(params, json_type_object))
-    throw std::invalid_argument("chunk_sizing");
-  if (!params || !json_object_object_get(params, "seq_kib"))
-    p.seq_kib = default_seq_kib(p.storage_path, p.seq_kib);
-  if (params) {
-    auto number = [&](const char* name, double def) {
-      auto* v = json_object_object_get(params, name);
-      if (!v) return def;
-      auto n = json_object_get_double(v);
-      if ((!json_object_is_type(v, json_type_double) &&
-           !json_object_is_type(v, json_type_int)) ||
-          !(n > 0 && n <= 1e6))
-        throw std::invalid_argument(name);
-      return n;
-    };
-    p.control_us = number("control_us", p.control_us);
-    p.ssd_gib_s = number("ssd_gib_s", p.ssd_gib_s);
-    p.h2d_gib_s = number("h2d_gib_s", p.h2d_gib_s);
-    double seq = number("seq_kib", p.seq_kib);
-    if (seq != std::floor(seq)) throw std::invalid_argument("seq_kib");
-    p.seq_kib = uint32_t(seq);
+  if (p.block_bytes % 4096)
+    throw std::invalid_argument("block_bytes must be a multiple of 4096");
+  json_object* automatic = nullptr;
+  if (json_object_object_get_ex(root.get(), "auto_calibrate", &automatic)) {
+    if (!json_object_is_type(automatic, json_type_boolean))
+      throw std::invalid_argument("auto_calibrate must be a boolean");
+    p.auto_calibrate = json_object_get_boolean(automatic);
   }
+  // The owner decides whether to probe only after validating user input.
+  if (!p.load_pool_calibration())
+    p.paper_chunk_bytes = calibrated_chunk(root.get(), p.block_bytes);
   auto* cpus = get("cores", json_type_array);
   std::set<int> seen{p.snapshot_core};
   if (json_object_array_length(cpus) != p.ranks)
@@ -124,7 +184,7 @@ Profile Profile::load(const char* path) {
       throw std::invalid_argument("invalid CPU");
     p.cores.push_back(id);
   }
-  if (p.block_bytes % 4096 || p.slot_bytes() > (1ull << 30) ||
+  if (p.slot_bytes() > (1ull << 30) ||
       p.slot_bytes() * p.ranks > (1ull << 30) ||
       p.extent_count() > UINT64_MAX / p.slot_bytes())
     throw std::invalid_argument("invalid io_uring geometry");
@@ -134,16 +194,8 @@ Profile Profile::load(const char* path) {
 }
 
 uint64_t Profile::chunk_bytes() const {
-  auto fastest = std::max(ssd_gib_s, h2d_gib_s) * (1ull << 30);
-  auto optimum =
-      uint64_t(std::ceil(std::sqrt(block_bytes * control_us * 1e-6 * fastest)));
-  uint64_t seq = uint64_t(seq_kib) << 10;
-  auto target = std::max<uint64_t>(
-      {4096, seq, (std::max(optimum, seq) + read_qd - 1) / read_qd,
-       (block_bytes + max_pieces - 1) / max_pieces});
-  uint64_t size = 4096;
-  while (size < target) size *= 2;
-  return size;
+  if (paper_chunk_bytes) return paper_chunk_bytes;
+  return std::min(block_bytes, default_chunk_bytes);
 }
 std::string Profile::storage_identity() const {
   return "uring-v2/" + std::to_string(ranks) + "/" + std::to_string(capacity) +

@@ -6,25 +6,17 @@
 #include <vector>
 
 namespace ckv {
-#ifdef CKV_URING
-// Estimate one scatter/gather segment per base page, without assuming
-// adjacent physical pages. Round down so power-of-two sizing fits the limit.
-inline uint32_t queue_seq_kib(uint32_t fallback, uint64_t max_kib,
-                              uint64_t hw_kib, uint64_t segments,
-                              uint64_t segment_bytes, uint64_t page_bytes) {
-  uint64_t limit = fallback;
-  if (max_kib) limit = std::min(limit, max_kib);
-  if (hw_kib) limit = std::min(limit, hw_kib);
-  if (segments && segment_bytes)
-    limit = std::min(limit, segments * std::min(segment_bytes, page_bytes) / 1024);
-  uint32_t seq = 4;
-  while (seq <= limit / 2) seq *= 2;
-  return seq;
-}
-#endif
 struct Profile {
 #ifdef CKV_URING
   std::string storage_path;
+  // Only the metadata owner executes a pending request, under the pool lock.
+  std::string calibration_input;
+  bool calibrated_pool = false;
+  bool auto_calibrate = true;
+  std::string validate_probe(int fd) const;
+  bool load_pool_calibration();
+  static Profile load(const char* path);
+  uint64_t paper_chunk_bytes = 0;
   uint64_t kbudget_bytes = 0;  // Per rank, zero disables byte admission.
   // Both staging and file slots use the exact 4 KiB-aligned payload size.
   uint64_t slot_bytes() const { return block_bytes; }
@@ -34,20 +26,33 @@ struct Profile {
   uint32_t ranks, capacity, shm_id;
   uint64_t block_bytes, offset_bytes;
   bool priority, replicated;
+#ifndef CKV_URING
   double control_us = 20, ssd_gib_s = 22, h2d_gib_s = 24;
+#endif
   bool recreate_blobstore = false;
   int snapshot_core = -1;
   uint32_t snapshot_interval_ms = 5000;
+#ifndef CKV_URING
   uint32_t seq_kib = 1024;
+#endif
   uint32_t read_qd = 4;
   uint32_t shards() const { return replicated ? 1u : ranks; }
   uint64_t extent_count() const { return uint64_t(capacity) * shards(); }
   uint64_t chunk_bytes() const;
   std::string identity() const;
   std::string storage_identity() const;
+#ifndef CKV_URING
   static Profile load(const char* path);
+#endif
 };
-constexpr uint64_t max_pieces = 32;
+#ifdef CKV_URING
+// Jobs are dynamic. The largest supported block and smallest aligned
+// transfer bound the possible piece count, independently of read QD.
+constexpr uint64_t default_chunk_bytes = 1ull << 20;
+constexpr uint64_t max_pieces = (1ull << 30) / 4096;
+#else
+constexpr uint64_t max_pieces = 32;  // SPDK shared read fences.
+#endif
 constexpr uint64_t stripe = 128 * 1024;
 struct Address {
   size_t device;
