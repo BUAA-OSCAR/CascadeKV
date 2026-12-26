@@ -44,9 +44,6 @@ struct Job {
   Row io{};
   uint64_t block_id, buffer_ref, buffer_offset, bytes, block_offset, rid;
   Result result{};
-  // Admission is held through GPU retirement, even when reads finish out of
-  // order.
-  uint64_t credit = 0;
   int64_t priority = 0;
   Job* next = nullptr;
 };
@@ -281,10 +278,7 @@ struct Lane {
   Job* first = nullptr;
   Job* last = nullptr;
 
-  // Keep the byte limit through GPU retirement, independently of SSD QD.
-  static constexpr uint64_t kBudget = 32ull << 20;
   unsigned read_qd;
-  uint64_t used = 0;
 
   bool serial_reads = false;
   // CC keeps one eligible block per request. Other requests may issue
@@ -300,16 +294,10 @@ struct Lane {
   bool Blocked() const {
     if (!first) return false;
     if (!first->priority || !first->block_id) return false;
-    return outstanding.size() >= read_qd ||
-           (used && first->bytes > kBudget - std::min(used, kBudget));
+    return outstanding.size() >= read_qd;
   }
 
   void Complete(Job* j, int status) {
-    if (j->credit) {
-      used -= j->credit;
-      j->credit = 0;
-      if (first) wake.notify_one();
-    }
     // Caller holds mu. Never touch j after notifying its waiter outside mu.
     j->result.status = status;
     if (--j->request->remaining == 0) {
@@ -698,25 +686,11 @@ extern "C" int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle) {
         if (rc)
           finish_read(j, rc);
         else {
-          if (j->priority) {
-            j->credit = j->bytes;
-            l->used += j->credit;
-          }
           inflight.push_back(j);
           l->peak = std::max(l->peak, static_cast<int>(inflight.size()));
         }
       }
       if (idle && inflight.empty() && !l->first) return 0;
-      // Park only when there are no other operations for the poller to
-      // service. A fence, foreign work or shutdown interrupts this wait.
-      if (idle && !kicked && inflight.empty() && l->Blocked()) {
-        l->wake.wait_until(guard,
-                           std::chrono::steady_clock::time_point(
-                               std::chrono::nanoseconds(deadline)),
-                           [&] { return !l->Blocked() || l->interrupt; });
-        if (l->interrupt) return 0;
-        continue;
-      }
       guard.unlock();
       int n = ckv_poll(l->client, results, CKV_IO_BURST);
       const auto burst = Now();
