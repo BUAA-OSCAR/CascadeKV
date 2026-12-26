@@ -18,6 +18,7 @@ struct ckv_layout {
   uint32_t read_qd = 0;
 #ifdef CKV_URING
   uint64_t slot_bytes = 0;
+  uint64_t kbudget_bytes = 0;
 #endif
 };
 struct ckv_result {

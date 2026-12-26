@@ -259,6 +259,13 @@ struct Worker::State {
                  : cascadekv_lane_create_serial(client, slots.data(),
                                                 slots.size());
     if (!lane) throw std::runtime_error("cannot allocate read lane");
+#ifdef CKV_URING
+    if (parts) {
+      set_read_budget(lane, m.kbudget_bytes);
+      std::fprintf(stderr, "CascadeKV rank %d kbudget_mib=%lu (0=unlimited)\n",
+                   g.rank, m.kbudget_bytes >> 20);
+    }
+#endif
     uint64_t stream_ids[2];
     uint64_t scratch_ids[2]{};
     for (int i = 0; i < 2; ++i) {

@@ -123,8 +123,14 @@ layout change. Stop the workers before gracefully terminating the owner.
   for this format. Old padded snapshots are rejected and never migrated in place.
 - One ring per worker uses 128 SQ entries and 256 CQ entries. `read_qd`
   caps combined in-flight data SQEs per worker. With TP=1 this is the
-  application depth. The example uses 32, 2 MiB chunks and a 96 MiB pipeline
-  budget. Software priority reserves up to one aged write or four high-water
+  application depth. The example uses 32 and 2 MiB chunks.
+- In Full mode, the optional integer `kbudget_mib` in the I/O profile
+  (`io.kbudget_mib` in benchmark JSON) limits bytes per rank from SSD read
+  submission through GPU completion across all requests. Omit it or set it
+  to 0 for no byte limit. Set it to 96 for the previous behavior. A positive
+  limit must fit at least one chunk. This does not change the staging pool,
+  `read_qd`, file layout or checkpoint compatibility.
+- Software priority reserves up to one aged write or four high-water
   writes while reads are pending. Hardware WRR, SQPOLL, IOPOLL and fixed
   buffers are not required. Replicated MLA is currently unsupported.
 - A Worker flush drains transfers. Durability is established by periodic

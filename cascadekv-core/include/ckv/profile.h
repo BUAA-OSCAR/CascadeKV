@@ -25,6 +25,7 @@ inline uint32_t queue_seq_kib(uint32_t fallback, uint64_t max_kib,
 struct Profile {
 #ifdef CKV_URING
   std::string storage_path;
+  uint64_t kbudget_bytes = 0;  // Per rank, zero disables byte admission.
   // Both staging and file slots use the exact 4 KiB-aligned payload size.
   uint64_t slot_bytes() const { return block_bytes; }
 #endif

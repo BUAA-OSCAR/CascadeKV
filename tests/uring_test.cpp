@@ -48,6 +48,31 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
   file_config << "}";
   file_config.close();
   auto cfg = Profile::load(config.c_str());
+  REQUIRE(cfg.kbudget_bytes == 0);
+  auto base = [&] {
+    std::ifstream in(config);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  }();
+  base.pop_back();
+  auto with_budget = [&](const char* value) {
+    std::ofstream(config) << base << R"(,"kbudget_mib":)" << value << "}";
+    return Profile::load(config.c_str());
+  };
+  REQUIRE(with_budget("0").identity() == cfg.identity());
+  for (auto bad : {"-1", "null", "1.5", "true", R"("96")", "2147483648", "1"}) {
+    if (expected_piece <= MiB && std::string(bad) == "1") continue;
+    bool rejected = false;
+    try {
+      with_budget(bad);
+    } catch (const std::invalid_argument&) {
+      rejected = true;
+    }
+    REQUIRE(rejected);
+  }
+  auto limited = with_budget("96");
+  REQUIRE(limited.kbudget_bytes == 96 * MiB);
+  REQUIRE(limited.identity() != cfg.identity());
+  REQUIRE(limited.storage_identity() == cfg.storage_identity());
   if (override_kib) REQUIRE(cfg.seq_kib == override_kib);
   REQUIRE(cfg.seq_kib >= 4 && !(cfg.seq_kib & (cfg.seq_kib - 1)));
   auto name = "test-" + std::to_string(getpid());
@@ -74,6 +99,7 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
   ckv_layout layout{};
   REQUIRE(!ckv_get_layout(c, &layout));
   REQUIRE(layout.slot_bytes == stride && layout.read_qd == 32);
+  REQUIRE(layout.kbudget_bytes == 96 * MiB);
   void* buf;
   uint64_t ref, id;
   REQUIRE(!ckv_alloc(c, 2 * stride, &buf, &ref));

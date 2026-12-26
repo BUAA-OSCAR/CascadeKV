@@ -82,6 +82,9 @@ Profile Profile::load(const char* path) {
   p.snapshot_core = integer("snapshot_core", 0, 1023);
   p.snapshot_interval_ms = integer("snapshot_interval_ms", 1, INT32_MAX, 5000);
   p.read_qd = integer("read_qd", 1, 128, 32);
+  json_object* budget = nullptr;
+  if (json_object_object_get_ex(root.get(), "kbudget_mib", &budget))
+    p.kbudget_bytes = uint64_t(integer("kbudget_mib", 0, INT32_MAX)) << 20;
   p.priority = json_object_get_boolean(get("read_priority", json_type_boolean));
   if (json_object_get_boolean(
           json_object_object_get(root.get(), "replicated_mla")))
@@ -125,6 +128,8 @@ Profile Profile::load(const char* path) {
       p.slot_bytes() * p.ranks > (1ull << 30) ||
       p.extent_count() > UINT64_MAX / p.slot_bytes())
     throw std::invalid_argument("invalid io_uring geometry");
+  if (p.kbudget_bytes && p.kbudget_bytes < p.chunk_bytes())
+    throw std::invalid_argument("kbudget_mib must fit at least one chunk");
   return p;
 }
 
@@ -147,6 +152,6 @@ std::string Profile::storage_identity() const {
 }
 std::string Profile::identity() const {
   return storage_identity() + "|" + std::to_string(read_qd) + "/" +
-         std::to_string(priority);
+         std::to_string(priority) + "/" + std::to_string(kbudget_bytes);
 }
 }  // namespace ckv

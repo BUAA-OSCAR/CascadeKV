@@ -110,6 +110,15 @@ int main() {
     auto* lane = parts ? cascadekv_lane_create(&client, slots, 2, qd)
                        : cascadekv_lane_create_serial(&client, slots, 2);
     CHECK(lane);
+    int expected_peak = parts ? std::min(qd, 2 * parts) : 1;
+#ifdef CKV_URING
+    // A 4 MiB budget allows only two 2 MiB reads even with QD 8.
+    // Finishing both blocks requires returning credits after GPU retirement.
+    if (parts == 4) {
+      set_read_budget(lane, 4ull << 20);
+      expected_peak = 2;
+    }
+#endif
     for (bool short_read : {false, true}) {
       client.short_read = short_read;
       std::fill(gpu.begin(), gpu.end(), 0);
@@ -124,8 +133,7 @@ int main() {
       }
       CHECK(done.size() == (short_read ? 0 : 2));
       if (!short_read) CHECK(done[0].lease != done[1].lease);
-      CHECK(cascadekv_lane_peak_reads(lane) ==
-            (parts ? std::min(qd, 2 * parts) : 1));
+      CHECK(cascadekv_lane_peak_reads(lane) == expected_peak);
       const int expected = short_read ? -EIO : 0;
       if (!parts) {
         CHECK(cascadekv_lane_wait_cpu(lane, req) == expected);

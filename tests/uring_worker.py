@@ -24,6 +24,11 @@ def run(meta, worker):
             read_priority=True, read_qd=32, snapshot_interval_ms=5000,
         )))
         for phase in ("init", "write", "recover", "evict", "verify"):
+            # Reopen the same snapshots under different runtime limits.
+            if phase in ("recover", "verify"):
+                io = json.loads(config.read_text())
+                io["kbudget_mib"] = 2 if phase == "recover" else 0
+                config.write_text(json.dumps(io))
             sock = root / f"{phase}.sock"
             proc = subprocess.Popen([meta, config, sock])
             try:

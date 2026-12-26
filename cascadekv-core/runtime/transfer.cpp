@@ -283,9 +283,9 @@ struct Lane {
 
   // Keep the byte limit through GPU retirement, independently of SSD QD.
 #ifdef CKV_URING
-  static constexpr uint64_t kBudget = 96ull << 20;
+  uint64_t budget = 0;
 #else
-  static constexpr uint64_t kBudget = 32ull << 20;
+  static constexpr uint64_t budget = 32ull << 20;
 #endif
   unsigned read_qd;
   uint64_t used = 0;
@@ -305,7 +305,7 @@ struct Lane {
     if (!first) return false;
     if (!first->priority || !first->block_id) return false;
     return outstanding.size() >= read_qd ||
-           (used && first->bytes > kBudget - std::min(used, kBudget));
+           (budget && used && first->bytes > budget - std::min(used, budget));
   }
 
   void Complete(Job* j, int status) {
@@ -322,6 +322,12 @@ struct Lane {
     }
   }
 };
+
+#ifdef CKV_URING
+void set_read_budget(Lane* lane, uint64_t bytes) {
+  lane->budget = bytes;
+}
+#endif
 
 void FinishNative(Job* j) {
   Lock guard(j->lane->mu);
@@ -702,7 +708,7 @@ extern "C" int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle) {
         if (rc)
           finish_read(j, rc);
         else {
-          if (j->priority) {
+          if (j->priority && l->budget) {
             j->credit = j->bytes;
             l->used += j->credit;
           }
