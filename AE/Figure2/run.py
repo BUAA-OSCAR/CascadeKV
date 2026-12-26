@@ -245,14 +245,14 @@ if __name__ == "__main__":
     p.add_argument("--trace", type=Path, required=True)
     p.add_argument("--model", default=os.getenv("MODEL", "Qwen/Qwen2.5-14B"))
     p.add_argument("--numa", default=os.getenv("AE_NUMA_NODE", "0"))
-    p.add_argument(
-        "--raid", type=Path, default=Path(os.getenv("RAID_MOUNT", "/mnt/lmcache-raid0"))
-    )
+    p.add_argument("--raid", type=Path, default=os.getenv("RAID_MOUNT") or None)
     p.add_argument("--sessions", type=int, default=64)
     p.add_argument("--clients", type=int, default=64)
     p.add_argument("--port", type=int, default=8162)
     p.add_argument("--interval", type=float, default=0.25)
     args = p.parse_args()
+    if args.raid is None:
+        p.error("set RAID_MOUNT or pass --raid")
     if args.interval <= 0 or args.clients <= 0:
         p.error("interval and clients must be positive")
     measure(args)

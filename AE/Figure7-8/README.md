@@ -36,16 +36,18 @@ done
 
 Use the same `OUT` across backends and keep ShareGPT histories private.
 
-## Memory per rank
+## TP2 memory budgets
 
-Disk uses a 50 GiB host pool. Mooncake splits the same budget into a
-38 GiB LMCache allocator, a 10 GiB store segment and 1 GiB each for the
-client and SSD offload buffers. Both ranks initialize storage, including
-for MLA. These budgets exclude model weights and runtime overhead.
+| Backend | Host budget | Allocation |
+| --- | ---: | --- |
+| LMCache CPU | 200 GiB | Qwen uses 100 GiB per rank. DeepSeek MLA uses one 200 GiB pool on rank 0. |
+| LMCache Disk | 100 GiB | 50 GiB per rank |
+| Mooncake | 100 GiB | Per rank, 10 GiB for LMCache, 38 GiB for the store and 1 GiB each for client and SSD offload buffers |
+| CascadeKV | 50 GiB | 25 GiB of private staging per rank |
+| LMCache GDS | No CPU cache | 12 GiB of registered GPU memory per rank |
 
-CascadeKV uses 25 GiB of private staging. The CPU-only baseline keeps its
-100 GiB pool per active rank. Pure GDS uses a 12 GiB registered GPU buffer
-and bypasses the CPU cache.
+Budgets exclude model weights, shared staging and runtime overhead.
+Mooncake writes one KVCache block per SSD bucket (`MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT=1`).
 
 ## Results
 
@@ -69,6 +71,9 @@ completion. Overlaps count once across ranks. Idle gaps, writes and CPU-only
 hits are excluded.
 
 LMCache CPU reports only end-to-end bandwidth from CPU to GPU memory.
+When all CPU lookups miss, Figure 7 retains the latencies and Figure 8
+reports N/A for loading bandwidth.
+
 For MLA, source bytes count once. Host timing covers the upload, broadcast
 submission and GPU placement. Asynchronous broadcast work between these
 intervals may be missed. No extra GPU synchronization is added.
