@@ -19,6 +19,7 @@ struct ckv_layout {
 #ifdef CKV_URING
   uint64_t slot_bytes = 0;
   uint64_t kbudget_bytes = 0;
+  bool mla_restore_high_priority = false;
 #endif
 };
 struct ckv_result {

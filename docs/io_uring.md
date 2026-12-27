@@ -237,6 +237,14 @@ Stop the workers before gracefully terminating the service.
   to 0 for no byte limit. Set it to 96 for the previous behavior. A positive
   limit must fit at least one chunk. This does not change the staging pool,
   `read_qd`, file layout or checkpoint compatibility.
+- `mla_restore_high_priority` is an optional boolean in the I/O profile
+  (`io.mla_restore_high_priority` in benchmark JSON). It defaults to `false`.
+  Set it to `true` to request the highest priority supported by the current
+  CUDA device for both MLA restore streams. Each stream orders H2D copies
+  and ScatterRows kernels. CUDA uses priority as a scheduling hint for
+  pending kernels. It does not guarantee preemption or faster DMA. The
+  worker logs the effective priority per stream when enabled. The setting
+  leaves non-MLA restores, D2H snapshots and SSD scheduling unchanged.
 - Software priority reserves up to one aged write or four high-water
   writes while reads are pending. Hardware WRR, SQPOLL, IOPOLL and fixed
   buffers are not required. Replicated MLA is currently unsupported.

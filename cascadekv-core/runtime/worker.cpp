@@ -269,7 +269,20 @@ struct Worker::State {
     uint64_t stream_ids[2];
     uint64_t scratch_ids[2]{};
     for (int i = 0; i < 2; ++i) {
-      check(device::create_stream(&streams[i]), "create transfer stream");
+#if defined(CKV_URING) && !defined(CKV_ASCEND)
+      // H2D and ScatterRows share a restore stream and its scratch slot.
+      if (mla && m.mla_restore_high_priority) {
+        int actual = 0;
+        check(device::create_high_priority_stream(&streams[i], &actual),
+              "create high-priority MLA restore stream");
+        std::fprintf(stderr,
+                     "CascadeKV rank %d MLA restore stream=%d priority=%d\n",
+                     g.rank, i, actual);
+      } else
+#endif
+      {
+        check(device::create_stream(&streams[i]), "create transfer stream");
+      }
       stream_ids[i] = uintptr_t(streams[i]);
       if (layout.scratch) {
         check(device::allocate(&scratch[i], bytes), "allocate scatter scratch");

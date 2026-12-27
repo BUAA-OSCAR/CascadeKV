@@ -233,7 +233,8 @@ extern "C" int ckv_get_layout(ckv_io_t* c, ckv_layout* out) {
           c->stage.size,
           c->cfg.read_qd,
           c->stride,
-          c->cfg.kbudget_bytes};
+          c->cfg.kbudget_bytes,
+          c->cfg.mla_restore_high_priority};
   return 0;
 }
 extern "C" int ckv_alloc(ckv_io_t* c, uint64_t n, void** base,

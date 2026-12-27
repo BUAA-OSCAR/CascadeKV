@@ -43,6 +43,8 @@ def run(meta, worker, mode="default"):
             # Reopen the same snapshots under different runtime limits.
             if phase in ("recover", "verify"):
                 io = json.loads(config.read_text())
+                # Cross-layer restores must ignore the MLA stream setting.
+                io["mla_restore_high_priority"] = phase == "recover"
                 io["kbudget_mib"] = (48 if mode == "auto" else 2) if phase == "recover" else 0
                 config.write_text(json.dumps(io))
             sock = root / f"{phase}.sock"

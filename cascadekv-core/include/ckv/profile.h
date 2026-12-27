@@ -17,6 +17,7 @@ struct Profile {
   bool load_pool_calibration();
   static Profile load(const char* path);
   uint64_t paper_chunk_bytes = 0;
+  bool mla_restore_high_priority = false;
   uint64_t kbudget_bytes = 0;  // Per rank, zero disables byte admission.
   // Both staging and file slots use the exact 4 KiB-aligned payload size.
   uint64_t slot_bytes() const { return block_bytes; }

@@ -154,6 +154,13 @@ Profile Profile::load(const char* path) {
   p.snapshot_core = integer("snapshot_core", 0, 1023);
   p.snapshot_interval_ms = integer("snapshot_interval_ms", 1, INT32_MAX, 5000);
   p.read_qd = integer("read_qd", 1, 128, 32);
+  json_object* high_priority = nullptr;
+  if (json_object_object_get_ex(root.get(), "mla_restore_high_priority",
+                                &high_priority)) {
+    if (!json_object_is_type(high_priority, json_type_boolean))
+      throw std::invalid_argument("mla_restore_high_priority must be a boolean");
+    p.mla_restore_high_priority = json_object_get_boolean(high_priority);
+  }
   json_object* budget = nullptr;
   if (json_object_object_get_ex(root.get(), "kbudget_mib", &budget))
     p.kbudget_bytes = uint64_t(integer("kbudget_mib", 0, INT32_MAX)) << 20;
@@ -204,6 +211,7 @@ std::string Profile::storage_identity() const {
 }
 std::string Profile::identity() const {
   return storage_identity() + "|" + std::to_string(read_qd) + "/" +
-         std::to_string(priority) + "/" + std::to_string(kbudget_bytes);
+         std::to_string(priority) + "/" + std::to_string(kbudget_bytes) +
+         (mla_restore_high_priority ? "/mla-high" : "");
 }
 }  // namespace ckv

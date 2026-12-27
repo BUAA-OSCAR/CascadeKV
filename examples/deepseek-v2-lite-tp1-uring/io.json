@@ -10,5 +10,6 @@
   "block_bytes": 7962624,
   "read_qd": 32,
   "read_priority": true,
+  "mla_restore_high_priority": false,
   "snapshot_interval_ms": 5000
 }

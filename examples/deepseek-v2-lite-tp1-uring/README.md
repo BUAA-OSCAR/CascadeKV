@@ -27,6 +27,11 @@ For the compressed MLA cache, one 256-token block contains
 `256 × 27 layers × (512 + 64) × 2 bytes = 7,962,624 bytes` (7,776 KiB).
 Each rank stores the full latent and RoPE vector. Keep `io.block_bytes`
 unchanged at TP=2. The two-rank profile halves the block count per rank.
+To request the highest CUDA stream priority for MLA restores, set
+`io.mla_restore_high_priority` to `true` in the benchmark JSON. The default
+is `false`. The worker logs the actual priority of each restore stream
+when enabled. See [I/O scheduling](../../docs/io_uring.md#io-scheduling).
+
 Leave `replicated_mla` unset. That option selects a different, SPDK-only
 storage scheme.
 
