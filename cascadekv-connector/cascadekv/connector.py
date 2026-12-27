@@ -3,6 +3,7 @@
 
 from dataclasses import dataclass
 from hashlib import sha256
+import json
 from os import getenv, getuid
 
 from vllm.distributed import get_tensor_model_parallel_rank
@@ -52,6 +53,44 @@ class CascadeKVConnector(DeviceAdapter, KVConnectorBase_V1):
         if seed is None or not seed.isdecimal() or int(seed) > 4294967295:
             raise ValueError("CascadeKV requires a fixed numeric PYTHONHASHSEED")
         model = vllm_config.model_config
+        # Only verified, canonical file formats can share a prefix across TP.
+        # The metadata join still checks the live rank count and chunk size.
+        self._portable = (
+            native.portable_layout(self._profile)
+            if hasattr(native, "portable_layout") else ""
+        )
+        if hasattr(native, "portable_layout") and "staging_gib" in self._options:
+            with open(self._profile, encoding="utf-8") as profile:
+                if "staging_gib" in json.load(profile):
+                    raise ValueError(
+                        "Set staging_gib only in io.json for an instance budget. "
+                        "Remove the per-rank staging_gib from kv_connector_extra_config."
+                    )
+        if self._portable:
+            config = model.hf_text_config
+            pages = self._portable == "page"
+            allowed_tp = (1, 2, 4, 8) if pages else (1, 2)
+            if (native.DEVICE != "cuda" or self._ranks not in allowed_tp
+                    or self._options.get("stage", "full") != "full"
+                    or str(model.dtype) != "torch.bfloat16"
+                    or vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16")):
+                raise ValueError(f"Portable KV requires CUDA, full, BF16 and TP in {allowed_tp}")
+            # Use the live attention structure, independent of model naming.
+            if pages:
+                heads = config.num_attention_heads
+                dim = getattr(config, "head_dim", None)
+                valid = (not self._mla and config.num_hidden_layers == 48
+                         and config.num_key_value_heads == 8 and heads > 0
+                         and heads % self._ranks == 0
+                         and (dim == 128 if dim is not None
+                              else config.hidden_size == heads * 128))
+            else:
+                valid = (self._portable == "mla" and self._mla
+                         and config.num_hidden_layers == 27
+                         and config.kv_lora_rank == 512
+                         and config.qk_rope_head_dim == 64)
+            if not valid:
+                raise ValueError("Model KV structure does not match the io_uring profile")
         layout = (
             namespace,
             seed,
@@ -59,7 +98,7 @@ class CascadeKVConnector(DeviceAdapter, KVConnectorBase_V1):
             model.revision,
             str(model.dtype),
             vllm_config.cache_config.cache_dtype,
-            self._ranks,
+            self._portable or self._ranks,
             self._mla,
             self._page,
             vllm_config.cache_config.prefix_caching_hash_algo,

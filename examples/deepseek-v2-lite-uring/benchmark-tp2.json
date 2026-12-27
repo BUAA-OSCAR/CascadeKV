@@ -1,21 +1,22 @@
 {
-  "model_root": "/path/to/models",
-  "scratch_mount": "/mnt/ssd",
-  "numa_node": 0,
+  "model_root": "/mnt/adminserver-nfsrdma/Model",
+  "scratch_mount": "/mnt/lmcache-raid0",
+  "numa_node": 1,
   "prompt_tokens": 100000,
-  "staging_gib": 25,
   "io": {
+    "staging_gib": 50,
     "backend": "io_uring",
     "ranks": 2,
     "cores": [
-      0,
-      1
+      48,
+      49
     ],
-    "snapshot_core": 2,
+    "snapshot_core": 50,
     "capacity": 69042,
     "block_bytes": 7962624,
     "read_qd": 32,
     "read_priority": true,
+    "mla_restore_high_priority": true,
     "snapshot_interval_ms": 5000
   },
   "engine": {
@@ -28,8 +29,9 @@
     "max_model_len": 100256,
     "trust_remote_code": false
   },
+  "scratch_subdir": "ckv",
   "gpus": [
-    0,
-    1
+    6,
+    7
   ]
 }

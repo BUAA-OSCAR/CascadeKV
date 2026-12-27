@@ -488,7 +488,9 @@ int main(int argc, char** argv) try {
   config.pop_back();
   config += R"(,"auto_calibrate":true})";
   std::ofstream(profile) << config;
-  reject([&] { Profile::load(profile.c_str()); });
+  auto automatic = Profile::load(profile.c_str());
+  REQUIRE(!automatic.calibration_file.empty() && !automatic.recreate_blobstore &&
+          !automatic.create_blobstore);
   auto fresh = Profile::load(profile.c_str(), true);
   REQUIRE(!fresh.calibration_file.empty());
   fresh.sizing.dseq_kib = 128;

@@ -57,8 +57,8 @@ The [connector](cascadekv-connector/) passes vLLM requests to the
 
 The default build uses SPDK with dedicated NVMe devices. To use a mounted
 filesystem without rebinding drives, follow the [io_uring guide](docs/io_uring.md).
-For one- and two-GPU benchmarks, see [Qwen2.5-14B](examples/qwen2.5-14b-tp1-uring/README.md)
-and [DeepSeek-V2-Lite](examples/deepseek-v2-lite-tp1-uring/README.md).
+For one- and two-GPU benchmarks, see [Qwen2.5-14B](examples/qwen2.5-14b-uring/README.md)
+and [DeepSeek-V2-Lite](examples/deepseek-v2-lite-uring/README.md).
 
 Serve **Qwen2.5-14B in BF16 on two GPUs** with vLLM 0.18.0. This example
 uses one metadata service, one engine and two tensor-parallel (TP) workers.
@@ -107,9 +107,14 @@ Edit [io.json](examples/qwen2.5-14b-tp2/io.json) for your host. Review
 | Device access | Run all processes as the same user with access to the SSD and hugepages. Set `read_priority` to `false` if the controller lacks weighted round robin support. |
 
 Verify the device and range before setting `allow_raw_nvme` to `true`.
-Use a fresh, zeroed range for new pools and for upgrades from layouts
-without Blobstore snapshots. To recover a pool, keep its storage settings
-and omit `--recreate-blobstore`, which destroys existing data.
+A normal start only opens an existing CascadeKV Blobstore. For a new
+pool, explicitly pass `--create-blobstore` once. CascadeKV reads only the
+first 4 KiB of the configured range and refuses creation if it finds the
+`SPDKBLOB` signature. **Creation can overwrite other data**, including
+filesystems and pools with a damaged signature. Verify that the range
+is disposable before you proceed. The destructive `--recreate-blobstore`
+option is retained for existing experiment scripts. Keep it out of
+normal startup and calibration commands.
 
 ### 3. Start the metadata service and vLLM
 
@@ -120,8 +125,17 @@ the first visible GPU.
 
 ```bash
 mkdir -p -m 700 /tmp/cascadekv
-CUDA_VISIBLE_DEVICES=0,1 ckv-meta examples/qwen2.5-14b-tp2/io.json \
-  /tmp/cascadekv/meta.sock
+PROFILE=examples/qwen2.5-14b-tp2/io.json
+# First start on a dedicated, disposable range only
+CUDA_VISIBLE_DEVICES=0,1 ckv-meta --create-blobstore "$PROFILE" /tmp/cascadekv/meta.sock
+```
+
+For an existing pool, including one created during offline calibration,
+use this command instead. Set `PROFILE` to the same profile used by the
+workers.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 ckv-meta "$PROFILE" /tmp/cascadekv/meta.sock
 ```
 
 Wait for `CascadeKV metadata ready`. In a second terminal, activate the
@@ -181,18 +195,24 @@ curl -fsS http://127.0.0.1:8000/metrics | grep '^vllm:external_prefix_cache_hits
   with execution, pass `--async-scheduling`. For synchronous restores, set
   `async_restore` to `false` in `kv_connector_extra_config` and keep
   `--no-async-scheduling`.
-- **Chunk sizing.** To calibrate a new CUDA/SPDK pool, set `auto_calibrate`
-  to `true` and start `ckv-meta` with `--recreate-blobstore` on disposable
-  drives only. The service measures aggregate SSD bandwidth at `read_qd`,
-  H2D bandwidth and control overhead. It reuses a compatible
-  `io.json.calibration.json` even when recreating the pool. Keep this file
-  for workers and restarts. Use a new profile path to recalibrate.
-  A complete `chunk_sizing` object in the profile bypasses the probe.
-  Without either option the sizing model uses built-in estimates.
+- **Chunk sizing.** CUDA/SPDK uses an explicit `chunk_sizing` first,
+  then a compatible `<profile>.calibration.json`. With neither available,
+  the service normally measures SSD and host-to-GPU bandwidth and control
+  overhead before accepting clients. Keep the generated file beside the
+  profile for workers and restarts. Set `auto_calibrate` to `false` to use
+  built-in estimates when no measurements are available.
+- **Optional offline calibration.** Stop the service and all workers.
+  Run `CUDA_VISIBLE_DEVICES=0,1 ckv-calibrate io.json > io.calibrated.json`
+  and point both the service and connector at the new profile. Use a
+  different output path to avoid truncating the input. The tool reads
+  committed KV blocks even when the pool is full. In an empty pool it
+  writes sample data to unused blobs without publishing cache entries.
+  To create a pool as part of this step, pass `--create-blobstore` before
+  the input path. Later starts use the regular open command.
 - **Capacity.** Match `capacity` in both JSON files. The example reserves
   4 GiB of private host staging per rank. The default `staging_gib` is 50.
   Budget up to eight additional KVCache blocks per GPU for writeback
-  snapshots (192 MiB per GPU in the Qwen2.5-14B TP2 example).
+  snapshots (192 MiB per GPU in the Qwen2.5-14B TP=2 example).
 - **Long prefixes.** Each metadata message covers up to 1,024 blocks of
   256 tokens. Grouped restores, including async restores, must fit the
   request's private blocks in each rank's staging pool. Divide staging
@@ -225,6 +245,17 @@ Use a separate storage pool for Ascend. Set `block_bytes` to the size of
 contiguous FP16 or BF16 tensor pairs for GQA and MLA. Quantized and NZ
 layouts are unsupported. Start with `--enforce-eager --block-size 128`
 and a fixed numeric `PYTHONHASHSEED`.
+
+### Optional io_uring backend
+
+To store KV data in files on a mounted SSD, follow the [io_uring guide](docs/io_uring.md)
+to build in a separate directory, test file I/O without a model and start
+a small persistent service. You can skip the SPDK setup above for this path.
+
+For a one- or two-GPU benchmark, choose
+[Qwen2.5-14B](examples/qwen2.5-14b-uring/README.md) or
+[DeepSeek-V2-Lite-16B](examples/deepseek-v2-lite-uring/README.md).
+Both examples use a temporary cache and report latency and restore bandwidth.
 
 ### Development
 

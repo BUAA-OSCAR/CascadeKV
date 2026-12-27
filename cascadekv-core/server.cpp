@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Single writer for a node-local pool. KVCache transfers stay in workers.
 #include "wire.h"
+#ifdef CKV_URING
+#include "file_blob.h"
+#endif
 #include "ckv/snapshot.h"
 #include "ckv/flight.h"
 #include "ckv/profile.h"
@@ -59,14 +62,29 @@ class Directory {
   std::vector<uint32_t> free_windows, free_stages;
   std::unique_ptr<SharedTable> publication;
   uint32_t stage_slots = 0;
+#ifdef CKV_URING
+  uint64_t split_free = 0, page_private = 0;
+#endif
   // Independent of the LRU slot allocator. Extent IDs are one-based
   // handles for data blobs. Replicated MLA has a single extent.
   std::vector<uint64_t> free_extents, scratch;
   void restore_mapping(const std::vector<IndexRow>& rows) {
     const auto count = cfg.extent_count();
     std::vector<bool> used(count);
+#ifdef CKV_URING
+    if (cfg.pages() && cfg.staging_total) {
+      const auto count_split = std::count_if(rows.begin(), rows.end(),
+          [&](const IndexRow& row) { return cfg.shared_read(row.extents.at(0)); });
+      auto plan = file::split_plan(cfg, count_split);
+      split_free = plan.windows;
+      page_private = plan.private_bytes;
+    }
+#endif
     for (const auto& row : rows) {
       for (auto id : row.extents) {
+#ifdef CKV_URING
+        id = cfg.physical(id);
+#endif
         if (!id || id > count || used[id - 1])
           throw std::runtime_error("invalid or duplicate SSD extent");
         used[id - 1] = true;
@@ -79,16 +97,24 @@ class Directory {
   }
   void assign(uint32_t slot, uint64_t version) {
     scratch.clear();
-    for (uint32_t shard = 0; shard < cfg.shards(); ++shard) {
+    for (uint32_t shard = 0; shard < cfg.disk_shards(); ++shard) {
       if (free_extents.empty())
         throw std::logic_error("SSD extent pool exhausted");
+#ifdef CKV_URING
+      scratch.push_back(cfg.tagged(free_extents.back()));
+#else
       scratch.push_back(free_extents.back());
+#endif
       free_extents.pop_back();
     }
     publication->map(slot, version, scratch);
   }
   void release_mapping(uint32_t slot) {
     publication->copy(slot, scratch);
+#ifdef CKV_URING
+    if (cfg.pages())
+      for (auto& ref : scratch) ref = cfg.physical(ref);
+#endif
     free_extents.insert(free_extents.end(), scratch.begin(), scratch.end());
     publication->unmap(slot);
   }
@@ -120,6 +146,12 @@ class Directory {
     else
       detach_stage(e);
   }
+  uint32_t read_slot(uint64_t flight) const {
+#ifdef CKV_URING
+    if (cfg.mla_slots) return Profile::mla_slot(flight);
+#endif
+    return window_index(flight);
+  }
   Ticket pin(Peer& peer, uint32_t id) {
     auto& e = slots[id];
     if (e.stage) {
@@ -128,11 +160,17 @@ class Directory {
       ++host.readers;
     } else {
       if (!e.disk_readers && !e.flight && !free_windows.empty()) {
-        e.flight = flight_id(serial + 1, free_windows.back());
+#ifdef CKV_URING
+        if (cfg.mla_slots) {
+          require(serial + 1 < (1ull << 46), "MLA lease generation exhausted");
+          e.flight = ((serial + 1) << 16) | free_windows.back();
+        } else
+#endif
+          e.flight = flight_id(serial + 1, free_windows.back());
         free_windows.pop_back();
       }
       ++e.disk_readers;
-      if (e.flight) ++window_readers[window_index(e.flight)];
+      if (e.flight) ++window_readers[read_slot(e.flight)];
     }
     pool.touch(id);
     Ticket t{e.version, ++serial, id, e.stage, e.flight};
@@ -152,6 +190,17 @@ class Directory {
     if (l.disk_left && !(l.disk_left &= ~bits)) {
       require(e.version == key.generation && e.disk_readers, "invalid SSD pin");
       --e.disk_readers;
+#ifdef CKV_URING
+      // For shared reads the worker defers its disk ack through the H2D
+      // fence. No rank may recycle or clear a sibling's source early.
+      if (!e.disk_readers && !key.flight && cfg.shared_reads()) {
+        auto ref = publication->resolve(key.slot, key.generation, 0);
+        if (cfg.shared_read(ref)) {
+          device->release_split(ref);
+          if (cfg.pages() && cfg.staging_total) ++split_free;
+        }
+      }
+#endif
     }
     if (!disk_only && l.host_left && !(l.host_left &= ~bits)) {
       if (key.stage && !--stages[key.stage].readers) {
@@ -160,8 +209,8 @@ class Directory {
         else
           free_stages.push_back(key.stage);
       }
-      if (key.flight && !--window_readers[window_index(key.flight)]) {
-        free_windows.push_back(window_index(key.flight));
+      if (key.flight && !--window_readers[read_slot(key.flight)]) {
+        free_windows.push_back(read_slot(key.flight));
         if (e.version == key.generation) e.flight = 0;
       }
     }
@@ -216,7 +265,7 @@ class Directory {
         size_t n = 0;
         for (uint32_t id = 0; id < slots.size(); ++id) {
           const auto& e = slots[id];
-          if (e.complete != writers) continue;
+          if (e.complete != writers || e.key.empty()) continue;
           auto& row = rows[n++];
           row.slot = id;
           row.version = e.version;
@@ -268,7 +317,7 @@ class Directory {
   void recover(const std::string& fingerprint) {
     auto prefix = pack({"ckv-v1", fingerprint});
     auto start = std::chrono::steady_clock::now();
-    auto next = std::make_unique<Snapshot>(*device, cfg.capacity, cfg.shards(),
+    auto next = std::make_unique<Snapshot>(*device, cfg.capacity, cfg.disk_shards(),
                                            prefix + cfg.storage_identity());
     auto rows = next->load(prefix + layout);
     // Reject a mismatched client without poisoning future joins. Once we
@@ -322,7 +371,7 @@ class Directory {
   explicit Directory(Profile p)
       : cfg(std::move(p)),
         mask(UINT64_MAX >> (64 - cfg.ranks)),
-        writers(cfg.replicated ? 1 : mask),
+        writers(cfg.shards() == 1 ? 1 : mask),
         slots(cfg.capacity),
         pool(cfg.capacity) {
     pool.setup(
@@ -330,7 +379,7 @@ class Directory {
           auto& e = slots[id];
           if (e.complete != writers || e.disk_readers) return false;
           detach_stage(e);
-          keys.erase(e.key);
+          if (!e.key.empty()) keys.erase(e.key);
           e = {};
           return true;
         },
@@ -342,15 +391,27 @@ class Directory {
     if (cfg.replicated)
       for (uint32_t i = 0; i < window_count(cfg.capacity, cfg.block_bytes); ++i)
         free_windows.push_back(i);
+#ifdef CKV_URING
+    if (cfg.mla_slots) {
+      for (uint32_t i = 0; i < cfg.mla_slots; ++i) free_windows.push_back(i);
+      std::fprintf(stderr, "CascadeKV MLA read pool slots=%u bytes=%lu\n",
+                   cfg.mla_slots, cfg.mla_bytes());
+    }
+#endif
     if (getrandom(&epoch, sizeof(epoch), 0) != sizeof(epoch))
       throw std::runtime_error("pool id failed");
     auto name = "shared-" + std::to_string(epoch);
     device = open_snapshot_device(cfg, name);
     layout = cfg.identity();
-    auto shards = cfg.replicated ? 1u : cfg.ranks;
+    auto shards = cfg.shards();
+#ifdef CKV_URING
+    stage_slots = cfg.write_slots();
+#else
     stage_slots = stage_count(cfg.capacity, cfg.block_bytes, shards);
+#endif
     publication =
-        std::make_unique<SharedTable>(stage_slots, shards, cfg.capacity);
+        std::make_unique<SharedTable>(stage_slots, shards, cfg.capacity, -1,
+                                      cfg.disk_shards());
     stages.resize(stage_slots + 1);
     window_readers.resize(free_windows.size());
     for (auto i = stage_slots; i; --i) free_stages.push_back(i);
@@ -427,7 +488,12 @@ class Directory {
       require(joined.insert(fields[0] + "/" + std::to_string(rank)).second,
               "duplicate engine rank");
       peer = {fields[0], rank};
-      return {{epoch, 0, 0, stage_slots}};
+      Ticket response{epoch, 0, 0, stage_slots};
+#ifdef CKV_URING
+      // Join has no read lease. Return the page budget after recovery.
+      response.lease = page_private;
+#endif
+      return {response};
     }
     require(peer.rank != -2, "registration required");
     if (op == Evictions) return {{pool.evictions.load()}};
@@ -444,16 +510,31 @@ class Directory {
         auto& e = slots[it->second];
         // A lookup never waits for D2H. All shards must be visible in
         // the same generation, or the prefix ends here.
+#ifdef CKV_URING
+        if (cfg.single_mla() && e.complete != writers) break;
+        // A bounded pool must not grow on a burst. Existing readers
+        // can still join a live slot. Return the longest usable prefix.
+        if (cfg.staging_total && cfg.mla_slots && !e.stage && !e.flight &&
+            free_windows.empty()) break;
+#endif
         if (e.stage) {
           if (!publication->staged(e.stage, e.version)) break;
         } else if (e.complete != writers)
           break;
+#ifdef CKV_URING
+        if (cfg.pages() && cfg.staging_total && !e.stage && !e.disk_readers &&
+            cfg.shared_read(publication->resolve(it->second, e.version, 0))) {
+          if (!split_free) break;
+          --split_free;
+        }
+#endif
         response.push_back(pin(peer, it->second));
       }
       return response;
     }
     auto bits = peer.rank < 0 ? mask : (uint64_t{1} << peer.rank);
-    for (auto t : decode(body)) {
+    auto tickets = decode(body);
+    for (auto t : tickets) {
       require(t.slot < slots.size(), "invalid slot");
       if (op != Commit) {
         require((op == Release && peer.rank >= 0) ||

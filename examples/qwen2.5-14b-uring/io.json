@@ -1,9 +1,10 @@
 {
   "backend": "io_uring",
-  "storage_path": "/absolute/path/to/qwen2.5-14b-tp1-uring",
+  "staging_gib": 1,
+  "storage_path": "/mnt/pm1743/ckv-uring-qwen",
   "ranks": 1,
-  "cores": [0],
-  "snapshot_core": 1,
+  "cores": [48],
+  "snapshot_core": 49,
   "capacity": 28,
   "block_bytes": 50331648,
   "read_qd": 32,

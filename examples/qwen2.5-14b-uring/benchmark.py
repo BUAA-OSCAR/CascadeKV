@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 EXAMPLES = {
     "qwen2.5": HERE,
-    "deepseek": HERE.parent / "deepseek-v2-lite-tp1-uring",
+    "deepseek": HERE.parent / "deepseek-v2-lite-uring",
 }
 
 
@@ -53,11 +53,16 @@ def configure(cfg, out, pool, socket, model="qwen2.5"):
     )
     env.pop("CASCADEKV_IO_TRACE", None)
     connector = read(EXAMPLES[model] / "connector.json")
+    if "staging_gib" in cfg:
+        if "staging_gib" in io:
+            raise ValueError("Set io.staging_gib for the instance or staging_gib per rank, not both")
+        connector["kv_connector_extra_config"]["staging_gib"] = cfg["staging_gib"]
+    elif "staging_gib" not in io:
+        raise ValueError("Set io.staging_gib to the instance budget in GiB")
     connector["kv_connector_extra_config"].update(
         io_config=str(out / "io.json"),
         metadata_socket=str(socket),
         capacity=io["capacity"],
-        staging_gib=cfg["staging_gib"],
         cache_namespace=f"ae-{model}",
     )
     engine = dict(
@@ -81,6 +86,7 @@ def configure(cfg, out, pool, socket, model="qwen2.5"):
         raise ValueError("expected matching TP and no parameter offload")
     if not 0 < cfg["prompt_tokens"] <= engine["max_model_len"] - 16:
         raise ValueError("leave room for 16 generated tokens")
+    io["model_config"] = str((Path(engine["model"]) / "config.json").resolve())
     return io, engine, env
 
 
@@ -192,11 +198,14 @@ def main():
     io, engine, resolved = configure(
         cfg, parent, scratch, Path("/tmp/meta.sock"), args.model
     )
-    need = io["capacity"] * io["block_bytes"] * io["ranks"] + (4 << 30)
+    if not meta.is_file() or not Path(io["model_config"]).is_file():
+        raise RuntimeError("check CKV_PREFIX and model_root")
+    model_cfg = read(Path(io["model_config"]))
+    text_cfg = model_cfg.get("text_config", model_cfg)
+    copies = 1 if text_cfg.get("kv_lora_rank") else io["ranks"]
+    need = io["capacity"] * io["block_bytes"] * copies + (4 << 30)
     if shutil.disk_usage(mount).free < need:
         raise RuntimeError("insufficient free space for the preallocated pool")
-    if not meta.is_file() or not (Path(engine["model"]) / "config.json").is_file():
-        raise RuntimeError("check CKV_PREFIX and model_root")
     busy = subprocess.check_output(
         [
             "nvidia-smi",

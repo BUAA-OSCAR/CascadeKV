@@ -7,6 +7,11 @@ using ckv_io_t = struct ckv_io;
 constexpr unsigned CKV_IO_BURST = 128;
 constexpr unsigned CKV_MAX_INFLIGHT = 256;
 constexpr uint64_t CKV_WRITE_REGION = 2;
+#ifdef CKV_URING
+// Opaque request IDs retain this bit through completion. A waiting MLA
+// consumer holds a tracking record but no physical read credit.
+constexpr uint64_t CKV_MLA_WAITER = uint64_t{1} << 63;
+#endif
 struct ckv_layout {
   uint64_t block_bytes, io_unit_size, capacity_bytes;
   bool replicated;
@@ -16,6 +21,15 @@ struct ckv_layout {
   void* write_base = nullptr;
   uint64_t write_bytes = 0;
   uint32_t read_qd = 0;
+#ifdef CKV_URING
+  uint64_t slot_bytes = 0;
+  uint64_t kbudget_bytes = 0;
+  bool mla_restore_high_priority = true;
+  bool mla_batch_dma = true;
+  bool single_mla = false, pages = false;
+  uint64_t private_staging = 0;
+  bool mla_primary_only = false;
+#endif
 };
 // Logical writeback policy. The storage owner may reserve device queue
 // entries for delayed writes without inspecting Runtime state.
@@ -35,6 +49,11 @@ int ckv_open(const char* profile, uint32_t rank, uint32_t ranks,
              const char* pool, ckv_io_t**);
 uint64_t ckv_read_bytes(ckv_io_t*);
 int ckv_maintain(ckv_io_t*);
+#ifdef CKV_URING
+// The worker serializes map/unmap and holds one mapping through H2D.
+int ckv_split_map(ckv_io_t*, uint64_t ref, void** addr);
+int ckv_split_unmap(ckv_io_t*, uint64_t ref);
+#endif
 void ckv_close(ckv_io_t*);
 int ckv_get_layout(ckv_io_t*, ckv_layout*);
 int ckv_alloc(ckv_io_t*, uint64_t bytes, void** host, uint64_t* region);

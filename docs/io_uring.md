@@ -1,6 +1,6 @@
-# Store the vLLM KVCache on SSD with io_uring
+# Store the vLLM KV cache on SSD with io_uring
 
-CascadeKV can keep a copy of previously computed prompt data (the KVCache)
+CascadeKV can keep a copy of previously computed prompt data (the KV cache)
 in files on a mounted SSD. When a request repeats a prefix that has left GPU
 memory, CascadeKV can read it back instead of computing it again. Model
 weights stay on the GPU in the examples below.
@@ -11,11 +11,15 @@ Start with [Build](#build), then choose one of these paths.
 | --- | --- | --- |
 | Check that file I/O and recovery work | [Host tests](#verify), no model or GPU needed at runtime | At least 2 GiB |
 | Check that a second request can reuse a saved prompt after a restart | [Run a local vLLM service](#persistent-pools), one GPU | A few GiB for cache files |
-| Measure latency and restore bandwidth | [Qwen2.5-14B](../examples/qwen2.5-14b-tp1-uring/README.md) or [DeepSeek-V2-Lite-16B](../examples/deepseek-v2-lite-tp1-uring/README.md), one or two GPUs | Set by the benchmark profile. See [storage layout](#storage-layout). |
+| Measure latency and restore bandwidth | [Qwen2.5-14B](../examples/qwen2.5-14b-uring/README.md) or [DeepSeek-V2-Lite-16B](../examples/deepseek-v2-lite-uring/README.md), one or two GPUs | Set by the benchmark profile. See [storage layout](#storage-layout). |
 
 A **pool** is a directory containing cached data and its index. The
 benchmark launcher removes its temporary pool when the run finishes.
 A regular service keeps its pool on disk after inference stops.
+
+**Upgrading from an earlier version?** Use an empty pool directory and
+remove `storage_layout` from the profile. Check the [supported KV shapes](#changing-chunk-size-or-tp)
+and look for `layout=page` or `layout=mla` in the service log.
 
 ## Build
 
@@ -79,8 +83,9 @@ cmake --install "$b" --prefix "$b/install"
 cp cascadekv-connector/cascadekv/*.py "$b/install/cascadekv/"
 ```
 
-For a custom liburing installation, add the directory containing
-`liburing.pc` to `PKG_CONFIG_PATH` before configuring CMake.
+If liburing is installed outside the system search paths, pass
+`-DURING_INCLUDE=/path/to/include` and `-DURING_LIBRARY=/path/to/liburing.so`
+to the CMake configure command.
 
 ### Set up your shell
 
@@ -91,7 +96,7 @@ b="$PWD/build/uring"
 export CKV_PREFIX="$b/install"
 export PYTHONPATH="$CKV_PREFIX${PYTHONPATH:+:$PYTHONPATH}"
 export LD_LIBRARY_PATH="$CKV_PREFIX/cascadekv${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export PYTHONHASHSEED=0 VLLM_NO_USAGE_STATS=1
+export PYTHONHASHSEED=0
 ```
 
 ## Verify
@@ -112,7 +117,8 @@ exercise direct reads and writes, and check recovery after an interrupted
 service and a damaged index. They use host memory in place of a GPU.
 
 With an idle GPU you can also test real transfers. The second command
-requires local Qwen2.5-14B weights and at least two available CPU cores. It checks that a
+requires local Qwen2.5-14B weights and the CPU IDs in the sample
+[io.json](../examples/qwen2.5-14b-uring/io.json). It checks that a
 repeated prompt restores 512 tokens from storage and generates the same token.
 
 ```bash
@@ -139,11 +145,11 @@ are cached. The vLLM worker moves the data between the SSD and GPU.
 ### 1. Prepare two configuration files
 
 In terminal 1, copy the small Qwen profile. For DeepSeek, change `ex` to
-`examples/deepseek-v2-lite-tp1-uring` before copying. Save the printed
+`examples/deepseek-v2-lite-uring` before copying. Save the printed
 configuration directory for terminal 2 and future restarts.
 
 ```bash
-ex=examples/qwen2.5-14b-tp1-uring
+ex=examples/qwen2.5-14b-uring
 conf=$(mktemp -d "$b/service-XXXXXX")
 cp "$ex/io.json" "$ex/connector.json" "$conf/"
 echo "$conf"
@@ -163,14 +169,14 @@ profiles already set the correct block size for their model.
 ### 2. Calibrate once and start the service
 
 Calibration chooses how much data to transfer in each read. Use the same
-SSD, GPU and CPU placement as the worker. The example uses GPU 0, CPU 0
-and NUMA node 0. Check them with `nvidia-smi topo -m` and
+SSD, GPU and CPU placement as the worker. The example uses GPU 0, CPU 48
+and NUMA node 1. Check them with `nvidia-smi topo -m` and
 `numactl --hardware` and substitute your own values. Keep the SSD and GPU
 idle during calibration.
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0
-numactl --physcpubind=0 --membind=0 \
+numactl --physcpubind=48 --membind=1 \
   "$CKV_PREFIX/bin/ckv-calibrate" "$conf/io.json" --gpu 0 \
   > "$conf/io.calibrated.json" &&
   "$CKV_PREFIX/bin/ckv-meta" "$conf/io.calibrated.json" "$conf/metadata.sock"
@@ -287,9 +293,10 @@ $$
 Here $D_{\mathrm{block}}$ is the block size in bytes, $T_{\mathrm{ctrl}}$
 is the CPU overhead per chunk in seconds, and both bandwidths are in
 bytes per second. The tool uses aggregate SSD bandwidth for an array.
-It rounds up to the first measured size at or above the estimate
-within the eligible range, capped at the largest eligible size that fits
-in a block.
+Starting at the smallest eligible size, CascadeKV doubles the transfer
+size until it reaches the estimate. If the estimate falls between two
+sizes, it rounds up. If no size reaches the estimate, it uses the largest
+eligible size. A transfer never exceeds one KV block.
 
 Check `selected=` in the calibration output or `chunk=` in the worker
 log. For example, `chunk=1048576` means 1 MiB. The final read transfers
@@ -307,18 +314,45 @@ also accounts for the upper end of the measured range.
 ### Storage layout
 
 Use a mounted filesystem that supports 4 KiB-aligned direct I/O,
-preallocation and directory sync. The [upstream guide](https://github.com/BUAA-OSCAR/CascadeKV/blob/3bb54193f82ae21de3d357e45d9e308d2078d3e0/docs/io_uring.md#storage-layout)
-reports tests on ext4, XFS, F2FS and Btrfs.
+preallocation and directory sync. We tested ext4, XFS, F2FS and Btrfs.
 Calibration supports a single SSD or an equal-size Linux MD RAID0.
 
 CascadeKV stores the cache in files of about 1 GiB each. Set `capacity`
-to the number of KV blocks to store per rank. In a benchmark profile,
-adjust `io.capacity` to fit your SSD. The launcher checks for
-`capacity × block_bytes × ranks` bytes of cache space plus a 4 GiB safety margin.
-The check does not allocate the extra 4 GiB.
+to the number of logical 256-token blocks to keep. For Qwen, allow
+`capacity × block_bytes × ranks` bytes. For DeepSeek MLA, allow
+`capacity × block_bytes` bytes because the ranks share one copy.
+The benchmark checks for another 4 GiB of free space as a safety margin.
 
-Allow for `staging_gib` of private host memory per rank and about 1 GiB
-of shared write staging, in addition to model and runtime memory.
+### Staging memory
+
+Set `staging_gib` in `io.json` (or `io.staging_gib` in the benchmark)
+once for the whole instance. This limit includes private host buffers,
+shared writes, shared reads, their completion flags and the 4 KiB pool
+identifier. Shared memory counts once even when both workers map it.
+Leave room for vLLM, the index and other process memory separately.
+
+The two-GPU examples use a 50 GiB limit. Sizes below are in GiB, rounded
+after allocating whole KV blocks. Totals include the pool identifier.
+
+| Model | Rank 0 private | Rank 1 private | Shared reads | Shared writes | Read flags | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5-14B, same TP | 24.49 | 24.49 | 0 | 0.98 | 0 | 49.97 |
+| DeepSeek-V2-Lite, MLA | 5.00 | 0 | 43.37 | 0.95 | 0.68 | 49.99 |
+
+- The shared write pool holds up to 128 blocks or 1 GiB. Small budgets
+  limit it to half the space left after the pool identifier.
+- Qwen workers save their own KV heads. At the same TP they split the
+  remaining memory evenly. A single worker gets the whole remainder.
+- With two-GPU MLA, rank 0 reserves 10% of the total for writes when
+  shared write slots are busy. Rank 1 uses only shared buffers. The rest
+  fits as many shared read slots and flags as the cache capacity allows,
+  up to 65,536 slots. Both workers can also restore a cached write slot.
+
+Ensure `/dev/shm` can hold the shared portions. In older profiles with
+`staging_gib` only in `kv_connector_extra_config` or at the top level of
+a benchmark, each writer still gets the specified private allocation
+and shared pools are extra. To enforce a total limit, move the setting
+into the I/O profile and remove the old field.
 
 ### I/O scheduling
 
@@ -329,6 +363,8 @@ Start with the example values.
 | --- | --- |
 | `read_qd` | Maximum outstanding data operations per worker, shared by reads and writes. Default 32, range 1–128. Two workers have separate limits. The kernel can split an operation before it reaches the drive. |
 | `read_priority` | Set to `true` to prioritize reads in software while allowing queued writes to progress. No hardware priority support is required. |
+| `mla_batch_dma` | Defaults to `true`. Each rank tests a small batch copy at startup. If supported, ready MLA chunks go directly from pinned host memory to GPU cache pages. Otherwise CascadeKV uses high-priority scatter by default. Set `false` to force scatter. The CUDA build requires Toolkit 13.0 or newer. |
+| `mla_restore_high_priority` | Defaults to `true`. Requests high priority for the two MLA restore streams. This can reduce scheduling delays for the scatter kernel. It does not guarantee higher DMA bandwidth. |
 | `snapshot_interval_ms` | How often the metadata service checks for changes to save. The examples use 5000 ms. |
 
 ### What survives a restart?
@@ -352,19 +388,71 @@ See [the restart check](#4-stop-and-reopen-the-pool) to verify recovery.
 
 ### Changing chunk size or TP
 
-Stop all clients and `ckv-meta` before changing the chunk size or
-`read_qd`. Keep the pool path, rank count, capacity, model namespace and
-per-rank block size unchanged. Use the same profile for all live clients.
+CascadeKV selects the layout automatically. Remove `storage_layout` from
+your profile. **Start with an empty directory when upgrading.** The
+service refuses older pools and leaves their files in place. Keep the
+new `layout` file with the data and snapshots.
 
-The service measures a fresh pool once. On restart, explicit `chunk_sizing`
-values take precedence over `calibration.json`. Changing `read_qd` alone
-reuses the old measurements. Run [offline calibration](#offline-calibration-recommended)
-again for the new queue depth. The block data stays in place.
+The benchmark passes the absolute path to the model's `config.json`
+as `model_config`. For a standalone service you can set the same field
+in `io.json`. Without it, the service matches `ranks` and `block_bytes`
+against the two supported KV shapes below. The connector checks the
+live model and tensor dimensions before use. Use CUDA, BF16 weights
+and KV data, and `stage: full`.
 
-Opening a v2 pool upgrades its snapshot metadata to v3 on recovery.
-Older binaries cannot reopen the upgraded snapshots. Keep a separate copy
-before upgrading if you need to use an older binary again.
+| Model and KV structure | Automatic layout | Supported TP | `block_bytes` per rank |
+| --- | --- | --- | --- |
+| Qwen2.5-14B, 48 layers, 8 KV heads of width 128 | Page-major | 1, 2, 4, 8 | 50331648 divided by TP |
+| DeepSeek-V2-Lite, 27 layers, 512 latent and 64 rotary dimensions | Shared MLA | 1, 2 | 7962624 |
 
-Both TP=1 and TP=2 are supported. Use a separate pool when changing TP.
-The [upstream cross-TP layouts](https://github.com/BUAA-OSCAR/CascadeKV/blob/3bb54193f82ae21de3d357e45d9e308d2078d3e0/docs/io_uring.md#changing-chunk-size-or-tp)
-are experimental and unavailable in this build.
+You can change the chunk size or TP when reopening a compatible pool.
+
+1. Stop all vLLM processes, then stop `ckv-meta`. Keep `capacity`, the
+   model settings, hash seed, namespace and pool path unchanged.
+2. For a TP change, update `ranks`, `cores`, `block_bytes` and the vLLM
+   TP setting together. Use one I/O core per rank. Keep the snapshot
+   core separate. Never run two TP configurations on the same live pool.
+3. Recalibrate with the updated profile or omit `chunk_sizing` to use
+   automatic calibration. CascadeKV prefers supplied measurements, then saved
+   measurements for the same TP, worker block size, probe CPU and queue
+   depth. Repeat offline calibration if the GPU or storage hardware changes.
+4. Start the metadata service and vLLM with the updated profile and
+   repeat the restart check above. Compare generated tokens with a cold
+   run on the target TP before relying on cross-TP reuse. BF16 results
+   can differ across parallelism settings.
+
+Qwen2.5-14B keeps the GPU's page order. Every 256-token block occupies
+48 MiB. The snapshot records the writer TP for each block, so the same
+pool can contain blocks saved with different TP values.
+
+- With the same TP, the worker copies pages directly into the GPU cache.
+- When TP decreases, each worker reads adjacent source shards and merges
+  their rows with CUDA 2D copies.
+- When TP increases, workers share a pinned host window and copy only
+  their own heads from each row. Each SSD range is read once per live
+  window. With an instance limit, the service reserves room for recovered
+  blocks that need splitting, up to half the space left after shared writes.
+  Each concurrent split uses about 48 MiB in `/dev/shm`. A lookup can join
+  an existing split. If a new window cannot fit, vLLM recomputes the suffix.
+  The last reader releases the window after GPU completion.
+
+With DeepSeek-V2-Lite at TP=2, both GPUs hold the same MLA data.
+Only rank 0 copies it back to the host and writes it to disk.
+
+On restore, ranks alternate chunks and switch the starting rank on
+adjacent disk blocks. Each chunk is read once into shared host memory.
+Both ranks can copy it to their GPUs as soon as it is ready. Waiting for
+a peer uses no SSD queue credit. After 100 ms a peer may take over an
+unstarted read. The slot is reusable after both GPU copies finish.
+
+These settings apply to two-GPU MLA.
+
+- Leave `mla_read_pool_mib` unset for automatic sizing. To choose a
+  shared read payload size, specify it in MiB. Rank 0 gets the space left
+  after shared writes, reads and flags. Allow at least one private block.
+  If no new read slot fits, vLLM can reuse the available prefix and
+  recompute the rest. Without an instance budget, the default is 10240 MiB
+  with temporary windows for overflow. Only that configuration accepts
+  zero for fully dynamic reads.
+- Remove `mla_balanced_reads` from older profiles. Alternating reads are
+  always enabled. An explicit `true` is accepted for compatibility.

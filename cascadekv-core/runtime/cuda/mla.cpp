@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Restore [1,L,T,H] CPU blocks into vLLM's independent [B,P,H] MLA layers.
 #include "cuda/mla.h"
+#if defined(CKV_URING) && CUDART_VERSION >= 13000
+#include "cuda/mla_dma.h"
+#endif
 
 #include <cuda_runtime_api.h>
 
@@ -16,9 +19,14 @@
 int RestoreMlaTimed(const uint64_t* ptrs, MlaBlock* blocks, int64_t count,
                     int64_t layers, int64_t width, int64_t capacity, int device,
                     void* stream_ptr, void* scratch, int64_t scratch_bytes,
-                    cudaEvent_t* marks, const MlaRange* ranges) {
+                    cudaEvent_t* marks, const MlaRange* ranges,
+                    bool batch_dma) {
   constexpr auto limit = std::numeric_limits<int64_t>::max();
-  if (!ranges || !scratch || !ptrs || !blocks || !stream_ptr || count <= 0 ||
+#if !defined(CKV_URING) || CUDART_VERSION < 13000
+  if (batch_dma) return cudaErrorNotSupported;
+#endif
+  if ((!scratch && !batch_dma) || !ranges || !ptrs || !blocks ||
+      !stream_ptr || count <= 0 ||
       layers <= 0 || width <= 0 || capacity <= 0 || capacity > limit / width)
     return cudaErrorInvalidValue;
   try {
@@ -55,6 +63,11 @@ int RestoreMlaTimed(const uint64_t* ptrs, MlaBlock* blocks, int64_t count,
     // Page aliases between requests must not enter an unordered CUDA batch.
     if (std::adjacent_find(slots.begin(), slots.end()) != slots.end())
       return count == 1 ? cudaErrorInvalidValue : -1;
+#if defined(CKV_URING) && CUDART_VERSION >= 13000
+    if (batch_dma)
+      return RestoreMlaDma(ptrs, blocks, count, layers, width, device,
+                           static_cast<cudaStream_t>(stream_ptr), marks, ranges);
+#endif
     return ScatterMla(ptrs, blocks, count, layers, width, device, stream_ptr,
                       scratch, scratch_bytes, marks, ranges);
   } catch (const std::bad_alloc&) {

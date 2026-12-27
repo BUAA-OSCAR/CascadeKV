@@ -2,13 +2,17 @@
 #include "file_blob.h"
 #include "stats.h"
 #include <liburing.h>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 
 namespace {
+using Clock = std::chrono::steady_clock;
 struct Request;
 struct Completion {
   Request* parent;
@@ -20,24 +24,31 @@ struct Request {
   char* data;
   bool write;
   unsigned pending = 0;
+  Clock::time_point queued;
   // CQEs may arrive out of order. All full SQEs share an immutable tag;
   // a short final SQE carries its own expected length until the parent drains.
   Completion full{}, tail{};
-  bool ready() const { return !error && issued < size; }
+  uint32_t* fence = nullptr;
+  ckv::ReadFence* pooled = nullptr;
+  uint64_t flight = 0;
+  bool follower = false;
+  uint64_t logical = 0;
   bool busy() const { return pending || ready(); }
+  bool ready() const { return !error && issued < size; }
 };
 struct Mapping {
   char* base = nullptr;
   uint64_t size = 0;
-  void map(uint64_t length, int fd = -1) {
+  void map(uint64_t length, int fd = -1, off_t offset = 0) {
     void* p =
         mmap(nullptr, length, PROT_READ | PROT_WRITE,
              (fd < 0 ? MAP_PRIVATE | MAP_ANONYMOUS : MAP_SHARED) | MAP_POPULATE,
-             fd, 0);
+             fd, offset);
     if (p == MAP_FAILED)
       throw std::system_error(errno, std::generic_category(), "map staging");
     base = static_cast<char*>(p);
     size = length;
+    if (fd < 0) std::memset(base, 0, size);
   }
   int release() {
     if (base && munmap(base, size)) return -errno;
@@ -52,9 +63,10 @@ struct Mapping {
 struct ckv_io {
   ckv::Profile cfg;
   ckv::file::Pool pool;
-  const uint64_t chunk;
+  const uint64_t chunk, stride;
   const uint32_t rank;
-  Mapping stage, local;
+  Mapping stage, local, mla;
+  std::vector<Mapping> splits;
   io_uring ring{};
   std::atomic<uint64_t> bytes{0};
   uint64_t sequence = 0;
@@ -69,8 +81,12 @@ struct ckv_io {
       : cfg(std::move(p)),
         pool(cfg, name, false),
         chunk(cfg.chunk_bytes()),
+        stride(cfg.slot_bytes()),
         rank(r) {
     stage.map(ckv::file::stage_bytes(cfg), pool.stage);
+    if (cfg.mla_slots)
+      mla.map(ckv::file::mla_span(cfg), pool.stage, ckv::file::stage_bytes(cfg) + 4096);
+    if (cfg.shared_reads()) splits.resize(cfg.capacity);
     active.reserve(records.size());
     for (auto& q : records) free.push_back(&q);
     io_uring_params params{};
@@ -86,23 +102,71 @@ struct ckv_io {
               uint64_t pos, uint64_t len, uint64_t* out) {
     if (fatal) return fatal;
     if (free.empty()) return -EAGAIN;
+    if (sequence == CKV_MLA_WAITER - 1) return -EOVERFLOW;
+    auto writer = cfg.pages() ? id >> 32 : cfg.ranks;
+    if (cfg.pages() && (!ckv::Profile::page_tp(writer) || (write && writer != cfg.ranks)))
+      return -EINVAL;
+    const bool pooled = !write && cfg.mla_slots && region >= (1ull << 16);
+    const bool split = !pooled && !write && cfg.shared_read(id);
+    id = cfg.physical(id);
     if (!id || id > cfg.extent_count() || !out || !len ||
         pos >= cfg.block_bytes || pos % chunk || len > cfg.block_bytes - pos ||
-        (len % chunk && pos + len != cfg.block_bytes) ||
-        off % cfg.block_bytes != pos)
+        (len % chunk && pos + len != cfg.block_bytes) || off % 4096)
       return -EINVAL;
     const bool shared = region == CKV_WRITE_REGION;
-    if (shared && (!write || pos || len != cfg.block_bytes ||
-                   off / cfg.block_bytes % cfg.ranks != rank))
+    if (shared && (!write || pos || len != cfg.block_bytes || off % stride ||
+                   off / stride % cfg.shards() != rank))
       return -EINVAL;
-    if (!shared && region != 1) return -EINVAL;
-    auto& mem = shared ? stage : local;
-    if (!mem.base || off > mem.size || len > mem.size - off) return -EINVAL;
-    auto where = ckv::file::locate(id, cfg.block_bytes);
+    if (pooled) {
+      if (ckv::Profile::mla_slot(region) >= cfg.mla_slots ||
+          off != ckv::Profile::mla_slot(region) * stride + pos ||
+          len != std::min(chunk, stride - pos)) return -EINVAL;
+    } else if (!shared && region != (split ? 3u : 1u)) return -EINVAL;
+    auto& mem = pooled ? mla : split ? splits[id - 1] : (shared ? stage : local);
+    if (!mem.base || off > mem.size || len > mem.size - off ||
+        off % stride != pos || (split && off != pos))
+      return -EINVAL;
+    if (write && cfg.single_mla() && rank != 0) return -EPERM;
+    auto where = ckv::file::locate(id, cfg.disk_bytes());
+    uint64_t logical = len;
+    uint32_t* fence = nullptr;
+    if (split) {
+      // MLA consumers all use the same bytes. Qwen consumers instead
+      // select different heads from one wider source shard.
+      if (cfg.pages()) {
+        const uint64_t ratio = cfg.ranks / writer;
+        pos = off = (rank / ratio * stride + pos) * ratio;
+        len *= ratio;
+      }
+      fence = reinterpret_cast<uint32_t*>(mem.base + cfg.disk_bytes()) + pos / 4096;
+    } else if (cfg.pages()) {
+      where.offset += rank * stride;
+    }
     auto* q = free.back();
     free.pop_back();
     *q = {++sequence, where.offset + pos, len,   0, pool.files[where.file],
-          0,          mem.base + off,     write, 0};
+          0,          mem.base + off,     write, 0, Clock::now()};
+    q->logical = logical;
+    // MLA assigns each chunk before either rank enqueues it. Keep the
+    // same owner for temporary windows and preallocated slots.
+    const bool peer = cfg.single_mla() && ((id + pos / chunk) % 2 != rank);
+    if (pooled) {
+      auto* flags = reinterpret_cast<ckv::ReadFence*>(mla.base + cfg.mla_bytes());
+      q->pooled = flags + off / 4096;
+      q->flight = region;
+      // Alternate chunks within the block. Flip the owner on adjacent
+      // extents so that the shorter final chunk is shared across ranks.
+      q->follower = peer || !q->pooled->claim(region);
+      if (q->follower) q->id |= CKV_MLA_WAITER;
+      if (q->follower) q->issued = len;
+    } else if (fence) {
+      q->fence = fence;
+      uint32_t empty = 0;
+      q->follower = peer || !__atomic_compare_exchange_n(fence, &empty, 1, false,
+                                               __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+      if (cfg.single_mla() && q->follower) q->id |= CKV_MLA_WAITER;
+      if (q->follower) q->issued = len;
+    }
     q->full = {q, chunk};
     q->tail = {q, len % chunk};
     active.push_back(q);
@@ -183,8 +247,49 @@ struct ckv_io {
     unsigned out = 0;
     // A failed parent also retains the buffer until every issued CQE arrives.
     auto end = std::remove_if(active.begin(), active.end(), [&](Request* q) {
-      if (out == max || q->busy()) return false;
-      results[out++] = {q->id, q->error, q->error ? 0 : q->size};
+      if (out == max || q->pending || q->ready()) return false;
+      if (q->pooled) {
+        if (q->follower) {
+          int rc = q->pooled->result(q->flight);
+          if (rc == -ESTALE) {
+            // The designated peer may not have reached this chunk. Never
+            // wait indefinitely for an unclaimed transfer if ranks submit
+            // requests in a different order. CAS prevents duplicate I/O.
+            if (Clock::now() - q->queued < std::chrono::milliseconds(100))
+              return false;
+            if (q->pooled->claim(q->flight)) {
+              q->follower = false;
+              q->issued = 0;
+              return false;
+            }
+            rc = q->pooled->result(q->flight);
+          }
+          if (rc == -EAGAIN && Clock::now() - q->queued < std::chrono::seconds(30))
+            return false;
+          q->error = rc == -EAGAIN ? -ETIMEDOUT : rc;
+        } else {
+          q->pooled->finish(q->flight, q->error);
+        }
+      } else if (q->follower) {
+        auto state = __atomic_load_n(q->fence, __ATOMIC_ACQUIRE);
+        if (!state && cfg.single_mla()) {
+          // Same bounded takeover as a pooled read. A late owner joins
+          // the outstanding read instead of issuing a second one.
+          if (Clock::now() - q->queued < std::chrono::milliseconds(100))
+            return false;
+          if (__atomic_compare_exchange_n(q->fence, &state, 1, false,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            q->follower = false;
+            q->issued = 0;
+            return false;
+          }
+        }
+        if (state == 1) return false;
+        if (state != 2) q->error = -EIO;
+      } else if (q->fence) {
+        __atomic_store_n(q->fence, q->error ? 3u : 2u, __ATOMIC_RELEASE);
+      }
+      results[out++] = {q->id, q->error, q->error ? 0 : q->logical, q->follower};
       free.push_back(q);
       return true;
     });
@@ -221,13 +326,41 @@ extern "C" int ckv_get_layout(ckv_io_t* c, ckv_layout* out) {
           c->cfg.block_bytes * c->cfg.capacity,
           false,
           c->cfg.cores[c->rank],
-          nullptr,
-          0,
+          c->mla.base,
+          c->cfg.mla_bytes(),
           c->chunk,
           c->stage.base,
           c->stage.size,
-          c->cfg.read_qd};
+          c->cfg.read_qd,
+          c->stride,
+          c->cfg.kbudget_bytes,
+          c->cfg.mla_restore_high_priority,
+          c->cfg.mla_batch_dma,
+          c->cfg.single_mla(), c->cfg.pages(),
+          c->cfg.private_for(c->rank), c->cfg.primary_only()};
   return 0;
+}
+extern "C" int ckv_split_map(ckv_io_t* c, uint64_t ref, void** addr) {
+  const auto id = c->cfg.physical(ref);
+  if (!id || id > c->splits.size() || !c->cfg.shared_read(ref) || !addr) return -EINVAL;
+  auto& m = c->splits[id - 1];
+  if (m.base) return -EBUSY;
+  auto off = ckv::file::split_offset(c->cfg, id - 1);
+  const auto length = ckv::file::split_span(c->cfg);
+  int rc;
+  do { rc = posix_fallocate(c->pool.stage, off, length); } while (rc == EINTR);
+  if (rc) return -rc;
+  auto ptr = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_SHARED,
+                  c->pool.stage, off);
+  if (ptr == MAP_FAILED) return -errno;
+  *addr = m.base = static_cast<char*>(ptr);
+  m.size = length;
+  return 0;
+}
+extern "C" int ckv_split_unmap(ckv_io_t* c, uint64_t ref) {
+  const auto id = c->cfg.physical(ref);
+  if (!id || id > c->splits.size()) return -EINVAL;
+  return c->splits[id - 1].release();
 }
 extern "C" int ckv_alloc(ckv_io_t* c, uint64_t n, void** base,
                          uint64_t* ref) try {

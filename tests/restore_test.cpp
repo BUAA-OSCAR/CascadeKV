@@ -24,7 +24,12 @@
     }                                              \
   } while (false)
 
+#if defined(CKV_URING) && CUDART_VERSION >= 13000
+#include "cuda/backend.h"
+#include "uring_mock.h"
+#else
 #include "fake_cuda.h"
+#endif
 
 constexpr uint64_t block = 8ull << 20;
 constexpr int tokens = 256;
@@ -111,6 +116,15 @@ int main() {
     auto* lane = parts ? cascadekv_lane_create(&client, slots, 2, qd)
                        : cascadekv_lane_create_serial(&client, slots, 2);
     CHECK(lane);
+    int expected_peak = parts ? std::min(qd, 2 * parts) : 1;
+#ifdef CKV_URING
+    // A 4 MiB budget allows only two 2 MiB reads even with QD 8.
+    // Finishing both blocks requires returning credits after GPU retirement.
+    if (parts == 4) {
+      set_read_budget(lane, 4ull << 20);
+      expected_peak = 2;
+    }
+#endif
     for (bool short_read : {false, true}) {
       client.short_read = short_read;
       std::fill(gpu.begin(), gpu.end(), 0);
@@ -125,8 +139,7 @@ int main() {
       }
       CHECK(done.size() == (short_read ? 0 : 2));
       if (!short_read) CHECK(done[0].lease != done[1].lease);
-      CHECK(cascadekv_lane_peak_reads(lane) ==
-            (parts ? std::min(qd, 2 * parts) : 1));
+      CHECK(cascadekv_lane_peak_reads(lane) == expected_peak);
       const int expected = short_read ? -EIO : 0;
       if (!parts) {
         CHECK(cascadekv_lane_wait_cpu(lane, req) == expected);
@@ -191,5 +204,52 @@ int main() {
   CHECK(tail_seen && rows[1].gpu.start < rows[0].burst);
   cascadekv_lane_destroy(lane);
   cascadekv_mla_queue_destroy(q);
+#if defined(CKV_URING) && CUDART_VERSION >= 13000
+  {
+    cascadekv::device::Layout layout{};
+    auto stream = reinterpret_cast<cudaStream_t>(&layout);
+    CHECK(layout.probe_mla_dma(host.data(), stream) == cudaSuccess);
+    CHECK(!layout.scratch);
+    for (auto rc : {cudaErrorNotSupported, cudaErrorCallRequiresNewerDriver}) {
+      fake_cuda::batch_error = rc;
+      CHECK(layout.probe_mla_dma(host.data(), stream) == cudaSuccess);
+      CHECK(layout.scratch && cudaGetLastError() == cudaSuccess);
+    }
+    fake_cuda::batch_error = cudaErrorInvalidValue;
+    CHECK(layout.probe_mla_dma(host.data(), stream) == cudaErrorInvalidValue);
+    CHECK(cudaGetLastError() == cudaErrorInvalidValue);
+  }
+  // A 1 MiB boundary splits both a page and a 1152-byte latent vector.
+  // Feed chunks backwards and check the prefix after each complete block.
+  constexpr uint64_t chunk = 1 << 20, width = 1152;
+  for (int l = 0; l < 27; ++l)
+    layers[l] = uintptr_t(gpu.data() + l * tokens * width);
+  for (uint64_t i = 0; i < mla_bytes; ++i) host[i] = 1 + (i + i / 4096) % 251;
+  for (bool fragmented : {false, true}) {
+    for (int t = 0; t < tokens; ++t)
+      map[t] = fragmented ? ((t / page * 7) % 16) * page + t % page : t;
+    for (int skip : {0, 37}) {
+      std::fill(gpu.begin(), gpu.end(), 0);
+      MlaBlock b{host.data(), map.data(), tokens, skip, 0};
+      uint64_t segments = 0;
+      for (int j = 7; j >= 0; --j) {
+        MlaRange r{j * chunk, std::min(chunk, mla_bytes - j * chunk)};
+        CHECK(RestoreMlaTimed(layers, &b, 1, 27, width, tokens, 0, gpu.data(),
+                              nullptr, 0, nullptr, &r, true) == cudaSuccess);
+        segments += b.copies;
+      }
+      if (!skip) CHECK(segments == (fragmented ? 439 : 34));
+      for (int l = 0; l < 27; ++l)
+        for (int t = 0; t < tokens; ++t) {
+          auto* dst = gpu.data() + (l * tokens + map[t]) * width;
+          auto* src = host.data() + (l * tokens + t) * width;
+          if (t < skip)
+            CHECK(std::all_of(dst, dst + width, [](auto x) { return !x; }));
+          else
+            CHECK(std::memcmp(dst, src, width) == 0);
+        }
+    }
+  }
+#endif
   return 0;
 }

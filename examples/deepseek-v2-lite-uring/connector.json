@@ -7,8 +7,7 @@
     "metadata_socket": "/absolute/path/to/metadata.sock",
     "cache_namespace": "deepseek-v2-lite-bf16-uring-v1",
     "capacity": 135,
-    "staging_gib": 1,
     "stage": "full",
-    "async_restore": false
+    "async_restore": true
   }
 }

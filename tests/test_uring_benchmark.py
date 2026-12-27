@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(
-    0, str(Path(__file__).resolve().parents[1] / "examples/qwen2.5-14b-tp1-uring")
+    0, str(Path(__file__).resolve().parents[1] / "examples/qwen2.5-14b-uring")
 )
 import replay
 
@@ -67,6 +67,7 @@ class Bandwidth(unittest.TestCase):
         self.assertEqual(len(prompts), 30)
         self.assertEqual({len(row) for row in prompts}, {32})
         self.assertEqual(sorted(order), sorted(list(range(30)) * 3))
+        self.assertEqual(replay.offline_inputs(33)[1], order)
         self.assertEqual(replay.VLLM_PROMPT_TOKENS, 100_000)
 
     def test_offline_timing(self):

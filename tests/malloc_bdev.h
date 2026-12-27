@@ -111,6 +111,7 @@ class MallocBdev final : public ckv::BlobDisk {
     channel = spdk_bdev_get_io_channel(desc);
     if (!channel) throw std::runtime_error("get bdev channel");
     addresses.resize(cfg.extent_count());
+    profile.create_blobstore = true;  // Private, newly allocated RAM disk.
     pool = ckv::BlobPool::open(profile, *this, addresses.data(), thread);
     // Drop initialization traffic so the final channel statistics reflect KV data only.
     spdk_bdev_io_stat stat{};

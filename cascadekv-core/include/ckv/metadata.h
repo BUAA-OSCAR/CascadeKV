@@ -15,7 +15,7 @@ class SharedTable {
   // Only the metadata server creates the memfd. Each joining worker
   // receives a descriptor once, before the first device transfer.
   SharedTable(uint32_t windows, uint32_t shards, uint32_t capacity,
-              int socket = -1);
+              int socket = -1, uint32_t disk_shards = 0);
   void map(uint32_t slot, uint64_t generation,
            const std::vector<uint64_t>& extents);
   void unmap(uint32_t slot);
@@ -31,10 +31,10 @@ class SharedTable {
 
  private:
   uint64_t* cells_;
-  uint32_t windows_, shards_, capacity_;
+  uint32_t windows_, shards_, capacity_, disk_shards_;
   size_t bytes_;
   uint64_t* mapping(uint32_t slot) const {
-    return cells_ + size_t(windows_) * shards_ + size_t(slot) * (shards_ + 1);
+    return cells_ + size_t(windows_) * shards_ + size_t(slot) * (disk_shards_ + 1);
   }
   int fd_;
 };
@@ -51,6 +51,9 @@ class Metadata {
            const std::string& engine, const std::string& fingerprint, int rank,
            int ranks, int capacity, bool pipeline = true);
   ~Metadata();
+#ifdef CKV_URING
+  uint64_t page_private() const { return page_private_; }
+#endif
   const std::string& pool() const { return pool_; }
   std::vector<Ticket> acquire(const std::vector<std::string>& keys);
   std::vector<Ticket> reserve(const std::vector<std::string>& keys);
@@ -70,6 +73,9 @@ class Metadata {
  private:
   std::vector<Ticket> call(uint32_t op, const std::string& payload);
   std::string pool_;
+#ifdef CKV_URING
+  uint64_t page_private_ = 0;
+#endif
   int rank_;
   std::unique_ptr<SharedTable> publication_;
   int fd_ = -1, completions_ = -1;

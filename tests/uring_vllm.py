@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 """Offline TP=1 smoke test. Run with the io_uring Python package on PYTHONPATH."""
-
 import argparse
 import csv
 import json
@@ -17,17 +16,10 @@ def infer(model, connector):
     from vllm.config import KVTransferConfig
 
     engine = LLM(
-        model=model,
-        tensor_parallel_size=1,
-        dtype="bfloat16",
-        max_model_len=4096,
-        gpu_memory_utilization=0.865,
-        block_size=16,
-        max_num_seqs=4,
-        enable_prefix_caching=True,
-        async_scheduling=False,
-        enforce_eager=True,
-        disable_log_stats=False,
+        model=model, tensor_parallel_size=1, dtype="bfloat16",
+        max_model_len=4096, gpu_memory_utilization=0.865, block_size=16,
+        max_num_seqs=4, enable_prefix_caching=True, async_scheduling=False,
+        enforce_eager=True, disable_log_stats=False,
         kv_transfer_config=KVTransferConfig(**json.loads(connector.read_text())),
     )
 
@@ -46,20 +38,10 @@ def infer(model, connector):
     if not engine.reset_prefix_cache(reset_connector=False):
         raise RuntimeError("could not clear the engine prefix cache")
     second = generate(42, 512)
-    print(
-        "cached tokens",
-        first.num_cached_tokens,
-        second.num_cached_tokens,
-        "generated",
-        first.outputs[0].token_ids,
-        second.outputs[0].token_ids,
-        flush=True,
-    )
-    if (
-        first.num_cached_tokens
-        or second.num_cached_tokens != 512
-        or first.outputs[0].token_ids != second.outputs[0].token_ids
-    ):
+    print("cached tokens", first.num_cached_tokens, second.num_cached_tokens,
+          "generated", first.outputs[0].token_ids, second.outputs[0].token_ids, flush=True)
+    if (first.num_cached_tokens or second.num_cached_tokens != 512 or
+            first.outputs[0].token_ids != second.outputs[0].token_ids):
         raise RuntimeError("unexpected cache hit or output mismatch")
 
 
@@ -73,24 +55,17 @@ def main():
     if args.infer:
         infer(str(args.model.resolve()), args.infer)
         return
-    sample = Path(__file__).resolve().parents[1] / "examples/qwen2.5-14b-tp1-uring"
+    sample = Path(__file__).resolve().parents[1] / "examples/qwen2.5-14b-uring"
     with tempfile.TemporaryDirectory(prefix="ckv-smoke-", dir=args.scratch) as temp:
         root = Path(temp).resolve()
-        sock, profile, connector = (
-            root / "meta.sock",
-            root / "io.json",
-            root / "connector.json",
-        )
+        sock, profile, connector = root / "meta.sock", root / "io.json", root / "connector.json"
         cfg = json.loads((sample / "io.json").read_text())
-        cores = sorted(os.sched_getaffinity(0))
-        cfg.update(cores=cores[:1], snapshot_core=cores[1])
         cfg["auto_calibrate"] = False  # Fixed 1 MiB trace assertions.
         cfg["storage_path"] = str(root / "pool")
+        cfg["model_config"] = str(args.model.resolve() / "config.json")
         profile.write_text(json.dumps(cfg))
         opts = json.loads((sample / "connector.json").read_text())
-        opts["kv_connector_extra_config"].update(
-            io_config=str(profile), metadata_socket=str(sock)
-        )
+        opts["kv_connector_extra_config"].update(io_config=str(profile), metadata_socket=str(sock))
         connector.write_text(json.dumps(opts))
         proc = subprocess.Popen([args.meta.resolve(), profile, sock])
         try:
@@ -100,18 +75,10 @@ def main():
                 time.sleep(0.01)
             if not sock.exists():
                 raise RuntimeError("metadata startup failed")
-            env = dict(
-                os.environ,
-                CASCADEKV_IO_TRACE=str(root / "io"),
-                PYTHONHASHSEED="0",
-                HF_HUB_OFFLINE="1",
-                VLLM_NO_USAGE_STATS="1",
-            )
-            subprocess.run(
-                [sys.executable, __file__, *sys.argv[1:], "--infer", connector],
-                env=env,
-                check=True,
-            )
+            env = dict(os.environ, CASCADEKV_IO_TRACE=str(root / "io"), PYTHONHASHSEED="0",
+                       HF_HUB_OFFLINE="1", VLLM_NO_USAGE_STATS="1")
+            subprocess.run([sys.executable, __file__, *sys.argv[1:], "--infer", connector],
+                           env=env, check=True)
         finally:
             proc.terminate()
             if proc.wait(timeout=20):

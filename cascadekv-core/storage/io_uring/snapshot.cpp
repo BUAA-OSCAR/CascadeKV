@@ -5,7 +5,6 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include "ckv/slots.h"
-#include <charconv>
 #include <sched.h>
 #include <string_view>
 #include <cstring>
@@ -37,8 +36,8 @@ uint32_t seal(Header h) {
 
 struct FileDevice final : SnapshotDevice {
   file::Pool pool;
+  const Profile profile;
   const int core;
-  const std::string identity, legacy, path;
   std::vector<uint32_t> previous;
   const uint64_t stride, count, bank_bytes;
   Fd meta;
@@ -48,13 +47,11 @@ struct FileDevice final : SnapshotDevice {
   std::vector<uint64_t> durable;
   FileDevice(const Profile& cfg, const std::string& name)
       : pool(cfg, name, true),
+        profile(cfg),
         core(cfg.snapshot_core),
-        identity(cfg.storage_identity()),
-        legacy("uring-v2/" + file::geometry(cfg)),
-        path(cfg.storage_path),
-        stride(cfg.block_bytes),
+        stride(cfg.disk_bytes()),
         count(cfg.extent_count()),
-        bank_bytes(Snapshot::bank_size(cfg.capacity, cfg.shards())) {
+        bank_bytes(Snapshot::bank_size(cfg.capacity, cfg.disk_shards())) {
     retire_threshold =
         std::max(1u, (cfg.capacity - Slots::target(cfg.capacity)) / 2);
     if (pool.fresh)
@@ -88,6 +85,13 @@ struct FileDevice final : SnapshotDevice {
       check(fsync(pool.root), "sync pool directory");
     }
   }
+  void release_split(uint64_t ref) override {
+    // No new lease can start until the metadata owner returns. Punching
+    // also clears the ready words before the next acquire of this extent.
+    auto off = file::split_offset(profile, profile.physical(ref) - 1);
+    check(TEMP_FAILURE_RETRY(fallocate(pool.stage, FALLOC_FL_KEEP_SIZE |
+          FALLOC_FL_PUNCH_HOLE, off, file::split_span(profile))), "release shared read staging");
+  }
   void start_checkpoint() override {
     cpu_set_t mask;
     CPU_ZERO(&mask);
@@ -100,27 +104,10 @@ struct FileDevice final : SnapshotDevice {
     return !previous.empty();
   }
 
-  bool matches(std::string_view stored, std::string_view expected) const {
-    if (stored == expected) return true;
-    // A v2 record differs only by version and a numeric chunk field before
-    // the absolute path. Match the entire binary model prefix and geometry.
-    if (expected.size() < identity.size()) return false;
-    auto prefix = expected.substr(0, expected.size() - identity.size());
-    if (expected.substr(prefix.size()) != identity ||
-        stored.substr(0, prefix.size()) != prefix)
-      return false;
-    stored.remove_prefix(prefix.size());
-    if (stored.substr(0, legacy.size()) != legacy) return false;
-    stored.remove_prefix(legacy.size());
-    uint64_t chunk = 0;
-    auto parsed =
-        std::from_chars(stored.data(), stored.data() + stored.size(), chunk);
-    return parsed.ec == std::errc{} && chunk && chunk <= stride &&
-           !(chunk % 4096) &&
-           stored.substr(parsed.ptr - stored.data()) == "/" + path;
-  }
   uint64_t persistent_id(uint64_t id) const override {
-    if (!id || id > count) throw std::runtime_error("invalid file extent");
+    if (!profile.physical(id) || profile.physical(id) > count ||
+        (profile.pages() && !Profile::page_tp(id >> 32)))
+      throw std::runtime_error("invalid file extent or writer TP");
     return id;
   }
   uint64_t runtime_id(uint64_t id) const override { return persistent_id(id); }
@@ -154,10 +141,21 @@ struct FileDevice final : SnapshotDevice {
 std::unique_ptr<SnapshotDevice> open_snapshot_device(Profile& cfg,
                                                      const std::string& name) {
   auto device = std::make_unique<FileDevice>(cfg, name);
-  if (!cfg.calibration_input.empty() && device->pool.fresh) {
-    cfg.sizing = Profile::load(cfg.calibration_input.c_str()).sizing;
+  std::fprintf(stderr, "CascadeKV io_uring layout=%s ranks=%u block_bytes=%lu disk_bytes=%lu\n",
+               cfg.pages() ? "page" : "mla", cfg.ranks, cfg.block_bytes, cfg.disk_bytes());
+  if (!cfg.calibration_input.empty()) {
+    cfg.load_pool_calibration();
     if (!cfg.sizing.ssd_count)
       throw std::runtime_error("missing published calibration");
+    std::fprintf(stderr, "CascadeKV calibrated pool chunk_bytes=%lu\n", cfg.chunk_bytes());
+  } else if (cfg.calibrated_pool) {
+    std::fprintf(stderr, "CascadeKV reused pool calibration chunk_bytes=%lu\n", cfg.chunk_bytes());
+  } else if (cfg.sizing.ssd_count) {
+    std::fprintf(stderr, "CascadeKV using offline calibration, skipping probe, chunk_bytes=%lu\n",
+                 cfg.chunk_bytes());
+  } else {
+    std::fprintf(stderr, "CascadeKV automatic calibration disabled, using fallback chunk_bytes=%lu\n",
+                 cfg.chunk_bytes());
   }
   return device;
 }
@@ -187,8 +185,7 @@ std::vector<IndexRow> Snapshot::load(const std::string&) {
           h.header_crc != seal(h))
         continue;
       if (h.identity_len > sizeof(h.identity) ||
-          !static_cast<FileDevice&>(device).matches(
-              {h.identity, h.identity_len}, identity))
+          std::string_view(h.identity, h.identity_len) != identity)
         throw std::runtime_error(
             "mismatched model or io_uring storage geometry");
       if (h.count > capacity) continue;
@@ -221,7 +218,7 @@ std::vector<IndexRow> Snapshot::load(const std::string&) {
       for (auto& id : rows.back().extents) {
         std::memcpy(&id, src, sizeof(id));
         device.runtime_id(id);
-        if (!refs.emplace(id).second)
+        if (!refs.emplace(static_cast<FileDevice&>(device).profile.physical(id)).second)
           throw std::runtime_error("duplicate extent");
         src += sizeof(id);
       }
@@ -261,13 +258,14 @@ void Snapshot::save(const std::vector<IndexRow>& rows) {
     std::memcpy(dst, &r, sizeof(r));
     dst += sizeof(r);
     for (auto ref : row.extents) {
-      auto id = device.persistent_id(ref);
+      auto tagged = device.persistent_id(ref);
+      auto id = d.profile.physical(tagged);
       if (next[id - 1])
         throw std::runtime_error("duplicate extent in snapshot");
       next[id - 1] = row.version;
       if (d.durable.empty() || d.durable[id - 1] != row.version)
         sync[file::locate(id, d.stride).file] = true;
-      std::memcpy(dst, &id, sizeof(id));
+      std::memcpy(dst, &tagged, sizeof(tagged));
       dst += sizeof(id);
     }
   }

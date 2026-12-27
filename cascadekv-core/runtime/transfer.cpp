@@ -43,6 +43,11 @@ struct Job {
   Row io{};
   uint64_t block_id, buffer_ref, buffer_offset, bytes, block_offset, rid;
   Result result{};
+#ifdef CKV_URING
+  // Admission is held through GPU retirement, even when reads finish out of
+  // order.
+  uint64_t credit = 0;
+#endif
   int64_t priority = 0;
   Job* next = nullptr;
 };
@@ -210,6 +215,10 @@ struct Queue {
       TransferRange ranges[kBatch];
       for (int i = 0; i < n; ++i)
         ranges[i] = {jobs[i]->block_offset, jobs[i]->bytes};
+#ifdef CKV_URING
+      for (int i = 0; i < n; ++i)
+        blocks[i].writer_tp = uint32_t(jobs[i]->block_id >> 32);
+#endif
       const auto start = Now();
       int rc = init ? init
                     : transfer.submit(blocks, ranges, n, stream, scratch,
@@ -277,7 +286,15 @@ struct Lane {
   Job* first = nullptr;
   Job* last = nullptr;
 
+#ifdef CKV_URING
+  // Keep the byte limit through GPU retirement, independently of SSD QD.
+  uint64_t budget = 0;
+  size_t mla_waiters = 0;
+#endif
   unsigned read_qd;
+#ifdef CKV_URING
+  uint64_t used = 0;
+#endif
 
   bool serial_reads = false;
   // CC keeps one eligible block per request. Other requests may issue
@@ -293,10 +310,22 @@ struct Lane {
   bool Blocked() const {
     if (!first) return false;
     if (!first->priority || !first->block_id) return false;
+#ifdef CKV_URING
+    return outstanding.size() - mla_waiters >= read_qd ||
+           (budget && used && first->bytes > budget - std::min(used, budget));
+#else
     return outstanding.size() >= read_qd;
+#endif
   }
 
   void Complete(Job* j, int status) {
+#ifdef CKV_URING
+    if (j->credit) {
+      used -= j->credit;
+      j->credit = 0;
+      if (first) wake.notify_one();
+    }
+#endif
     // Caller holds mu. Never touch j after notifying its waiter outside mu.
     j->result.status = status;
     if (--j->request->remaining == 0) {
@@ -306,6 +335,12 @@ struct Lane {
   }
 };
 
+#ifdef CKV_URING
+void set_read_budget(Lane* lane, uint64_t bytes) {
+  lane->budget = bytes;
+}
+#endif
+
 void FinishNative(Job* j) {
   Lock guard(j->lane->mu);
   j->lane->Complete(j, j->result.status);
@@ -313,14 +348,22 @@ void FinishNative(Job* j) {
 
 extern "C" Lane* cascadekv_lane_create(ckv_io_t* client, const Region* slots,
                                        int count, unsigned read_qd) {
-  if (!client || !slots || count < 1 || !read_qd || read_qd > CKV_MAX_INFLIGHT)
+#ifdef CKV_URING
+  // A read-only MLA consumer borrows every host buffer from its peer.
+  if (count < 0 || (count && !slots)) return nullptr;
+#else
+  if (!slots || count < 1) return nullptr;
+#endif
+  if (!client || !read_qd || read_qd > CKV_MAX_INFLIGHT)
     return nullptr;
   try {
     auto lane = std::make_unique<Lane>();
     lane->client = client;
     lane->read_qd = read_qd;
-    lane->regions.assign(slots, slots + count);
-    lane->jobs = std::make_unique<Job[]>(count);
+    if (count) {
+      lane->regions.assign(slots, slots + count);
+      lane->jobs = std::make_unique<Job[]>(count);
+    }
     lane->outstanding.reserve(count);
     lane->completed.reserve(CKV_IO_BURST);
     lane->free.reserve(count);
@@ -487,6 +530,9 @@ extern "C" void cascadekv_lane_abort(Lane* l) {
   l->last = nullptr;
   for (auto* j : l->outstanding) fail(j);
   l->outstanding.clear();
+#ifdef CKV_URING
+  l->mla_waiters = 0;
+#endif
 }
 
 // Resolve alignment and cached prefix once, before leasing slots.
@@ -686,11 +732,30 @@ extern "C" int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle,
         if (rc)
           finish_read(j, rc);
         else {
+#ifdef CKV_URING
+          if (j->rid & CKV_MLA_WAITER) ++l->mla_waiters;
+          if (j->priority && l->budget) {
+            j->credit = j->bytes;
+            l->used += j->credit;
+          }
+#endif
           inflight.push_back(j);
           l->peak = std::max(l->peak, static_cast<int>(inflight.size()));
         }
       }
       if (idle && inflight.empty() && !l->first) return 0;
+#ifdef CKV_URING
+      // Park only when there are no other operations for the poller to
+      // service. A fence, foreign work or shutdown interrupts this wait.
+      if (idle && !kicked && inflight.empty() && l->Blocked()) {
+        l->wake.wait_until(guard,
+                           std::chrono::steady_clock::time_point(
+                               std::chrono::nanoseconds(deadline)),
+                           [&] { return !l->Blocked() || l->interrupt; });
+        if (l->interrupt) return 0;
+        continue;
+      }
+#endif
       guard.unlock();
       int n = ckv_poll(l->client, results, CKV_IO_BURST, pressure);
       const auto burst = Now();
@@ -710,6 +775,9 @@ extern "C" int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle,
         Job* j = *it;
         *it = inflight.back();
         inflight.pop_back();
+#ifdef CKV_URING
+        if (j->rid & CKV_MLA_WAITER) --l->mla_waiters;
+#endif
         j->profile.foreign_count = l->foreign - j->profile.foreign_count;
         j->io.joined = row.joined;
         j->io.burst = burst;

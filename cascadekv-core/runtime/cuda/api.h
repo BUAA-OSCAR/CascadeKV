@@ -15,6 +15,14 @@ inline int select(int id) {
 inline int create_stream(Stream* s) {
   return cudaStreamCreateWithFlags(s, cudaStreamNonBlocking);
 }
+inline int create_high_priority_stream(Stream* s, int* actual) {
+  int highest = 0;
+  auto rc = cudaDeviceGetStreamPriorityRange(nullptr, &highest);
+  if (rc != cudaSuccess) return rc;
+  rc = cudaStreamCreateWithPriority(s, cudaStreamNonBlocking, highest);
+  if (rc != cudaSuccess) return rc;
+  return cudaStreamGetPriority(*s, actual);
+}
 inline int destroy_stream(Stream s) {
   return cudaStreamDestroy(s);
 }

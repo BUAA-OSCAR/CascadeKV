@@ -18,6 +18,9 @@ struct IndexRow {
 // A completed transfer must be durable before the next write.
 struct SnapshotDevice {
   virtual ~SnapshotDevice() = default;
+#ifdef CKV_URING
+  virtual void release_split(uint64_t) {}
+#endif
   // After a durable save, leave only safe-to-reuse slots in the batch.
   // Return true if another checkpoint is needed to release older references.
   virtual bool retire(std::vector<uint32_t>&) { return false; }

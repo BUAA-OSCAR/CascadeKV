@@ -6,6 +6,7 @@
 #include <type_traits>
 
 #include "worker.h"
+#include "ckv/profile.h"
 
 namespace py = pybind11;
 using namespace cascadekv;
@@ -32,6 +33,12 @@ PYBIND11_MODULE(_cascadekv, m) {
 #endif
   m.attr("OP_BYTES") = sizeof(Op);
   m.attr("BLOCK_TOKENS") = kBlock;
+#ifdef CKV_URING
+  m.def("portable_layout", [](const std::string& path) {
+    auto cfg = ckv::Profile::load(path.c_str());
+    return cfg.pages() ? "page" : "mla";
+  });
+#endif
 #ifdef CKV_ASCEND
   m.attr("DEVICE") = "npu";
 #else
