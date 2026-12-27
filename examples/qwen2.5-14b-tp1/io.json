@@ -1,0 +1,18 @@
+{
+  "allow_raw_nvme": false,
+  "devices": [
+    "YOUR_NVME_BDF"
+  ],
+  "cores": [
+    0
+  ],
+  "ranks": 1,
+  "snapshot_core": 1,
+  "shm_id": 7142,
+  "offset_mib": 1024,
+  "capacity": 43690,
+  "block_bytes": 50331648,
+  "read_qd": 4,
+  "read_priority": true,
+  "replicated_mla": false
+}

@@ -30,7 +30,7 @@ GPU eviction or a service restart.
 - **Persistent and Recoverable Shared Prefix Index.** `ckv-meta` shares a
   prefix index across compatible engines on the same host and restores it
   from a durable snapshot after a restart.
-- **Native vLLM Integration.** Use [`--kv-transfer-config`](examples/qwen2.5-14b-tp2/connector.json)
+- **Native vLLM Integration.** Use [`--kv-transfer-config`](examples/qwen2.5-14b-tp1/connector.json)
   with CUDA or [vLLM-Ascend](#ascend-npu) for synchronous or asynchronous
   KVCache restores.
 
@@ -61,14 +61,18 @@ filesystem without rebinding drives, follow the [io_uring guide](docs/io_uring.m
 For one- and two-GPU benchmarks, see [Qwen2.5-14B](examples/qwen2.5-14b-tp1-uring/README.md)
 and [DeepSeek-V2-Lite](examples/deepseek-v2-lite-tp1-uring/README.md).
 
-Serve **Qwen2.5-14B in BF16 on two GPUs** with vLLM 0.18.0. This example
-uses one metadata service, one engine and two tensor-parallel (TP) workers.
-Use Linux with Bash, Python 3.10+, a C++17 compiler, CMake 3.22+ and
-CUDA Toolkit 13. Clone the `fast-ae` branch and run the remaining commands
-from the repository root.
+Serve **Qwen2.5-14B BF16 on one GPU and one NVMe SSD** with vLLM 0.18.0.
+We tested the vLLM benchmark and ShareGPT on one A100 40 GB and one
+Samsung PM1743 3.84 TB. This example uses the same staging budget per GPU
+as Figures 7–9.
+For two GPUs, see the [TP2 profile](examples/qwen2.5-14b-tp2/)
+or the [four-SSD verification script](AE/README.md#verify-spdk-on-two-gpus-and-four-ssds).
+
+Use Linux with Bash, Python 3.10+, jq, a C++17 compiler, CMake 3.22+ and
+CUDA Toolkit 13. Run the commands from the repository root.
 
 ```bash
-git clone --branch fast-ae git@github.com:BUAA-OSCAR/CascadeKV.git
+git clone --branch fast-ae https://github.com/BUAA-OSCAR/CascadeKV.git
 cd CascadeKV
 ```
 
@@ -98,48 +102,60 @@ or pass `-DCMAKE_CUDA_ARCHITECTURES=80` to CMake.
 
 ### 2. Configure storage
 
-Edit [io.json](examples/qwen2.5-14b-tp2/io.json) for your host. Review
-[connector.json](examples/qwen2.5-14b-tp2/connector.json) alongside it.
+Copy the [SPDK profile](examples/qwen2.5-14b-tp1/io.json) and generate a
+[connector configuration](examples/qwen2.5-14b-tp1/connector.json) in a private
+directory. Save the printed path for the second terminal and for restarts.
 
-| Resource | Example setup |
+```bash
+ex=examples/qwen2.5-14b-tp1
+conf=$(mktemp -d "$HOME/ckv.XXXXXXXX")
+cp "$ex/io.json" "$conf/"
+jq --arg dir "$conf" '.kv_connector_extra_config |=
+  (.io_config = ($dir + "/io.json") | .metadata_socket = ($dir + "/meta.sock"))' \
+  "$ex/connector.json" > "$conf/connector.json"
+echo "$conf"
+```
+
+Edit `$conf/io.json` for your host.
+
+| Resource | Setup |
 | --- | --- |
-| SSD | Replace `YOUR_NVME_BDF` with the PCI address of an SPDK-bound SSD. Allow 49 GiB after the 1 GiB offset for 48 GiB of KVCache and Blobstore metadata. |
-| CPUs | Reserve three distinct cores on the GPU NUMA node. The workers use cores 0 and 1. The service uses core 2 (`snapshot_core`). |
-| Hugepages | Reserve 2 MiB hugepages. Allow 4 GiB per worker and 1 GiB for shared write staging, plus SPDK overhead. |
-| Device access | Run all processes as the same user with access to the SSD and hugepages. Set `read_priority` to `false` if the controller lacks weighted round robin support. |
+| SSD | Replace `YOUR_NVME_BDF` with the PCI address of one SPDK-bound scratch SSD. Allow about 2 TiB for 43,690 blocks of 48 MiB, plus the 1 GiB offset and Blobstore metadata. |
+| CPUs | Choose two distinct cores on the GPU NUMA node. Set `cores` to a one-element list for the worker and `snapshot_core` to the service core. |
+| Hugepages | Reserve 2 MiB hugepages for 25 GiB of private staging, 1 GiB of shared staging and SPDK overhead. |
+| Device access | Run both processes as the same user with access to the SSD and hugepages. Set `read_priority` to `false` if the controller lacks weighted round robin support. |
 
+For a smaller SSD, reduce `capacity` in both copies before creating the pool.
+For example, 1,024 blocks hold 48 GiB of KVCache.
 Verify the device and range before setting `allow_raw_nvme` to `true`.
-Use a fresh, zeroed range for new pools and for upgrades from layouts
-without Blobstore snapshots. To recover a pool, keep its storage settings
-and omit `--recreate-blobstore`, which destroys existing data.
+Use a fresh, zeroed range for a new pool. To recover an existing pool,
+keep its storage settings and omit `--recreate-blobstore`, which destroys data.
 
 ### 3. Start the metadata service and vLLM
 
-In the first terminal, start `ckv-meta` and leave it running. Use a private
-directory. The socket path must match `metadata_socket` in the connector.
-Use the same `CUDA_VISIBLE_DEVICES` for both processes. Calibration uses
-the first visible GPU.
+In the first terminal, start `ckv-meta` and leave it running. Use the same
+`CUDA_VISIBLE_DEVICES` in both terminals. Calibration uses the first visible GPU.
 
 ```bash
-mkdir -p -m 700 /tmp/cascadekv
-CUDA_VISIBLE_DEVICES=0,1 ckv-meta examples/qwen2.5-14b-tp2/io.json \
-  /tmp/cascadekv/meta.sock
+CUDA_VISIBLE_DEVICES=0 ckv-meta "$conf/io.json" "$conf/meta.sock"
 ```
 
 Wait for `CascadeKV metadata ready`. In a second terminal, activate the
 same Python environment and repeat the SPDK exports from step 1.
-Set `MODEL` to the local weights. Keep the model path, `cache_namespace`
-and numeric `PYTHONHASHSEED` stable across restarts.
+Set `conf` to the directory printed in step 2. Keep the model path,
+`cache_namespace` and numeric `PYTHONHASHSEED` stable across restarts.
 
 ```bash
 export PYTHONHASHSEED=0 VLLM_NO_USAGE_STATS=1
+conf=/path/from/step-2
 MODEL=/path/to/Qwen2.5-14B
-CUDA_VISIBLE_DEVICES=0,1 vllm serve "$MODEL" --served-model-name qwen \
+CUDA_VISIBLE_DEVICES=0 vllm serve "$MODEL" --served-model-name qwen \
   --host 127.0.0.1 --port 8000 \
-  --tensor-parallel-size 2 --dtype bfloat16 \
-  --max-model-len 32768 --block-size 16 \
+  --tensor-parallel-size 1 --dtype bfloat16 --cpu-offload-gb 0 \
+  --max-model-len 33024 --block-size 16 --max-num-seqs 64 \
+  --gpu-memory-utilization 0.95 \
   --enable-prefix-caching --no-async-scheduling --enforce-eager \
-  --kv-transfer-config "$(cat examples/qwen2.5-14b-tp2/connector.json)"
+  --kv-transfer-config "$(cat "$conf/connector.json")"
 ```
 
 ### 4. Verify a request and restart recovery
@@ -147,7 +163,7 @@ CUDA_VISIBLE_DEVICES=0,1 vllm serve "$MODEL" --served-model-name qwen \
 The first client to connect triggers index recovery. For a fresh pool,
 look for `CascadeKV recovered 0 committed blocks` and
 `CascadeKV Block Table snapshot interval=5000 ms` in the service log.
-Each vLLM worker should report `CascadeKV NVMe secondary` with its rank.
+The vLLM worker should report `CascadeKV NVMe secondary rank 0`.
 
 In a third terminal, send a 513-token prompt. The first 512 tokens form
 two complete KVCache blocks.
@@ -192,14 +208,15 @@ curl -fsS http://127.0.0.1:8000/metrics | grep '^vllm:external_prefix_cache_hits
   A complete `chunk_sizing` object in the profile bypasses the probe.
   Without either option the sizing model uses built-in estimates.
 - **Capacity.** Match `capacity` in both JSON files. The example reserves
-  4 GiB of private host staging per rank. The default `staging_gib` is 50.
+  25 GiB of private host staging for one rank. The default `staging_gib` is 50.
   Budget up to eight additional KVCache blocks per GPU for writeback
-  snapshots (192 MiB per GPU in the Qwen2.5-14B TP2 example).
+  snapshots (384 MiB in this TP1 example).
 - **Long prefixes.** Each metadata message covers up to 1,024 blocks of
   256 tokens. Grouped restores, including async restores, must fit the
   request's private blocks in each rank's staging pool. Divide staging
-  bytes by `block_bytes` and round down. With 4 GiB and 24 MiB blocks,
-  that is 170 blocks (43,520 tokens). Shared hits use separate storage.
+  bytes by `block_bytes` and round down. With 25 GiB and 48 MiB blocks,
+  that is 533 blocks (136,448 tokens) before the model length limit.
+  Shared hits use separate storage.
 - **Sharing.** Engines sharing a pool use the same socket, model settings,
   `cache_namespace` and `PYTHONHASHSEED`. Give each engine a unique ID and
   distinct worker cores. Reserve a separate `snapshot_core` for `ckv-meta`.

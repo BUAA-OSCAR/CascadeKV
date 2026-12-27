@@ -1,0 +1,12 @@
+{
+  "kv_connector": "CascadeKVConnector",
+  "kv_connector_module_path": "cascadekv.connector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "io_config": "YOUR_CONFIG_DIR/io.json",
+    "metadata_socket": "YOUR_CONFIG_DIR/meta.sock",
+    "cache_namespace": "qwen2.5-14b-bf16-v1",
+    "capacity": 43690,
+    "staging_gib": 25
+  }
+}

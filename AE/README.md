@@ -17,6 +17,10 @@ Figures 3–6 illustrate the design and have no experiment scripts.
 
 The [functional guide](functional.md) maps Sections 5.2–5.5 of the paper
 to the corresponding source files.
+The [io_uring backend](../docs/io_uring.md#persistent-pools) is a valid
+functional check for KVCache writes, restart recovery and prefix reuse on a
+mounted filesystem without raw NVMe access. Use SPDK for the paper's NVMe
+scheduling and performance experiments.
 
 ## Prepare the host
 
@@ -113,6 +117,30 @@ Keep `io.json.calibration.json` and `ckv-meta.log` with the results.
 To repeat a case, use a new `OUT`. The driver preserves existing case directories.
 
 Figure 10 independently sweeps fixed sizes at QD 1.
+
+### Verify SPDK on two GPUs and four SSDs
+
+[verify_spdk.py](verify_spdk.py) runs only the CascadeKV case of Figures 7–8
+with Qwen2.5-14B and 90 locally generated vLLM requests (100,000 input tokens
+each). Apply the [vLLM patch](patches/README.md#figures-79). No other
+backends or datasets are needed. Use the [example environment](#example-environment)
+and set `MODEL` to the `Qwen2.5-14B` directory.
+
+```bash
+export MODEL_ROOT="$(dirname "$MODEL")"
+python AE/verify_spdk.py --dry-run
+```
+
+The default is a preview. **The live command recreates the pool on all four
+SSDs.** Check [bdev.json](bdev.json), GPU placement and hugepages first.
+
+```bash
+python AE/verify_spdk.py --allow-raw-nvme
+```
+
+`PASS` requires 90 completed requests, SSD reads on both ranks and positive
+SSD and end-to-end bandwidth. To check a saved run without touching the SSDs,
+run `python AE/verify_spdk.py --check-only "$OUT/7-8/qwen2.5/vllm/cascadekv"`.
 
 ## Run by storage mode
 
