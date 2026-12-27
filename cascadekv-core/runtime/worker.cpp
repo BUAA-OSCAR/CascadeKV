@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "worker.h"
+#ifdef CKV_URING
+#include <zlib.h>
+#endif
 #include "ckv/profile.h"
 #include "ckv/flight.h"
 
@@ -64,6 +67,19 @@ struct Worker::State {
   std::vector<Region> slots;
   std::unique_ptr<ckv::Metadata> shared;
   bool replicated = false;
+#ifdef CKV_URING
+  bool verify_mla = false;
+  // Check eight slices for replica divergence without sending KV over IPC.
+  void commit_mla(const Write& w, uint32_t stage) {
+    auto buf = w.op.stage ? window(w.op) : slots[w.stage];
+    auto src = reinterpret_cast<const Bytef*>(buf.host);
+    uint32_t sums[8];
+    for (int i = 0; i < 8; ++i)
+      sums[i] = crc32_z(0, src + i * (bytes / 8), bytes / 8);
+    shared->commit_replica({w.op.version, 0, w.op.slot, stage},
+                           {reinterpret_cast<const char*>(sums), sizeof(sums)});
+  }
+#endif
   void* shared_base = nullptr;
   uint64_t shared_bytes = 0;
   void* write_base = nullptr;
@@ -193,6 +209,19 @@ struct Worker::State {
     slot_bytes = bytes;
 #ifdef CKV_URING
     slot_bytes = m.slot_bytes;
+    if (m.global_heads || m.single_mla) {
+#ifdef CKV_ASCEND
+      throw std::invalid_argument("portable profiles require CUDA");
+#else
+      if (g.stage != Stage::Full || mla != m.single_mla ||
+          (mla ? (g.layers != 27 || g.width != 1152) :
+                 (g.layers != 48 || g.width * g.ranks != 2048)))
+        throw std::invalid_argument("unsupported portable KV geometry or stage");
+      layout.global_heads = m.global_heads;
+      layout.scratch |= m.global_heads;
+      verify_mla = m.single_mla && g.ranks > 1;
+#endif
+    }
     if (slot_bytes < bytes || g.staging_bytes < slot_bytes)
       throw std::invalid_argument("staging cannot hold a KV block");
 #endif
@@ -467,7 +496,12 @@ struct Worker::State {
                    stamp(Clock::now()));
           // Only Scheduler and Full keep published copies after writeback.
           const auto stage = aggregate ? uint32_t(w.op.stage) : 0u;
-          shared->commit({w.op.version, 0, w.op.slot, stage});
+#ifdef CKV_URING
+          if (verify_mla)
+            commit_mla(w, stage);
+          else
+#endif
+            shared->commit({w.op.version, 0, w.op.slot, stage});
           std::lock_guard lock(mutex);
           if (w.stage >= 0) {
             cascadekv_lane_slot(lane, w.stage);
@@ -498,6 +532,21 @@ struct Worker::State {
         }
         while (!ready.empty() && inflight.size() < depth) {
           auto& w = ready.front();
+#ifdef CKV_URING
+          if (verify_mla && g.rank != 0) {
+            // D2H has completed. Only rank zero submits data to the SSD.
+            commit_mla(w, uint32_t(w.op.stage));
+            std::lock_guard lock(mutex);
+            if (w.stage >= 0) {
+              cascadekv_lane_slot(lane, w.stage);
+              --occupied;
+            }
+            ready.pop_front();
+            --writing;
+            space.notify_all();
+            continue;
+          }
+#endif
           auto buf = w.op.stage ? window(w.op) : slots[w.stage];
           uint64_t id;
           if (trace) w.submitted = Clock::now();

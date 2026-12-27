@@ -215,6 +215,36 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
   state.save({{1, 2, "key-b", {capacity}}});  // B, generation 3
   device.reset();
   REQUIRE(identity.find("uring-v2/") == 0);
+  auto v3 = cfg;
+  v3.format = Profile::Format::Native;
+  v3.calibration_input = config.string();
+  bool mixed = false;
+  try {
+    open_snapshot_device(v3, name);
+  } catch (const std::runtime_error& e) {
+    mixed = std::string(e.what()).find("incompatible pool format") != std::string::npos;
+  }
+  REQUIRE(mixed && !fs::exists(path / "layout.v3"));
+  REQUIRE(!fs::exists(path / v3.calibration_name()));
+  for (auto format : {Profile::Format::Qwen, Profile::Format::Mla}) {
+    v3.format = format;
+    v3.block_bytes = v3.global_heads() ? 48 * MiB : 7962624;
+    v3.paper_chunk_bytes = MiB;
+    auto two = v3;
+    two.ranks = 2;
+    two.cores.push_back(2);
+    if (two.global_heads()) two.block_bytes /= 2;
+    two.paper_chunk_bytes = MiB / 2;
+    REQUIRE(two.storage_identity() == v3.storage_identity());
+    REQUIRE(two.identity() != v3.identity());
+    REQUIRE(two.disk_bytes() == v3.disk_bytes());
+    REQUIRE(two.extent_count() == capacity && two.shards() == 2);
+    REQUIRE(two.calibration_name() != v3.calibration_name());
+    two.ranks = 1;
+    two.block_bytes = v3.block_bytes;
+    REQUIRE(two.identity() != v3.identity());
+    REQUIRE(two.storage_identity() == v3.storage_identity());
+  }
   device = open_snapshot_device(cfg, name);
   bool wrong_layout = false;
   try {

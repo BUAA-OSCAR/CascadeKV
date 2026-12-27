@@ -87,7 +87,8 @@ def main():
             or scratch.stat().st_dev != mount.stat().st_dev or not os.access(scratch, os.W_OK)):
         raise RuntimeError(f"expected writable scratch directory on {mount}: {scratch}")
     io, engine, resolved = configure(cfg, parent, scratch, Path("/tmp/meta.sock"), args.model)
-    need = io["capacity"] * io["block_bytes"] * io["ranks"] + (4 << 30)
+    copies = 1 if io.get("storage_layout") == "deepseek-v2-lite-v3" else io["ranks"]
+    need = io["capacity"] * io["block_bytes"] * copies + (4 << 30)
     if shutil.disk_usage(mount).free < need:
         raise RuntimeError("insufficient free space for the preallocated pool")
     if not meta.is_file() or not (Path(engine["model"]) / "config.json").is_file():

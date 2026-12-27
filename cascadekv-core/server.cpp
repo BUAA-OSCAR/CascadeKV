@@ -56,6 +56,10 @@ class Directory {
   std::unordered_set<std::string> joined;
   uint64_t epoch, mask, writers, version = 0, serial = 0;
   std::vector<Entry> slots;
+#ifdef CKV_URING
+  // Only pending TP=2 MLA writes need a digest. Never persist this state.
+  std::unordered_map<uint32_t, std::string> replica_checks;
+#endif
   std::vector<uint32_t> free_windows, free_stages;
   std::unique_ptr<SharedTable> publication;
   uint32_t stage_slots = 0;
@@ -79,7 +83,7 @@ class Directory {
   }
   void assign(uint32_t slot, uint64_t version) {
     scratch.clear();
-    for (uint32_t shard = 0; shard < cfg.shards(); ++shard) {
+    for (uint32_t shard = 0; shard < cfg.disk_shards(); ++shard) {
       if (free_extents.empty())
         throw std::logic_error("SSD extent pool exhausted");
       scratch.push_back(free_extents.back());
@@ -234,7 +238,7 @@ class Directory {
         size_t n = 0;
         for (uint32_t id = 0; id < slots.size(); ++id) {
           const auto& e = slots[id];
-          if (e.complete != writers) continue;
+          if (e.complete != writers || e.key.empty()) continue;
           auto& row = rows[n++];
           row.slot = id;
           row.version = e.version;
@@ -295,7 +299,7 @@ class Directory {
   void recover(const std::string& fingerprint) {
     auto prefix = pack({"ckv-v1", fingerprint});
     auto start = std::chrono::steady_clock::now();
-    auto next = std::make_unique<Snapshot>(*device, cfg.capacity, cfg.shards(),
+    auto next = std::make_unique<Snapshot>(*device, cfg.capacity, cfg.disk_shards(),
                                            prefix + cfg.storage_identity());
     auto rows = next->load(prefix + layout);
     // Reject a mismatched client without poisoning future joins. Once we
@@ -358,7 +362,7 @@ class Directory {
           auto& e = slots[id];
           if (e.complete != writers || e.disk_readers) return false;
           detach_stage(e);
-          keys.erase(e.key);
+          if (!e.key.empty()) keys.erase(e.key);
           e = {};
           return true;
         },
@@ -396,7 +400,8 @@ class Directory {
     auto shards = cfg.replicated ? 1u : cfg.ranks;
     stage_slots = stage_count(cfg.capacity, cfg.block_bytes, shards);
     publication =
-        std::make_unique<SharedTable>(stage_slots, shards, cfg.capacity);
+        std::make_unique<SharedTable>(stage_slots, shards, cfg.capacity, -1,
+                                      cfg.disk_shards());
     stages.resize(stage_slots + 1);
     window_readers.resize(free_windows.size());
     for (auto i = stage_slots; i; --i) free_stages.push_back(i);
@@ -490,6 +495,9 @@ class Directory {
         auto& e = slots[it->second];
         // A lookup never waits for D2H. All shards must be visible in
         // the same generation, or the prefix ends here.
+#ifdef CKV_URING
+        if (cfg.single_mla() && e.complete != writers) break;
+#endif
         if (e.stage) {
           if (!publication->staged(e.stage, e.version)) break;
         } else if (e.complete != writers)
@@ -499,7 +507,17 @@ class Directory {
       return response;
     }
     auto bits = peer.rank < 0 ? mask : (uint64_t{1} << peer.rank);
-    for (auto t : decode(body)) {
+#ifdef CKV_URING
+    const bool verify = cfg.single_mla() && cfg.ranks > 1;
+    if (op == CommitReplica)
+      require(verify && body.size() == sizeof(Ticket) + 32, "invalid MLA digest");
+    if (op == Commit) require(!verify, "missing MLA digest");
+    auto tickets = decode(op == CommitReplica ? body.substr(0, sizeof(Ticket)) : body);
+    if (op == CommitReplica) op = Commit;
+#else
+    auto tickets = decode(body);
+#endif
+    for (auto t : tickets) {
       require(t.slot < slots.size(), "invalid slot");
       if (op != Commit) {
         require((op == Release && peer.rank >= 0) ||
@@ -514,6 +532,27 @@ class Directory {
                   !t.lease,
               "invalid writer");
       if (e.complete & bits) continue;
+#ifdef CKV_URING
+      if (verify) {
+        auto digest = body.substr(sizeof(Ticket));
+        if (!e.complete) {
+          replica_checks.emplace(t.slot, std::move(digest));
+        } else {
+          bool same = replica_checks.at(t.slot) == digest;
+          replica_checks.erase(t.slot);
+          if (!same) {
+            // Both D2H fences and the sole write have retired. Leave the
+            // slot recyclable but invisible to lookups and checkpoints.
+            keys.erase(e.key);
+            e.key.clear();
+            e.complete = writers;
+            recycle_stage(t.slot);
+            std::fprintf(stderr, "CascadeKV: discarded inconsistent MLA block\n");
+            continue;
+          }
+        }
+      }
+#endif
       e.complete |= bits;
       if (e.complete == writers) {
         dirty = true;

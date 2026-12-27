@@ -29,8 +29,10 @@ def run(meta, worker, mode="default"):
             io["chunk_sizing"] = dict(ssd_gib_s=8,
                                       h2d_gib_s=16, control_us=0.25,
                                       dseq_kib=128, ssd_count=2, stripe_kib=128)
-        elif mode == "default":
+        elif mode in ("default", "native-v3"):
             io["auto_calibrate"] = False
+            if mode == "native-v3":
+                io["storage_layout"] = mode
         elif mode != "auto":
             raise ValueError(mode)
         config.write_text(json.dumps(io))
@@ -43,6 +45,9 @@ def run(meta, worker, mode="default"):
             # Reopen the same snapshots under different runtime limits.
             if phase in ("recover", "verify"):
                 io = json.loads(config.read_text())
+                if mode == "native-v3":
+                    io["chunk_sizing"] = dict(ssd_gib_s=8, h2d_gib_s=16,
+                        control_us=0.25, dseq_kib=128, ssd_count=2, stripe_kib=128)
                 # Cross-layer restores must ignore the MLA stream setting.
                 io["mla_restore_high_priority"] = phase == "recover"
                 io["kbudget_mib"] = (48 if mode == "auto" else 2) if phase == "recover" else 0

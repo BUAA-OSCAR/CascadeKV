@@ -75,6 +75,12 @@ std::string Profile::validate_probe(int fd) const {
       json_object_get_int64(json_object_object_get(obj.get(), "block_bytes")) !=
           int64_t(block_bytes))
     throw std::runtime_error("I/O profile changed during calibration");
+  if (format != Format::V2) {
+    auto* qd = json_object_object_get(obj.get(), "read_qd");
+    if (json_object_get_int64(json_object_object_get(obj.get(), "ranks")) != ranks ||
+        (qd ? json_object_get_int64(qd) : 32) != read_qd)
+      throw std::runtime_error("rank count or queue depth changed during calibration");
+  }
   auto bytes = calibrated_chunk(obj.get(), block_bytes);
   if (!bytes || (kbudget_bytes && kbudget_bytes < bytes))
     throw std::runtime_error("invalid calibration or insufficient kbudget_mib");
@@ -85,11 +91,23 @@ std::string Profile::validate_probe(int fd) const {
   json_object_object_add(result.get(), "block_bytes", json_object_new_int64(block_bytes));
   json_object_object_add(result.get(), "chunk_bytes", json_object_new_int64(bytes));
   json_object_object_add(result.get(), "ranks", json_object_new_int64(ranks));
+  if (format != Format::V2) {
+    json_object_object_add(result.get(), "read_qd", json_object_new_int64(read_qd));
+    json_object_object_add(result.get(), "probe_core", json_object_new_int64(cores.at(0)));
+  }
   return json_object_to_json_string_ext(result.get(), JSON_C_TO_STRING_PRETTY);
 }
 
+std::string Profile::calibration_name() const {
+  if (format == Format::V2) return "calibration.json";
+  // Bound the filename even for 64 workers. Only the owner CPU probes.
+  std::string placement = std::to_string(cores.at(0)) + "-";
+  return "calibration-v3-" + placement + std::to_string(ranks) + "-" +
+         std::to_string(block_bytes) + "-" + std::to_string(read_qd) + ".json";
+}
+
 bool Profile::load_pool_calibration() {
-  const auto cache = storage_path + "/calibration.json";
+  const auto cache = storage_path + "/" + calibration_name();
   file::Fd saved;
   saved.fd = open(cache.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
   if (saved.fd >= 0) {
@@ -111,6 +129,9 @@ bool Profile::load_pool_calibration() {
     } catch (const std::invalid_argument&) {
       throw std::runtime_error("invalid measurements in " + cache);
     }
+    if (format != Format::V2 &&
+        (!matches("read_qd", read_qd) || !matches("probe_core", cores.at(0))))
+      throw std::runtime_error("pool calibration placement mismatch");
     if (!paper_chunk_bytes || !matches("chunk_bytes", paper_chunk_bytes) ||
         !matches("block_bytes", block_bytes) || !matches("ranks", ranks))
       throw std::runtime_error("pool calibration geometry mismatch");
@@ -151,6 +172,16 @@ Profile Profile::load(const char* path) {
   p.block_bytes = integer("block_bytes", 4096, 1 << 30);
   p.capacity = integer("capacity", 1, INT32_MAX);
   p.ranks = integer("ranks", 1, 64);
+  if (json_object_object_get(root.get(), "storage_layout")) {
+    std::string mode = json_object_get_string(get("storage_layout", json_type_string));
+    if (mode == "native-v3") p.format = Format::Native;
+    else if (mode == "qwen2.5-14b-v3") p.format = Format::Qwen;
+    else if (mode == "deepseek-v2-lite-v3") p.format = Format::Mla;
+    else throw std::invalid_argument("unsupported storage_layout");
+    if ((p.global_heads() || p.single_mla()) &&
+        (p.ranks > 2 || p.disk_bytes() != (p.global_heads() ? 48ull << 20 : 7962624ull)))
+      throw std::invalid_argument("portable layout requires TP 1 or 2 and exact per-rank block_bytes");
+  }
   p.snapshot_core = integer("snapshot_core", 0, 1023);
   p.snapshot_interval_ms = integer("snapshot_interval_ms", 1, INT32_MAX, 5000);
   p.read_qd = integer("read_qd", 1, 128, 32);
@@ -176,9 +207,6 @@ Profile Profile::load(const char* path) {
       throw std::invalid_argument("auto_calibrate must be a boolean");
     p.auto_calibrate = json_object_get_boolean(automatic);
   }
-  // The owner decides whether to probe only after validating user input.
-  if (!p.load_pool_calibration())
-    p.paper_chunk_bytes = calibrated_chunk(root.get(), p.block_bytes);
   auto* cpus = get("cores", json_type_array);
   std::set<int> seen{p.snapshot_core};
   if (json_object_array_length(cpus) != p.ranks)
@@ -195,6 +223,14 @@ Profile Profile::load(const char* path) {
       p.slot_bytes() * p.ranks > (1ull << 30) ||
       p.extent_count() > UINT64_MAX / p.slot_bytes())
     throw std::invalid_argument("invalid io_uring geometry");
+  // Complete offline measurements override the cached choice only on v3.
+  if (p.format == Format::V2) {
+    if (!p.load_pool_calibration())
+      p.paper_chunk_bytes = calibrated_chunk(root.get(), p.block_bytes);
+  } else {
+    p.paper_chunk_bytes = calibrated_chunk(root.get(), p.block_bytes);
+    if (!p.paper_chunk_bytes) p.load_pool_calibration();
+  }
   if (p.kbudget_bytes && p.kbudget_bytes < p.chunk_bytes())
     throw std::invalid_argument("kbudget_mib must fit at least one chunk");
   return p;
@@ -205,12 +241,22 @@ uint64_t Profile::chunk_bytes() const {
   return std::min(block_bytes, default_chunk_bytes);
 }
 std::string Profile::storage_identity() const {
+  if (format != Format::V2) {
+    std::string layout = global_heads() ? "qwen2.5-14b-bf16-heads" :
+                         single_mla() ? "deepseek-v2-lite-bf16-mla" :
+                         "native-" + std::to_string(ranks);
+    return "uring-v3/" + layout + "/" + std::to_string(capacity) + "/" +
+           std::to_string(disk_bytes()) + "/" + storage_path;
+  }
   return "uring-v2/" + std::to_string(ranks) + "/" + std::to_string(capacity) +
          "/" + std::to_string(block_bytes) + "/" +
          std::to_string(chunk_bytes()) + "/" + storage_path;
 }
 std::string Profile::identity() const {
-  return storage_identity() + "|" + std::to_string(read_qd) + "/" +
+  auto id = storage_identity();
+  if (format != Format::V2)
+    id += "|session/" + std::to_string(ranks) + "/" + std::to_string(chunk_bytes());
+  return id + "|" + std::to_string(read_qd) + "/" +
          std::to_string(priority) + "/" + std::to_string(kbudget_bytes) +
          (mla_restore_high_priority ? "/mla-high" : "");
 }

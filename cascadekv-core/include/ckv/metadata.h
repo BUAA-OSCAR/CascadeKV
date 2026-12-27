@@ -15,7 +15,7 @@ class SharedTable {
   // Only the metadata server creates the memfd. Each joining worker
   // receives a descriptor once, before the first device transfer.
   SharedTable(uint32_t windows, uint32_t shards, uint32_t capacity,
-              int socket = -1);
+              int socket = -1, uint32_t disk_shards = 0);
   void map(uint32_t slot, uint64_t generation,
            const std::vector<uint64_t>& extents);
   void unmap(uint32_t slot);
@@ -31,10 +31,10 @@ class SharedTable {
 
  private:
   uint64_t* cells_;
-  uint32_t windows_, shards_, capacity_;
+  uint32_t windows_, shards_, capacity_, disk_shards_;
   size_t bytes_;
   uint64_t* mapping(uint32_t slot) const {
-    return cells_ + size_t(windows_) * shards_ + size_t(slot) * (shards_ + 1);
+    return cells_ + size_t(windows_) * shards_ + size_t(slot) * (disk_shards_ + 1);
   }
   int fd_;
 };
@@ -58,6 +58,9 @@ class Metadata {
   uint64_t extent(uint32_t slot, uint64_t generation) const;
   uint64_t evictions();
   void commit(Ticket t);
+#ifdef CKV_URING
+  void commit_replica(Ticket t, const std::string& digest);
+#endif
   // One-way on the worker's own completion socket. Only flush waits for
   // preceding notifications to have been applied to the directory.
   void read_done(const std::vector<Ticket>& tickets);

@@ -9,6 +9,12 @@ namespace ckv {
 struct Profile {
 #ifdef CKV_URING
   std::string storage_path;
+  enum class Format { V2, Native, Qwen, Mla };
+  Format format = Format::V2;
+  bool global_heads() const { return format == Format::Qwen; }
+  bool single_mla() const { return format == Format::Mla; }
+  uint64_t disk_bytes() const { return global_heads() ? block_bytes * ranks : block_bytes; }
+  std::string calibration_name() const;
   // Only the metadata owner executes a pending request, under the pool lock.
   std::string calibration_input;
   bool calibrated_pool = false;
@@ -38,7 +44,14 @@ struct Profile {
 #endif
   uint32_t read_qd = 4;
   uint32_t shards() const { return replicated ? 1u : ranks; }
-  uint64_t extent_count() const { return uint64_t(capacity) * shards(); }
+  // Staging and writer masks still describe the active session.
+  uint32_t disk_shards() const {
+#ifdef CKV_URING
+    if (global_heads() || single_mla()) return 1;
+#endif
+    return shards();
+  }
+  uint64_t extent_count() const { return uint64_t(capacity) * disk_shards(); }
   uint64_t chunk_bytes() const;
   std::string identity() const;
   std::string storage_identity() const;

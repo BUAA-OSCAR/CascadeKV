@@ -1,311 +1,393 @@
-# CascadeKV io_uring backend
+# Store the vLLM KV cache on SSD with io_uring
 
-The default build uses SPDK. Select the file backend at configure time
-and use a separate build tree. The file build requires Linux with io_uring,
-liburing, json-c, zlib, the normal CascadeKV accelerator toolchain and, for
-the Python connector, pybind11. It does not load SPDK or require VFIO, root,
-huge pages or controller rebinding.
+CascadeKV can keep a copy of previously computed prompt data (the KV cache)
+in files on a mounted SSD. When a request repeats a prefix that has left GPU
+memory, CascadeKV can read it back instead of computing it again. Model
+weights stay on the GPU in the examples below.
 
-For Figure 8 vLLM benchmarks, choose [Qwen2.5-14B](../examples/qwen2.5-14b-tp1-uring/README.md)
-or [DeepSeek-V2-Lite-16B](../examples/deepseek-v2-lite-tp1-uring/README.md).
-All commands below run from the repository root.
+Start with [Build](#build), then choose one of these paths.
+
+| I want to… | What to run | Free SSD space |
+| --- | --- | --- |
+| Check that file I/O and recovery work | [Host tests](#verify), no model or GPU needed at runtime | At least 2 GiB |
+| Check that a second request can reuse a saved prompt after a restart | [Run a local vLLM service](#persistent-pools), one GPU | A few GiB for cache files |
+| Measure latency and restore bandwidth | [Qwen2.5-14B](../examples/qwen2.5-14b-tp1-uring/README.md) or [DeepSeek-V2-Lite-16B](../examples/deepseek-v2-lite-tp1-uring/README.md), one or two GPUs | Set by the benchmark profile. See [storage layout](#storage-layout). |
+
+A **pool** is a directory containing cached data and its index. The
+benchmark launcher removes its temporary pool when the run finishes.
+A regular service keeps its pool on disk after inference stops.
 
 ## Build
 
-Run from the repository root with CUDA 13 and Python configured. The example
-uses an A100. Supply `URING_INCLUDE` and `URING_LIBRARY` to CMake if liburing
-is installed in a private prefix.
+If you already have the `io_uring-backend` branch checked out, skip the
+clone. Run the remaining commands in Bash from the repository root.
 
 ```bash
-b=build/uring
+git clone --branch io_uring-backend https://github.com/BUAA-OSCAR/CascadeKV.git
+cd CascadeKV
+```
+
+Activate your Python environment. You need Linux with
+io_uring enabled, a C++17 compiler, CMake 3.22+, CUDA Toolkit 13, Python
+3.10+ with development headers, pybind11, and development packages for
+liburing, json-c and zlib. For inference, use vLLM 0.18.0. Install
+`numactl` for CPU and memory binding.
+
+The benchmark examples use scripts included in the repository to generate
+prompts and report results. For a persistent service, go directly from
+[verification](#verify) to [starting vLLM](#persistent-pools).
+
+### Choose the GPU architecture
+
+Run this on the machine that will serve requests.
+
+```bash
+nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader
+```
+
+Use the GPU's **compute capability** without the decimal point for
+`CMAKE_CUDA_ARCHITECTURES`. For example, an A100 reports `8.0`, so use
+`80`. A 40 GB and an 80 GB A100 use the same value.
+
+| GPU examples | Compute capability | CMake value |
+| --- | --- | --- |
+| A100, A30 | 8.0 | `80` |
+| A10, A40, RTX A6000 | 8.6 | `86` |
+| L4, L40S, GeForce RTX 4090 | 8.9 | `89` |
+| H100, H200, GH200 | 9.0 | `90` |
+| B200, GB200 | 10.0 | `100` |
+| GeForce RTX 5090 | 12.0 | `120` |
+
+For other GPUs, check [NVIDIA's list](https://developer.nvidia.com/cuda/gpus).
+These values select a compiler target. The example memory budgets were
+tested on A100s. For a build shared by A100 and H100 hosts, use
+`-DCMAKE_CUDA_ARCHITECTURES="80;90"` as described in the
+[CMake reference](https://cmake.org/cmake/help/latest/prop_tgt/CUDA_ARCHITECTURES.html).
+
+### Compile and install
+
+Replace `80` below if needed. Use a separate build directory and leave
+the NVMe driver and filesystem mount in place. Building and running the
+file backend requires no root access or reserved huge pages.
+
+```bash
+b="$PWD/build/uring"
 cmake -S . -B "$b" -DCKV_STORAGE_BACKEND=io_uring \
   -DCMAKE_CUDA_ARCHITECTURES=80 -DCMAKE_BUILD_TYPE=Release \
   -DCASCADEKV_VLLM=ON -DBUILD_TESTING=ON
 cmake --build "$b" -j4
-cmake --install "$b" --prefix "$PWD/$b/install"
+cmake --install "$b" --prefix "$b/install"
 cp cascadekv-connector/cascadekv/*.py "$b/install/cascadekv/"
-export PYTHONPATH="$PWD/$b/install"
+```
+
+If liburing is installed outside the system search paths, pass
+`-DURING_INCLUDE=/path/to/include` and `-DURING_LIBRARY=/path/to/liburing.so`
+to the CMake configure command.
+
+### Set up your shell
+
+Run these exports from the repository root in each terminal that runs CascadeKV.
+
+```bash
+b="$PWD/build/uring"
+export CKV_PREFIX="$b/install"
+export PYTHONPATH="$CKV_PREFIX${PYTHONPATH:+:$PYTHONPATH}"
+export LD_LIBRARY_PATH="$CKV_PREFIX/cascadekv${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PYTHONHASHSEED=0
 ```
 
-## KV block size and chunk selection
-
-**Run [offline calibration](#offline-calibration-recommended) before creating
-a pool.** Supply the resulting JSON to skip all measurements at startup.
-The CUDA io_uring backend uses the paper formula. If a new pool has no
-measurements, `ckv-meta` runs the same tool automatically before publishing
-the socket. Reuse calibrated benchmark JSON across runs that create fresh pools. Only a smaller block or final piece transfers
-fewer bytes than the selected chunk size.
-
-The selected size is part of the checkpoint identity. Use a fresh pool
-if the size changes. Retain the previous binary and configuration to
-reopen old snapshots. SPDK sizing and snapshots are unchanged.
-
-Set `block_bytes` to one rank's physical KV payload for 256 tokens. A vLLM
-page of 16 tokens means 16 pages per CascadeKV block. For uniform CUDA
-layouts, let L count the registered layers and E be the KV element size
-in bytes. Use the actual local tensor dimensions from the vLLM worker.
-
-- Cross-layer GQA/MHA uses `256 * L * 2 * local_kv_heads * head_dim * E`.
-  Count KV heads after sharding or replication. K and V account for the 2.
-- MLA uses `256 * L * cached_dim * E`. For DeepSeek-V2-Lite the compressed
-  vector includes the RoPE component, giving 512 + 64 = 576 elements.
-  Each rank in the tested layout holds the full vector.
-
-| BF16 payload per rank | TP=1 | TP=2 |
-| --- | ---: | ---: |
-| Qwen2.5-14B | 48 MiB | 24 MiB |
-| Qwen3-30B-A3B | 24 MiB | 12 MiB |
-| DeepSeek-V2-Lite | 7776 KiB | 7776 KiB |
-
-See the [AE TP=2 settings](../AE/prefill_backends.py). The calibrator
-reads `block_bytes` without loading a model. At startup the CUDA adapter
-registers actual pool shapes and element sizes. The worker checks the
-computed payload against the profile and logs `block=`, `chunk=`, `parts=`
-and `read_qd=`. A mismatch reports expected and configured bytes.
-
-## Offline calibration (recommended)
-
-Use the installed `ckv-calibrate` from the build above on an idle host.
-Set the input's absolute storage path to the actual test filesystem. For
-the benchmark, set `scratch_mount` and optionally `scratch_subdir` to an
-existing writable directory. For an I/O profile, the tool uses
-`storage_path` or its existing parent. Check the mount first. Run on the
-same CPU, NUMA node and visible GPU as the intended worker.
-
-```bash
-b=build/uring
-"$b/install/bin/ckv-calibrate" /path/to/io.json --gpu 0 --rounds 5 > "$b/io.calibrated.json"
-```
-
-Choose a new output path and check the exit status before using it.
-The tool writes a copy of the input with a complete `chunk_sizing` object
-to stdout and diagnostics to stderr. For a benchmark JSON the measurements
-go under `io.chunk_sizing`. Pass that file to the launcher with `--config`.
-For a persistent pool, give the service and connector the same calibrated
-I/O profile. See [Persistent pools](#persistent-pools).
-
-The probe uses one reader at `read_qd` (default 32), one visible GPU
-(default ordinal 0), up to 256 MiB pinned memory and a temporary 256 MiB
-direct I/O file. It does not start vLLM, allocate a KV pool or open a raw
-device. Initialization, prewrite, sync and I/O drain time depend on the
-host. The short scan targets about two seconds on fast NVMe hosts.
-
-The tool alternates ascending and descending scans. For each I/O size
-it averages aggregate read bandwidth across five rounds, then derives
-the qualifying range from those means. Change
-the offline scan count with `--rounds N` (1 to 50). The H2D and control
-estimates each use seven samples independent of this flag.
-
-### Automatic calibration on first startup
-
-1. If the pool has a saved `storage_path/calibration.json`, the service
-   and workers use that record. Keep it with the pool. A corrupt or
-   incompatible record stops startup.
-2. Otherwise, a complete `chunk_sizing` in the supplied JSON skips the
-   probe, even with `--auto-calibrate`. Keep supplying that JSON on reopen.
-   Partial or invalid measurements are rejected. Rerun the offline tool.
-3. With no measurements (omitted, empty or method-only `chunk_sizing`),
-   a new CUDA io_uring pool automatically runs the adjacent `ckv-calibrate`
-   under the pool lock. The child uses the first I/O CPU, visible GPU 0
-   and the service memory policy. Keep the device and mount idle. The
-   service waits for the child to exit and saves the result atomically
-   in the pool. It leaves the input JSON unchanged. Workers never probe.
-
-The service logs the trigger, GPU, CPU, scan progress, mean bandwidths,
-qualifying range, selected size, elapsed time and reuse decisions to stderr.
-A failed probe stops startup. To skip calibration and deliberately use
-the 1 MiB fallback, omit the measurements and set `"auto_calibrate": false`
-inside the I/O profile (`io` in benchmark JSON). The CLI flag
-`--auto-calibrate` can re-enable the missing-profile probe. Existing pools
-without a saved record never trigger a probe. Reopen them using the original
-profile. Builds without the CUDA tool retain the fallback for missing inputs.
-
-### Paper model
-
-New probes populate seven numeric fields inside `chunk_sizing`. The tool
-also includes the optional `"method":"paper"` for clarity. The old
-`seq_kib` field is unsupported. Missing individual values are errors.
-
-| Field | Meaning and offline estimator |
-| --- | --- |
-| `ssd_gib_s` | Aggregate SSD-to-host rate. Peak of the per-size arithmetic means from sequential O_DIRECT io_uring reads after writing nonzero data and syncing. |
-| `h2d_gib_s` | Pinned host-to-device rate. Arithmetic mean of seven CUDA event samples of 16 copies of 4 MiB after warmup. |
-| `control_us` | Estimated software time per chunk. Sum of mean thread CPU times for read submission and completion handling, and CUDA copy submission, corrected for timer cost. |
-| `dseq_kib` | Lower endpoint of the qualifying range in KiB per SSD. |
-| `dseq_max_kib` | Upper endpoint in KiB per SSD. Both endpoints are inclusive. |
-| `ssd_count` | Number of members from sysfs. One direct SSD or an equal-size Linux MD RAID0 is supported. |
-| `stripe_kib` | MD chunk size per member, or 4 KiB alignment for a single SSD. |
-
-For section 5.2, convert GiB/s to bytes/s and microseconds to seconds.
-With Db equal to the per-rank `block_bytes`, compute
-
-```text
-Bmax = max(Bs2h, Bh2d)
-Dstar = sqrt(Db * Tctrl * Bmax)     (6)
-Dmin = Dseq * Nssd                  (7)
-Dc = max(Dstar, Dmin)               (8)
-```
-
-The io_uring extension also enforces an upper bound. The scanner starts at
-the size with the highest mean aggregate bandwidth, choosing the smaller
-size on a tie. It extends the range in both directions while each adjacent
-size reaches at least 95% of the peak by default. A size beyond a dip
-cannot extend the range.
-
-For N members the aggregate bounds in KiB are N times `dseq_kib` and
-N times `dseq_max_kib`. Both per-member endpoints must be powers of two
-times `stripe_kib`. Only tested sizes in this interval are candidates.
-Choose the size C minimizing the variable terms of Eq. 5,
-`C/Bmax + Db*Tctrl/C`, breaking ties toward smaller transfers. The log
-shows the original equations, the qualifying range and the final choice.
-There is no block/32 constraint. A smaller block or last piece transfers
-its exact bytes without padding.
-
-For example, with two SSDs and 128 KiB stripes, per-member bounds of
-256 and 512 KiB admit only 512 and 1024 KiB transfers. A 3640 KiB
-theoretical optimum then selects 1024 KiB. The upper bound describes
-this calibration at its QD and threshold. It can vary across runs.
-Reuse the measured profile to reproduce the selection.
-Six-field profiles and saved pool records without `dseq_max_kib`
-retain their original rounding so old pools reopen unchanged. To apply
-a new scan to existing data, use a separate fresh pool.
-
-### Measurement assumptions
-
-The paper does not fix a saturation threshold or a control microbenchmark.
-The scan doubles the total read size from one full stripe up to the smaller
-of 8 MiB and 256 MiB divided by QD. Throughput is the number of bytes
-successfully read by the probe divided by elapsed time through the final
-completion. No block I/O counters are needed, even with member
-`queue/iostats` disabled. The tool still checks the RAID geometry in sysfs.
-It cannot detect an imbalance between members. Dseq is the aggregate
-qualifying I/O size divided by the member count at the tested QD.
-It cannot resolve sizes below a stripe unit or measure isolated drive
-performance. No claim is made about instantaneous controller queue depth.
-
-The control probe uses one full stripe by default to keep the amount of
-page mapping work fixed across runs. Override with `--control-kib N` to
-match another reference size (4 KiB aligned, within the scan limit).
-It times one submission per read, excludes empty polling and DMA waits,
-and does not capture worker batching, MLA kernels or vLLM scheduling.
-The control and bandwidth probes are separate. The model assumes constant
-per-chunk overhead. Near a rounding boundary small measurement differences
-can change the selection. Retain the measured profile for repeatability.
-For a new device, NUMA placement or workload QD, recalibrate in a fresh pool.
-
-## Persistent pools
-
-Start one metadata service per pool. Set `io_config` and `metadata_socket`
-in the connector to the absolute paths of the calibrated profile and socket.
-Keep the socket outside the pool. Wait for the ready message before starting
-workers. Change `cache_namespace` when model weights or the KV layout change.
-Stop the workers before gracefully terminating the service.
-
-```bash
-"$b/install/bin/ckv-meta" "$b/io.calibrated.json" /absolute/path/to/metadata.sock
-```
-
-### Storage layout
-
-The same io_uring build works on ext4, XFS, F2FS and Btrfs. Set `storage_path`
-to a dedicated pool directory on the target mount. For Figure 8 benchmarks,
-set `scratch_mount` and optionally `scratch_subdir`. No filesystem selector
-is needed. All four filesystems were tested with 4 KiB I/O alignment on Linux 6.8
-over a two-SSD MD RAID0. Automatic calibration also checks the underlying
-[device layout](#offline-calibration-recommended).
-
-On F2FS, the DeepSeek-V2-Lite TP=1 benchmark ran with adaptive allocation,
-background garbage collection and discard enabled. The same setup passed
-the file I/O and recovery tests and reused the saved calibration after a
-restart. Calibrate a fresh pool on the target mount because the selected
-chunk size can vary across filesystems.
-
-On Btrfs, keep the default data copy-on-write and checksums enabled.
-The DeepSeek-V2-Lite TP=1 benchmark ran with both enabled. Offline and
-first-start calibration support Btrfs on a single block device, including
-a Linux MD RAID0 volume. The probe resolves the filesystem UUID through
-`/sys/fs/btrfs/<uuid>/devices` before inspecting the underlying device.
-Make that directory visible to the calibrator. Native multi-device Btrfs
-layouts are unsupported by the probe.
-
-Check that the target accepts 4 KiB-aligned direct I/O, including the final
-partial chunk. The pool checks direct I/O alignment with `STATX_DIOALIGN`
-when available and probes a 4 KiB direct read. Use the [verification
-steps](#verify) with `TMPDIR` on the target filesystem to exercise writes,
-snapshots and recovery before deploying a new storage configuration.
-
-- Use a dedicated, empty storage directory on the chosen mounted filesystem.
-  Verify the mount before starting. Its parent must exist. After initialization,
-  reopen the same path with the same physical geometry. An incompatible,
-  incomplete or corrupt pool fails closed. No raw NVMe configuration is used.
-- Each full file holds the whole number of contiguous KV blocks that
-  brings its size closest to 1 GiB. Ties round up.
-  Its size is the number of assigned blocks times the 4 KiB-aligned payload
-  size. The last file holds only the remaining blocks. With 48 MiB blocks,
-  21 fit per file. With 7776 KiB MLA blocks, 135 fit in 1025.15625 MiB.
-  Each worker holds one descriptor per file. Shared write staging uses
-  about 1 GiB in addition to the worker's private staging.
-- Filesystem extents and kernel limits can further split an I/O.
-- Data files and staging share the same packed layout. With a 512 KiB
-  chunk and QD 32, a 7776 KiB block uses 15 full SQEs and one 96 KiB
-  SQE. Each completion is checked against the submitted length.
-- Packed pools use the uring-v2 checkpoint identity. Use a fresh directory
-  for this format. Old padded snapshots are rejected and never migrated in place.
-
-### I/O scheduling
-
-- One ring per worker uses 128 SQ entries and 256 CQ entries. `read_qd`
-  caps combined in-flight data SQEs per worker. With TP=1 this is the
-  application depth. The default is 32.
-- In Full mode, the optional integer `kbudget_mib` in the I/O profile
-  (`io.kbudget_mib` in benchmark JSON) limits bytes per rank from SSD read
-  submission through GPU completion across all requests. Omit it or set it
-  to 0 for no byte limit. Set it to 96 for the previous behavior. A positive
-  limit must fit at least one chunk. This does not change the staging pool,
-  `read_qd`, file layout or checkpoint compatibility.
-- `mla_restore_high_priority` is an optional boolean in the I/O profile
-  (`io.mla_restore_high_priority` in benchmark JSON). It defaults to `false`.
-  Set it to `true` to request the highest priority supported by the current
-  CUDA device for both MLA restore streams. Each stream orders H2D copies
-  and ScatterRows kernels. CUDA uses priority as a scheduling hint for
-  pending kernels. It does not guarantee preemption or faster DMA. The
-  worker logs the effective priority per stream when enabled. The setting
-  leaves non-MLA restores, D2H snapshots and SSD scheduling unchanged.
-- Software priority reserves up to one aged write or four high-water
-  writes while reads are pending. Hardware WRR, SQPOLL, IOPOLL and fixed
-  buffers are not required. Replicated MLA is currently unsupported.
-
-### Checkpoints and recovery
-
-A worker flush drains pending transfers. Periodic checkpoints and graceful
-metadata shutdown make changes durable. The checkpointer syncs dirty data,
-invalidates the inactive index copy, syncs its new payload, then syncs the
-checksummed generation header. It retains retired extents until both
-generations omit them. Recovery validates both images and refreshes the
-older copy before releasing space. A crash can lose uncheckpointed KV.
-The two index copies cannot protect KV data against media loss.
-
 ## Verify
 
-Choose a writable scratch mount supporting Linux direct I/O, file
-preallocation and directory fsync. The first test needs at least 2 GiB free.
-Each test creates a disposable subdirectory. The worker test includes a
-forced stop of its own temporary metadata process after all workers leave.
+Choose an existing writable directory on the SSD. Replace the example
+path below. Check that the reported device and free space match your
+intended mount before running the tests.
 
 ```bash
-export TMPDIR=/path/to/writable/scratch
+export TMPDIR=/mnt/ssd/my-scratch
+findmnt -T "$TMPDIR"
+df -h "$TMPDIR"
 ctest --test-dir "$b" --output-on-failure
-# Optional, with a free GPU
+```
+
+Look for `100% tests passed`. The tests create temporary directories,
+exercise direct reads and writes, and check recovery after an interrupted
+service and a damaged index. They use host memory in place of a GPU.
+
+With an idle GPU you can also test real transfers. The second command
+requires local Qwen2.5-14B weights and the CPU IDs in the sample
+[io.json](../examples/qwen2.5-14b-tp1-uring/io.json). It checks that a
+repeated prompt restores 512 tokens from storage and generates the same token.
+
+```bash
 python3 tests/uring_worker.py "$b/ckv-meta" "$b/uring_gpu_test" auto
 python3 tests/uring_vllm.py /path/to/Qwen2.5-14B "$b/ckv-meta" "$TMPDIR"
 ```
 
-CTest exercises real O_DIRECT files, boundary offsets, 48 MiB, 47 MiB
-and 7776 KiB blocks, exact tail transfers, short reads, CQE aggregation, read priority, a truncated
-snapshot, two invalid snapshots, and a host CUDA shim for the full Worker.
-The optional GPU test runs that Worker against CUDA instead. The vLLM smoke
-test uses an offline BF16 model, TP=1, a fixed seed, no parameter offload and
-the full pipeline. It evicts the two initial shared staging entries, clears
-the engine prefix cache, checks the 512-token hit and the generated token,
-then requires 96 storage reads of 1 MiB in the native trace.
+## Persistent pools
+
+Use this example when you want a local vLLM server to remember a shared
+prompt across restarts. For example, two conversations might begin with
+the same long system prompt. The first request saves the computed KV
+blocks on SSD. After the server restarts, the next request can load
+matching blocks and skip recomputing that part of the prompt.
+
+The steps below exercise this with one GPU and a 513-token prompt.
+The first 512 tokens fill two cache blocks. You will stop both processes,
+start them again and verify a cache hit. If you only want latency and
+bandwidth measurements, use the model benchmarks at the top of this page.
+
+Run one metadata service (`ckv-meta`) per pool. It tracks which prefixes
+are cached. The vLLM worker moves the data between the SSD and GPU.
+
+### 1. Prepare two configuration files
+
+In terminal 1, copy the small Qwen profile. For DeepSeek, change `ex` to
+`examples/deepseek-v2-lite-tp1-uring` before copying. Save the printed
+configuration directory for terminal 2 and future restarts.
+
+```bash
+ex=examples/qwen2.5-14b-tp1-uring
+conf=$(mktemp -d "$b/service-XXXXXX")
+cp "$ex/io.json" "$ex/connector.json" "$conf/"
+echo "$conf"
+```
+
+Edit the copies. Keep the configuration and socket outside the pool.
+
+| File | What to set |
+| --- | --- |
+| `io.json` | Set `storage_path` to an absolute path for a new empty pool on the SSD. Its parent must exist. Choose one available CPU ID in `cores` and a different CPU for `snapshot_core`. |
+| `connector.json` | Under `kv_connector_extra_config`, set `io_config` to the absolute path of `io.calibrated.json` in the printed directory and `metadata_socket` to the absolute path of `metadata.sock` there. |
+
+Write out the actual paths in JSON. Shell variables such as `$conf` will
+not expand there. Keep `capacity` identical in both files. The supplied
+profiles already set the correct block size for their model.
+
+### 2. Calibrate once and start the service
+
+Calibration chooses how much data to transfer in each read. Use the same
+SSD, GPU and CPU placement as the worker. The example uses GPU 0, CPU 48
+and NUMA node 1. Check them with `nvidia-smi topo -m` and
+`numactl --hardware` and substitute your own values. Keep the SSD and GPU
+idle during calibration.
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+numactl --physcpubind=48 --membind=1 \
+  "$CKV_PREFIX/bin/ckv-calibrate" "$conf/io.json" --gpu 0 \
+  > "$conf/io.calibrated.json" &&
+  "$CKV_PREFIX/bin/ckv-meta" "$conf/io.calibrated.json" "$conf/metadata.sock"
+```
+
+Wait for `CascadeKV metadata ready` and leave the service running.
+If you skip offline calibration, use the original `io.json` in both the
+service command and the connector. A new pool calibrates once at startup
+and saves the result for subsequent restarts.
+
+### 3. Start vLLM and check the connection
+
+In terminal 2, activate the same environment and repeat the
+[shell exports](#set-up-your-shell). Set `conf` to the directory printed in step 1 and
+`MODEL` to the matching local weights. Use the same visible GPU.
+
+```bash
+conf=/absolute/path/to/service-XXXXXX
+MODEL=/path/to/Qwen2.5-14B
+CUDA_VISIBLE_DEVICES=0 vllm serve "$MODEL" --served-model-name cached-model \
+  --host 127.0.0.1 --port 8000 --tensor-parallel-size 1 --dtype bfloat16 \
+  --max-model-len 4096 --block-size 16 --enable-prefix-caching \
+  --no-async-scheduling --enforce-eager \
+  --kv-transfer-config "$(cat "$conf/connector.json")"
+```
+
+On the first connection to a fresh pool, expect `recovered 0 committed
+blocks` in terminal 1. In terminal 3, check the endpoint and submit a
+prompt long enough to cache two complete blocks.
+
+```bash
+curl -fsS http://127.0.0.1:8000/health
+python3 - <<'PY' | curl -fsS http://127.0.0.1:8000/v1/completions \
+  -H 'Content-Type: application/json' --data-binary @-
+import json
+print(json.dumps({"model": "cached-model", "prompt": [42] * 512 + [43], "max_tokens": 1}))
+PY
+```
+
+A response with `choices` confirms that inference works. To check that
+the SSD cache survives a restart, continue with the same prompt.
+
+### 4. Stop and reopen the pool
+
+1. On a new pool with only the request above, wait for
+   `CascadeKV snapshot blocks=2` in terminal 1.
+2. Stop vLLM in terminal 2 and wait for the workers to exit. Then stop
+   `ckv-meta` with Ctrl+C in terminal 1 and wait for it to exit.
+3. In terminal 1, run the command below with the same `conf`. If you
+   chose automatic calibration, use `io.json` again.
+
+```bash
+"$CKV_PREFIX/bin/ckv-meta" "$conf/io.calibrated.json" "$conf/metadata.sock"
+```
+
+After the ready message, restart vLLM with the command from step 3.
+When the first client connects, look for `CascadeKV recovered 2 committed
+blocks` in terminal 1. This confirms that the index was restored.
+
+### 5. Confirm that vLLM reused the saved prefix
+
+In terminal 3, read the external cache hit counter. Send the same
+513-token request from step 3, then read the counter again without
+restarting vLLM.
+
+```bash
+curl -fsS http://127.0.0.1:8000/metrics | grep '^vllm:external_prefix_cache_hits_total'
+```
+
+An increase shows that vLLM reused externally cached tokens. A faster
+reply by itself is inconclusive because repeated requests can also hit
+GPU memory. For a test that checks SSD reads directly, run the
+[Qwen smoke test](#verify).
+
+## Offline calibration (recommended)
+
+Run calibration once before the first launch to keep measurement time
+out of startup. The [service example](#2-calibrate-once-and-start-the-service) uses a standalone `io.json`.
+For a benchmark, run the same tool on the **whole benchmark JSON** and
+pass the resulting file to `run-vllm.sh --config`. The model guides show
+the commands. Save the output under a new name and check the exit status.
+Redirecting output over the input would erase the configuration.
+
+The probe uses a temporary 256 MiB file and up to 256 MiB of pinned host
+memory. It fills in `chunk_sizing` for you. The benchmark stores these
+settings under `io.chunk_sizing`. Diagnostics go to stderr and the
+updated JSON goes to stdout. Reuse the file across runs. If the disks,
+CPU or GPU placement, or queue depth change, repeat calibration. Check the [pool format](#changing-chunk-size-or-tp)
+before changing a running configuration.
+
+## Configuration reference
+
+### How CascadeKV chooses the chunk size
+
+A **KV block** holds 256 tokens for one GPU worker. Its size depends on
+the model, KV data type and how the model is split across GPUs. Keep
+`block_bytes` from the matching template.
+
+A **chunk** is the part of a block transferred in one I/O. Smaller chunks
+let the GPU start copying earlier while the SSD reads the rest of the
+block. Larger chunks reduce the number of operations the CPU must manage.
+CascadeKV balances these costs automatically.
+
+Run [offline calibration](#offline-calibration-recommended) once or let
+the service measure at first startup.
+The tool measures SSD-to-host bandwidth, host-to-GPU bandwidth and the
+CPU time spent managing one transfer. It estimates the chunk size in
+bytes using
+
+$$
+D_* = \sqrt{D_{\mathrm{block}} \, T_{\mathrm{ctrl}} \, \max(B_{\mathrm{SSD}}, B_{\mathrm{H2D}})}
+$$
+
+Here $D_{\mathrm{block}}$ is the block size in bytes, $T_{\mathrm{ctrl}}$
+is the CPU overhead per chunk in seconds, and both bandwidths are in
+bytes per second. The tool uses aggregate SSD bandwidth for an array.
+It compares eligible transfer sizes around this estimate and chooses
+the one with the lowest estimated cost.
+
+Check `selected=` in the calibration output or `chunk=` in the worker
+log. For example, `chunk=1048576` means 1 MiB. The final read transfers
+only the bytes left in the block.
+
+One additional constraint keeps the choice within the SSD's fast range.
+By default, the probe considers consecutive sizes around the peak that
+reach at least 95% of the best measured mean read bandwidth.
+
+For the derivation, see Section 5.2 of the
+[CascadeKV paper at FAST '27](https://www.usenix.org/conference/fast27/presentation/yang-xinchen).
+The [io_uring implementation](../cascadekv-core/uring/paper_chunk.h)
+also accounts for the upper end of the measured range.
+
+### Storage layout
+
+Use a mounted filesystem that supports 4 KiB-aligned direct I/O,
+preallocation and directory sync. We tested ext4, XFS, F2FS and Btrfs.
+Calibration supports a single SSD or an equal-size Linux MD RAID0.
+
+CascadeKV stores the cache in files of about 1 GiB each. Set `capacity`
+to the number of KV blocks to store per rank. In a benchmark profile,
+adjust `io.capacity` to fit your SSD. The launcher checks for
+`capacity × block_bytes × ranks` bytes of cache space (omit the rank
+factor for `deepseek-v2-lite-v3`) plus a
+4 GiB safety margin. The check does not allocate the extra 4 GiB.
+
+Allow for `staging_gib` of private host memory per rank and about 1 GiB
+of shared write staging, in addition to model and runtime memory.
+
+### I/O scheduling
+
+The following fields go in `io.json`, or inside `io` in a benchmark file.
+Start with the example values.
+
+| Field | How to use it |
+| --- | --- |
+| `read_qd` | Maximum outstanding data operations per worker, shared by reads and writes. Default 32, range 1–128. Two workers have separate limits. The kernel can split an operation before it reaches the drive. |
+| `read_priority` | Set to `true` to prioritize reads in software while allowing queued writes to progress. No hardware priority support is required. |
+| `mla_restore_high_priority` | Leave `false` unless testing DeepSeek MLA restores. Setting it to `true` requests higher CUDA priority for the two restore streams. Priority is a hint for pending kernels and does not guarantee faster copies. |
+| `snapshot_interval_ms` | How often the metadata service checks for changes to save. The examples use 5000 ms. |
+
+### What survives a restart?
+
+The SSD files hold the cached KV data. A **checkpoint** saves the index
+that tells CascadeKV which file locations belong to each prompt prefix.
+After a restart, only entries in a valid checkpoint can be reused.
+
+- **Normal shutdown.** Stop vLLM first, then stop `ckv-meta` gracefully.
+  Keep the entire pool directory, including any calibration files. Reopen
+  the same pool with the same profile, model, namespace and hash seed.
+- **Unexpected shutdown.** The service checks `metadata/snapshot_A.dat`
+  and `metadata/snapshot_B.dat` and loads the newest valid index. Changes
+  since the last completed checkpoint may be lost. The two files protect
+  the index during updates. They contain no backup of the KV data.
+- **Different weights.** Use a separate pool and namespace. Keep the
+  model path, revision, hash seed, page size and cache dtype stable when
+  reopening a pool. Keep the prefill token limit fixed for MLA.
+
+See [the restart check](#4-stop-and-reopen-the-pool) to verify recovery.
+
+### Changing chunk size or TP
+
+Choose `storage_layout` in `io.json` **before creating a pool**. The
+default keeps existing pools compatible. To try a different format, use
+an empty directory and warm the cache again. Changing the setting alone
+cannot convert previously saved data.
+
+| `storage_layout` | Can change chunk size on restart | Can change TP on restart | `block_bytes` per rank |
+| --- | --- | --- | --- |
+| Omitted (v2) | No | No | As in the original profile |
+| `native-v3` | Yes | No | As in the original profile |
+| `qwen2.5-14b-v3` | Yes | 1 or 2 | 50331648 at TP=1, 25165824 at TP=2 |
+| `deepseek-v2-lite-v3` | Yes | 1 or 2 | 7962624 at both settings |
+
+The two model-specific formats are experimental. Use CUDA, BF16 weights
+and KV data, and `stage: full`. v3 keeps a `layout.v3` file alongside the
+data and snapshots. Leave it in place.
+
+1. Stop all vLLM processes, then stop `ckv-meta`. Keep `capacity`, the
+   model settings, hash seed, namespace and pool path unchanged.
+2. For a TP change, update `ranks`, `cores`, `block_bytes` and the vLLM
+   TP setting together. Use one I/O core per rank. Keep the snapshot
+   core separate. Never run two TP configurations on the same live pool.
+3. Recalibrate with the updated profile or omit `chunk_sizing` to use
+   automatic calibration. v3 prefers explicit measurements, then saved
+   measurements for the same TP, worker block size, probe CPU and queue
+   depth. Repeat offline calibration if the GPU or storage hardware changes.
+4. Start the metadata service and vLLM with the updated profile and
+   repeat the restart check above. Compare generated tokens with a cold
+   run on the target TP before relying on cross-TP reuse. BF16 results
+   can differ across parallelism settings.
+
+Qwen stores each 48 MiB block in global KV head order. At TP=2 each
+worker transfers four consecutive heads. The CUDA conversion uses two
+additional scratch buffers per GPU, each the size of one local block.
+DeepSeek stores one MLA block. Both ranks compute checksums after the
+GPU copy, and only rank 0 writes the data. If the checksums differ, the
+block is discarded. Each rank reads the saved block independently.

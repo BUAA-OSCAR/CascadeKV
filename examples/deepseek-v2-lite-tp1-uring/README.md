@@ -1,93 +1,155 @@
-# DeepSeek-V2-Lite-16B with CascadeKV and io_uring
+# Run DeepSeek-V2-Lite-16B with io_uring
 
-Run the Figure 8 vLLM benchmark with BF16 weights on one or two A100 GPUs.
-Both profiles use the full pipeline, asynchronous KV restore and zero
-parameter offload. The [launcher](run-vllm.sh) shares the
-[benchmark driver](../qwen2.5-14b-tp1-uring/benchmark.py) and bandwidth
-accounting with Qwen2.5-14B.
+Use this example to measure how quickly vLLM reuses cached prompt data
+from an SSD. It runs 30 prompts three times, generating 16 tokens per
+request. The BF16 model stays on the GPU. CascadeKV restores cached data
+asynchronously while vLLM can work on other requests.
 
-## Choose a profile
+## Before you start
 
-Follow the [CUDA io_uring build instructions](../../docs/io_uring.md#build).
-Use the AE vLLM 0.18.0 environment and run the commands from the repository
-root. Install `numactl` for CPU and memory binding during calibration.
+1. [Build and verify the io_uring backend](../../docs/io_uring.md#build).
+   Use the same Bash session from the repository root.
+2. Use vLLM 0.18.0 and install `numactl` for CPU and memory binding.
+3. Have a local copy of DeepSeek-V2-Lite-16B, including the weights,
+   tokenizer and `config.json`.
+4. Choose a writable directory on a dedicated SSD mount. The benchmark
+   removes its temporary cache on exit. A regular service keeps its cache
+   across restarts.
 
-| Setting | [TP=1](benchmark.json) | [TP=2](benchmark-tp2.json) |
+## 1. Choose one or two GPUs
+
+Tensor parallelism (TP) splits the model across GPUs. Each GPU has one
+worker, called a rank. The examples use one I/O CPU per rank and one
+additional CPU for the metadata service.
+
+| Setting | One GPU | Two GPUs |
 | --- | ---: | ---: |
-| Template GPU IDs | 0 | 6, 7 |
-| I/O CPUs | 48 | 48, 49 |
-| Snapshot CPU | 49 | 50 |
-| Prompt tokens | 32,768 | 100,000 |
-| Staging per rank | 22 GiB | 25 GiB |
-| Blocks per rank | 138,084 | 69,042 |
-| Disk per rank | ~1 TiB | ~512 GiB |
-| Read QD per rank | 32 | 32 |
+| Template | [benchmark.json](benchmark.json) | [benchmark-tp2.json](benchmark-tp2.json) |
+| Input tokens per request | 32,768 | 100,000 |
+| Host staging memory per rank | 22 GiB | 25 GiB |
+| SSD cache capacity per rank (`io.capacity`, blocks) | 138,084 | 69,042 |
+| Size of one 256-token KV block per rank | 7.59 MiB | 7.59 MiB |
+| Maximum outstanding I/Os per rank | 32 | 32 |
 
-For the compressed MLA cache, one 256-token block contains
-`256 × 27 layers × (512 + 64) × 2 bytes = 7,962,624 bytes` (7,776 KiB).
-Each rank stores the full latent and RoPE vector. Keep `io.block_bytes`
-unchanged at TP=2. The two-rank profile halves the block count per rank.
-To request the highest CUDA stream priority for MLA restores, set
-`io.mla_restore_high_priority` to `true` in the benchmark JSON. The default
-is `false`. The worker logs the actual priority of each restore stream
-when enabled. See [I/O scheduling](../../docs/io_uring.md#io-scheduling).
+`io.capacity` sets how many KV blocks each worker can store on SSD.
+The supplied profiles use about 1 TiB in total. Reduce `io.capacity` to
+fit a smaller SSD. This may cause more evictions and fewer cache hits.
 
-Leave `replicated_mla` unset. That option selects a different, SPDK-only
-storage scheme.
+Before starting, the launcher checks for enough free space to hold the
+configured cache plus a 4 GiB safety margin. It does not allocate a
+separate 4 GiB file or add those bytes to the cache.
+
+## 2. Copy and edit the template
 
 ```bash
 ex=examples/deepseek-v2-lite-tp1-uring
 export CKV_PREFIX="$PWD/build/uring/install"
 work=$(mktemp -d "$PWD/build/deepseek-XXXXXX")
-cp "$ex/benchmark.json" "$work/input.json"  # For TP=2 copy benchmark-tp2.json instead.
+profile=benchmark.json  # Use benchmark-tp2.json for two GPUs.
+cp "$ex/$profile" "$work/input.json"
 echo "$work/input.json"
+nvidia-smi topo -m
+numactl --hardware
 ```
 
-Edit this copy. The AE loader expects `deepseek-V2-Lite-16b/config.json`
-under `model_root`. Check capitalization. Select idle GPUs, I/O cores,
-a separate snapshot core and a scratch mount on the same NUMA node.
-If the mount root is read-only for your account, add a top-level
-`"scratch_subdir": "my-dir"` using an existing writable directory
-relative to `scratch_mount`. The launcher requires about 1 TiB of space
-plus 4 GiB of headroom and removes its temporary pool on normal exit.
+Edit the `input.json` file at the printed path.
 
-## Calibrate and run
+| Field | Example | Meaning |
+| --- | --- | --- |
+| `model_root` | `/models` | Parent directory of the model folder. The launcher looks for `deepseek-V2-Lite-16b` under this directory. |
+| `scratch_mount` | `/mnt/ssd` | SSD mount point. The launcher rejects `/`. |
+| `scratch_subdir` | `my-cache` | Existing writable directory relative to the mount. Omit this field if you can write directly to the mount root. |
 
-Use the first GPU and I/O CPU of the chosen profile. These example
-values match the TP=1 template. For the supplied TP=2 template change
-`CUDA_VISIBLE_DEVICES` to `6` for the calibration command only.
+### Choose GPU and CPU IDs
+
+Check GPU usage with `nvidia-smi`. Use the topology output from step 2
+to choose available CPUs on the same NUMA node as the GPUs, preferably
+near the SSD. The following examples use node 1. Adjust the IDs for
+your host.
+
+| JSON field | One GPU | Two GPUs | What it controls |
+| --- | --- | --- | --- |
+| `gpu` or `gpus` | `"gpu": 0` | `"gpus": [6, 7]` | GPUs that run inference. Use only the field for your template. |
+| `numa_node` | `1` | `1` | NUMA node for vLLM CPU and memory placement. |
+| `io.cores` | `[48]` | `[48, 49]` | One I/O CPU per GPU, in the same order. |
+| `io.snapshot_core` | `49` | `50` | Separate CPU for the metadata service to save the cache index. |
+
+In the two-GPU example, CPU 48 handles I/O for GPU 6 and CPU 49 handles
+I/O for GPU 7. CPU 50 handles snapshots. Leave other CPUs on that node
+available to vLLM. Edit `cores` and `snapshot_core` inside the `io` object.
+
+Preview the model path, worker settings and block size. This checks
+configuration consistency without starting inference or checking free space.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 numactl --physcpubind=48 --membind=1 \
+"$ex/run-vllm.sh" --config "$work/input.json" --dry-run
+```
+
+## 3. Choose the chunk size offline
+
+Run the calibration tool once to select the
+[chunk size](../../docs/io_uring.md#how-cascadekv-chooses-the-chunk-size)
+before the first launch. Reusing the output lets the service skip
+measurement at startup. Match these variables to the settings in step 2.
+For the two-GPU example, set `gpu=6` and keep `cpu=48` and `node=1`.
+
+```bash
+gpu=0    # First GPU in the selected profile
+cpu=48   # First I/O CPU in io.cores
+node=1   # NUMA node for the probe's host memory
+CUDA_VISIBLE_DEVICES="$gpu" numactl --physcpubind="$cpu" --membind="$node" \
   "$CKV_PREFIX/bin/ckv-calibrate" "$work/input.json" --gpu 0 --rounds 5 \
-  > "$work/calibrated.json" &&
-  "$ex/run-vllm.sh" --config "$work/calibrated.json" --dry-run
+  > "$work/calibrated.json"
 ```
 
-Check the resolved model, rank count, profile and block size. The preview
-does not check device availability or run inference. After a successful
-preview, use the same calibrated file for repeated runs.
+`CUDA_VISIBLE_DEVICES` exposes only the selected GPU, so the probe uses
+`--gpu 0` even when the physical GPU ID is 6. Check for `selected=` and a
+successful exit before continuing.
+
+## 4. Run the benchmark
 
 ```bash
-"$ex/run-vllm.sh" --config "$work/calibrated.json"
+"$ex/run-vllm.sh" --config "$work/calibrated.json" --output "$work/run-1"
 ```
 
-To use [automatic calibration](../../docs/io_uring.md#automatic-calibration-on-first-startup),
-pass `"$work/input.json"` instead. Each new temporary pool then incurs the
-calibration cost. Progress is recorded in `meta.log`.
+Reuse `calibrated.json` for later runs with the same configuration.
+Choose a new output directory each time. If you skip step 3, pass
+`"$work/input.json"` instead. Each benchmark run then calibrates at
+startup because it creates a new temporary pool.
 
-The launcher replays 30 prompts three times with 16 output tokens per
-request. See `summary.json` for latency, `bandwidth.json` for SSD and
-end-to-end GiB/s, and `engine.log` for worker details. By default these
-files are under `build/fig8-deepseek-tp1/run-*` or
-`build/fig8-deepseek-tp2/run-*`. Pass `--output` to choose a new directory.
+## 5. Read the results
 
-## Small persistent pool
+```bash
+cat "$work/run-1/summary.json"
+cat "$work/run-1/bandwidth.json"
+```
 
-For a separate TP=1 service, copy [io.json](io.json) and
-[connector.json](connector.json). They configure 135 blocks (one
-1,025.15625 MiB file) and 1 GiB of private staging. Edit the storage
-path and CPU IDs, calibrate the I/O profile, and set the connector's
-`io_config` and `metadata_socket` to the matching absolute paths.
-Follow the [persistent pool instructions](../../docs/io_uring.md#persistent-pools).
-Keep the DeepSeek namespace and pool separate from Qwen.
+Expect 90 completed requests. In `summary.json`, `prefill_ms` measures
+time from first scheduling to the first token. `ttft_ms` also includes
+time waiting in the queue.
+
+In `bandwidth.json`, check `read_bytes` first. For the same bytes,
+`ssd_gib_s` counts time with an SSD read in flight. `e2e_gib_s` also
+includes time spent transferring those reads to the GPU. Overlapping
+intervals count once. Both rates exclude idle time between restores.
+
+The command in step 4 saves results in `$work/run-1`. Check `meta.log` for
+calibration and startup, and `engine.log` for model loading, worker settings
+and errors.
+
+## Optional restart recovery test
+
+The benchmark ends at step 5. To check whether a saved prompt can be
+reused after a restart, run a separate one-GPU service with a persistent
+pool. Use [io.json](io.json) and [connector.json](connector.json) for
+DeepSeek-V2-Lite-16B. The benchmark's temporary pool has already been removed.
+
+1. Follow the [service walkthrough](../../docs/io_uring.md#persistent-pools)
+   with `ex=examples/deepseek-v2-lite-tp1-uring` and the matching model weights.
+2. On an empty pool, send the 513-token example request. Wait for
+   `CascadeKV snapshot blocks=2`. Stop vLLM first, then `ckv-meta`.
+3. Restart both services with the same configuration. Check for
+   `CascadeKV recovered 2 committed blocks` when vLLM connects.
+4. [Read the external cache hit counter](../../docs/io_uring.md#5-confirm-that-vllm-reused-the-saved-prefix),
+   repeat the same request and read the counter again. An increase
+   confirms that vLLM reused cached tokens after the restart.

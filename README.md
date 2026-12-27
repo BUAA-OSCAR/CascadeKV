@@ -175,7 +175,7 @@ curl -fsS http://127.0.0.1:8000/metrics | grep '^vllm:external_prefix_cache_hits
 - **Capacity.** Match `capacity` in both JSON files. The example reserves
   4 GiB of private host staging per rank. The default `staging_gib` is 50.
   Budget up to eight additional KVCache blocks per GPU for writeback
-  snapshots (192 MiB per GPU in the Qwen2.5-14B TP2 example).
+  snapshots (192 MiB per GPU in the Qwen2.5-14B TP=2 example).
 - **Long prefixes.** Each metadata message covers up to 1,024 blocks of
   256 tokens. Grouped restores, including async restores, must fit the
   request's private blocks in each rank's staging pool. Divide staging
@@ -211,9 +211,15 @@ and a fixed numeric `PYTHONHASHSEED`.
 
 ### Optional io_uring backend
 
-SPDK is the default. For CUDA file storage, see the [io_uring guide](docs/io_uring.md)
-with examples for [Qwen2.5-14B](examples/qwen2.5-14b-tp1-uring/README.md)
-and [DeepSeek-V2-Lite-16B](examples/deepseek-v2-lite-tp1-uring/README.md).
+To keep your SSD mounted and store the KV cache in files, use the
+`io_uring-backend` branch. Follow the [io_uring guide](docs/io_uring.md)
+to build in a separate directory, test file I/O without a model and start
+a small persistent service. You can skip the SPDK setup above for this path.
+
+For a one- or two-GPU benchmark, choose
+[Qwen2.5-14B](examples/qwen2.5-14b-tp1-uring/README.md) or
+[DeepSeek-V2-Lite-16B](examples/deepseek-v2-lite-tp1-uring/README.md).
+Both examples use a temporary cache and report latency and restore bandwidth.
 
 ### Development
 

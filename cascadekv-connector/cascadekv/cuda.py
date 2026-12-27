@@ -29,6 +29,11 @@ class DeviceAdapter:
         if tuple(order) != (2, 0, 1, 3, 4, 5) or kv_cache.shape[2] != 2:
             raise ValueError("Expected a FlashAttention NHD cross-layer pool")
         blocks, layers, _, page, heads, dim = kv_cache.shape
+        if self._portable and (
+            kv_cache.dtype != torch.bfloat16 or layers != 48
+            or heads * self._ranks != 8 or dim != 128
+        ):
+            raise ValueError("Expected consecutive BF16 Qwen KV heads")
         self._register(
             [kv_cache], layers, blocks, page, heads * dim * kv_cache.element_size()
         )
@@ -40,6 +45,10 @@ class DeviceAdapter:
         if any(t.shape != pools[0].shape or t.dtype != pools[0].dtype for t in pools):
             raise ValueError("MLA layers must have uniform shape and dtype")
         blocks, page, dim = pools[0].shape
+        if self._portable and (
+            pools[0].dtype != torch.bfloat16 or len(pools) != 27 or dim != 576
+        ):
+            raise ValueError("Expected BF16 DeepSeek-V2-Lite latent vectors")
         self._register(pools, len(pools), blocks, page, dim * pools[0].element_size())
 
     def _open_export(self, device, layers):

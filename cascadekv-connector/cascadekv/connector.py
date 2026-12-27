@@ -52,6 +52,32 @@ class CascadeKVConnector(DeviceAdapter, KVConnectorBase_V1):
         if seed is None or not seed.isdecimal() or int(seed) > 4294967295:
             raise ValueError("CascadeKV requires a fixed numeric PYTHONHASHSEED")
         model = vllm_config.model_config
+        # Only verified, canonical file formats can share a prefix across TP.
+        # The metadata join still checks the live rank count and chunk size.
+        self._portable = (
+            native.portable_layout(self._profile)
+            if hasattr(native, "portable_layout") else ""
+        )
+        if self._portable:
+            config = model.hf_text_config
+            if (native.DEVICE != "cuda" or self._ranks not in (1, 2)
+                    or self._options.get("stage", "full") != "full"
+                    or str(model.dtype) != "torch.bfloat16"
+                    or vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16")):
+                raise ValueError("Portable KV requires CUDA, full, BF16 and TP=1 or 2")
+            if self._portable == "qwen2.5-14b-v3":
+                valid = (not self._mla and config.model_type == "qwen2"
+                         and config.num_hidden_layers == 48
+                         and config.num_key_value_heads == 8
+                         and config.hidden_size == 5120
+                         and config.num_attention_heads == 40)
+            else:
+                valid = (self._mla and config.model_type == "deepseek_v2"
+                         and config.num_hidden_layers == 27
+                         and config.kv_lora_rank == 512
+                         and config.qk_rope_head_dim == 64)
+            if not valid:
+                raise ValueError("Model does not match portable storage_layout")
         layout = (
             namespace,
             seed,
@@ -59,7 +85,7 @@ class CascadeKVConnector(DeviceAdapter, KVConnectorBase_V1):
             model.revision,
             str(model.dtype),
             vllm_config.cache_config.cache_dtype,
-            self._ranks,
+            self._portable or self._ranks,
             self._mla,
             self._page,
             vllm_config.cache_config.prefix_caching_hash_algo,

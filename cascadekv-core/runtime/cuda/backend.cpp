@@ -2,6 +2,9 @@
 #include "backend.h"
 #include "cuda/cross_layer.h"
 #include "cuda/mla.h"
+#ifdef CKV_URING
+#include "cuda/head_layout.h"
+#endif
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -24,6 +27,20 @@ Queue* Layout::open(const Geometry& g, const uint64_t* stream_ids,
   const int cross_depth =
       g.async && (g.stage == Stage::Scheduler || g.stage == Stage::Full) ? 1
                                                                          : 4;
+#ifdef CKV_URING
+  if (global_heads) {
+    Transfer op{};
+    op.global_heads = true;
+    op.pool = reinterpret_cast<void*>(g.pools[0]);
+    op.page_tokens = g.page;
+    op.layers = g.layers;
+    op.width = g.width;
+    op.capacity = g.blocks;
+    op.device = g.device;
+    op.scratch_bytes = bytes;
+    return start_queue(op, g.device, kBatch, cross_depth, stream_ids, scratch_ids);
+  }
+#endif
   return mla ? cascadekv_mla_queue_create_pipelined(
                    g.pools.data(), g.layers, g.width,
                    int64_t(g.blocks) * g.page, g.device, 4, stream_ids,
@@ -35,6 +52,12 @@ Queue* Layout::open(const Geometry& g, const uint64_t* stream_ids,
 
 int Layout::save(const Geometry& g, const Op& op, const int64_t* map,
                  void* output, bool snapshot, Stream stream) const {
+#ifdef CKV_URING
+  if (global_heads) {
+    if (!snapshot) return cudaErrorInvalidValue;
+    return gather_heads(g.pools[0], map, g.page, g.width, output, stream);
+  }
+#endif
   if (snapshot)
     return GatherSnapshot(g.pools.data(), mla, g.layers, g.width, g.page,
                           op.pages.data(), output, stream);
@@ -62,6 +85,11 @@ int Layout::save(const Geometry& g, const Op& op, const int64_t* map,
 
 int Transfer::submit(TransferBlock* b, const TransferRange* ranges, int count,
                      Stream stream, void* scratch, Event* marks) const {
+#ifdef CKV_URING
+  if (global_heads)
+    return restore_heads(pool, b, ranges, count, page_tokens, width, capacity,
+                         device, stream, scratch);
+#endif
   if (pool) {
     // The pool already spans all layers. Reuse the page-major planner
     // and place one event after all the copies in this batch.

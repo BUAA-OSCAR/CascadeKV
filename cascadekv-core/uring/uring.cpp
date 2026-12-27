@@ -105,7 +105,9 @@ struct ckv_io {
     if (!mem.base || off > mem.size || len > mem.size - off ||
         off % stride != pos)
       return -EINVAL;
-    auto where = ckv::file::locate(id, stride);
+    if (write && cfg.single_mla() && rank != 0) return -EPERM;
+    auto where = ckv::file::locate(id, cfg.disk_bytes());
+    if (cfg.global_heads()) where.offset += rank * stride;
     auto* q = free.back();
     free.pop_back();
     *q = {++sequence, where.offset + pos, len,   0, pool.files[where.file],
@@ -234,7 +236,8 @@ extern "C" int ckv_get_layout(ckv_io_t* c, ckv_layout* out) {
           c->cfg.read_qd,
           c->stride,
           c->cfg.kbudget_bytes,
-          c->cfg.mla_restore_high_priority};
+          c->cfg.mla_restore_high_priority,
+          c->cfg.global_heads(), c->cfg.single_mla()};
   return 0;
 }
 extern "C" int ckv_alloc(ckv_io_t* c, uint64_t n, void** base,

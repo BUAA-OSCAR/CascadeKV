@@ -49,14 +49,15 @@ std::string probe(const Profile& cfg) {
   return cfg.validate_probe(output);
 }
 
-void publish_calibration(int root, const std::string& record) {
-  constexpr auto tmp = "calibration.json.tmp";
+void publish_calibration(int root, const std::string& name, const std::string& record) {
+  auto temp = name + ".tmp";
+  const char* tmp = temp.c_str();
   Fd fd(openat(root, tmp, O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY | O_CLOEXEC,
                0600), "create calibration");
   auto n = TEMP_FAILURE_RETRY(write(fd, record.data(), record.size()));
   if (n != ssize_t(record.size())) throw std::runtime_error("short calibration write");
   check(fdatasync(fd), "sync calibration");
-  check(renameat(root, tmp, root, "calibration.json"), "publish calibration");
+  check(renameat(root, tmp, root, name.c_str()), "publish calibration");
   check(fsync(root), "sync calibration directory");
 }
 
@@ -68,6 +69,36 @@ int directory(const std::string& path, bool create) {
   } else if (create && errno != EEXIST)
     check(-1, path);
   return open(path.c_str(), O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+}
+
+// Reject a v2/v3 mix-up before a probe can publish a record to an old pool.
+// The snapshot still validates the model fingerprint independently.
+void check_format(int root, const Profile& cfg, bool fresh) {
+  constexpr char name[] = "layout.v3";
+  bool v3 = cfg.format != Profile::Format::V2;
+  if (fresh && !v3) return;
+  int flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+  Fd fd;
+  fd.fd = openat(root, name, flags | (fresh ? O_EXCL | O_CREAT | O_WRONLY : O_RDONLY), 0600);
+  if (!v3 && fd.fd < 0 && errno == ENOENT) return;
+  if (!v3 || fd.fd < 0)
+    throw std::runtime_error("incompatible pool format: check storage_layout");
+  auto id = cfg.storage_identity();
+  if (fresh) {
+    if (TEMP_FAILURE_RETRY(write(fd, id.data(), id.size())) != ssize_t(id.size()))
+      throw std::runtime_error("cannot write layout.v3");
+    check(fdatasync(fd), "sync layout.v3");
+    check(fsync(root), "sync layout directory");
+    return;
+  }
+  struct stat st{};
+  check(fstat(fd, &st), "stat layout.v3");
+  std::string saved(id.size(), '\0');
+  if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
+      st.st_size != off_t(id.size()) ||
+      TEMP_FAILURE_RETRY(read(fd, saved.data(), saved.size())) != st.st_size ||
+      saved != id)
+    throw std::runtime_error("incompatible storage_layout or geometry");
 }
 
 void allocate(int fd, uint64_t bytes) {
@@ -107,10 +138,11 @@ Pool::Pool(const Profile& cfg, const std::string& name, bool owner)
   if (owner) {
     check(flock(root, LOCK_EX | LOCK_NB), "pool already open");
     fresh = std::filesystem::is_empty(cfg.storage_path);
-    // Existing layouts must never be changed by a missing calibration file.
-    if (fresh && !cfg.calibration_input.empty()) {
+    if (!fresh) check_format(root, cfg, false);
+    // Only v3 allows recalibration on a previously initialized pool.
+    if ((fresh || cfg.format != Profile::Format::V2) && !cfg.calibration_input.empty()) {
       std::fprintf(stderr,
-          "CascadeKV: new pool without offline measurements. Starting automatic "
+          "CascadeKV: no matching offline measurements. Starting automatic "
           "calibration on CPU %d, visible GPU 0 (256 MiB temporary file).\n"
           "CascadeKV: startup waits for calibration. To skip it next time, "
           "prepare a profile offline with ckv-calibrate io.json > io.calibrated.json\n",
@@ -119,10 +151,11 @@ Pool::Pool(const Profile& cfg, const std::string& name, bool owner)
       calibration = probe(cfg);
       const auto elapsed = std::chrono::steady_clock::now() - start;
       std::fprintf(stderr, "CascadeKV: automatic calibration completed in %.3f s, "
-                           "saving calibration.json for reuse.\n",
+                           "saving calibration for reuse.\n",
                    std::chrono::duration<double>(elapsed).count());
     }
   }
+  if (fresh || !owner) check_format(root, cfg, fresh);
   auto path = cfg.storage_path + "/data";
   data.fd = directory(path, fresh);
   check(data, path);
@@ -134,7 +167,7 @@ Pool::Pool(const Profile& cfg, const std::string& name, bool owner)
   if (owner)
     check(flock(data, LOCK_EX | LOCK_NB), "pool still has live workers");
   if (!owner) check(flock(data, LOCK_SH | LOCK_NB), "pool is being recovered");
-  const auto stride = cfg.slot_bytes();
+  const auto stride = cfg.disk_bytes();
   const auto per_file = blocks_per_blob(stride);
   auto remaining = cfg.extent_count();
   for (uint64_t i = 0; remaining; ++i) {
@@ -151,7 +184,7 @@ Pool::Pool(const Profile& cfg, const std::string& name, bool owner)
     remaining -= blocks;
   }
   if (fresh) check(fsync(data), "sync blob directory");
-  if (!calibration.empty()) publish_calibration(root, calibration);
+  if (!calibration.empty()) publish_calibration(root, cfg.calibration_name(), calibration);
   // Probe DIO on hosts with older statx headers. Metadata and workers
   // use the same 4 KiB address and offset alignment.
   if (owner) {

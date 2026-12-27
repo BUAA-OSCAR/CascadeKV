@@ -42,9 +42,9 @@ struct FileDevice final : SnapshotDevice {
   std::vector<uint64_t> durable;
   FileDevice(const Profile& cfg, const std::string& name)
       : pool(cfg, name, true),
-        stride(cfg.slot_bytes()),
+        stride(cfg.disk_bytes()),
         count(cfg.extent_count()),
-        bank_bytes(Snapshot::bank_size(cfg.capacity, cfg.shards())) {
+        bank_bytes(Snapshot::bank_size(cfg.capacity, cfg.disk_shards())) {
     if (pool.fresh)
       check(mkdirat(pool.root, "metadata", 0700), "mkdir metadata");
     meta.fd =
