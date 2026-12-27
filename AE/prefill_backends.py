@@ -158,7 +158,9 @@ def lmcache(root, model, backend, env, cache):
         config["lookup_server_worker_ids"] = [0, 1]
     write(root / "lmcache.yaml", config)
     env.update(
-        LMCACHE_CONFIG_FILE=str(root / "lmcache.yaml"), LMCACHE_USE_EXPERIMENTAL="True"
+        LMCACHE_CONFIG_FILE=str(root / "lmcache.yaml"),
+        LMCACHE_USE_EXPERIMENTAL="True",
+        LMCACHE_TRACK_USAGE="false",
     )
     return dict(kv_connector="LMCacheConnectorV1", kv_role="kv_both")
 

@@ -8,8 +8,8 @@ Run the experiments from the repository root. Install the
 | [1](Figure1/) | Single-request replay and SPDK reference | Bandwidth per transfer stage (GiB/s) |
 | [2](Figure2/) | ShareGPT replay with LMCache Disk | RAID read and write time series (GB/s) |
 | [7](Figure7-8/) | Prefill latency | Mean prefill and TTFT (ms), prefill reduction (%) |
-| [8](Figure7-8/README.md#figure-8-bandwidth) | KVCache loading | SSD read and end-to-end bandwidth (GiB/s) |
-| [9](Figure9/) | CascadeKV ablation | Mean prefill and TTFT (ms), prefill reduction by stage (%) |
+| [8](Figure7-8/README.md#figure-8-bandwidth) | KVCache loading | SSD read and end-to-end bandwidth (GiB/s), mean TPOT (ms/token) |
+| [9](Figure9/) | CascadeKV ablation | Mean prefill and TTFT (ms), TPOT (ms/token), prefill reduction by stage (%) |
 | [10](Figure10/) | Single-block SPDK and CUDA pipeline | Latency and speedup by chunk size |
 | [11](Figure11/) | Continuous eviction under a paced writer | Bandwidth and paired loss by concurrency |
 
@@ -78,8 +78,8 @@ nonstandard CUDA installation.
 
 ## Figures 7–9
 
-Figures 7–9 cover only ShareGPT and the vLLM benchmark.
-The Coding Agent trace used in the paper is private.
+The public scripts for Figures 7–9 cover only ShareGPT and the vLLM benchmark.
+The Coding Agent trace used in the paper is private and cannot be released.
 
 Install the connector with `python -m pip install '.[vllm]'` and follow the
 [baseline instructions](patches/). Check that `ckv-meta` is on `PATH`.
@@ -88,7 +88,9 @@ to the two worker cores and `AE_SNAPSHOT_CORE` to the third. If omitted,
 the service core defaults to the core after the highest set bit in the mask.
 The driver reserves the same three cores across backends. Figures 7–9 use
 synchronous KVCache restore and synchronous vLLM scheduling for every case.
-Full still overlaps SSD reads with GPU copies within each restore.
+[Figure 9](Figure9/) enables features cumulatively across `base`, `cc`,
+`cc_scheduler` and `full`. Only `full` overlaps chunked SSD reads with GPU
+copies within each restore.
 
 Figures 7–9 use 25 GiB of private staging per rank. For TP2, reserve
 56 GiB of 2 MiB hugepages on the selected NUMA node to leave space for

@@ -41,6 +41,18 @@ class Bandwidth(unittest.TestCase):
         for _, start, end, copy, done in samples:
             self.assertTrue(0 < start < end <= copy < done)
 
+    def test_single_rank_and_missing_rank(self):
+        engine = self.root / "engine.json"
+        engine.write_text('{"tensor_parallel_size": 1}')
+        self.emit("rank-0", (100, 10, 20, 30, 40), (40, 50, 60, 60, 70))
+        [row] = bw.measure(self.root, "cascadekv", "vllm")
+        self.assertEqual(row["read_bytes"], 140)
+        self.assertEqual(row["ssd_active_s"], 20e-9)
+        self.assertEqual(row["either_active_s"], 40e-9)
+        engine.write_text('{"tensor_parallel_size": 2}')
+        with self.assertRaises(FileNotFoundError):
+            bw.measure(self.root, "cascadekv", "vllm")
+
     def test_two_ranks_and_shared_fence(self):
         self.emit("rank-0", (100, 10, 30, 50, 70), (100, 15, 20, 50, 70))
         self.emit("rank-1", (100, 20, 40, 45, 60), (100, 55, 65, 80, 90))
@@ -153,12 +165,14 @@ class Bandwidth(unittest.TestCase):
             (-70, 90, 160, 150, 160),
         )
         (self.root / "gds/replay_ns.json").write_text("55")
-        rows = bw.measure(self.root / "gds", "gds", "sharegpt")
+        tpot = {"all": 12, "fill": 10, "replay": 20}
+        rows = bw.measure(self.root / "gds", "gds", "sharegpt", tpot_ms=tpot)
+        self.assertEqual([r["tpot_ms"] for r in rows], [12, 10, 20])
         self.assertEqual([r["read_bytes"] for r in rows], [80, 10, 70])
         bw.report(self.root, ["gds"], "sharegpt")
         with (self.root / "bandwidth.csv").open() as f:
             self.assertEqual(
-                [r["phase"] for r in csv.DictReader(f)], ["all", "fill", "replay"]
+                {r["phase"]: float(r["tpot_ms"]) for r in csv.DictReader(f)}, tpot
             )
 
     def test_mooncake_excludes_rpc_gap(self):

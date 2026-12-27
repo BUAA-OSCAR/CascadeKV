@@ -1,6 +1,8 @@
 # Figure 9 · Prefill latency by stage
 
-Use the [same environment and inputs](../Figure7-8/).
+Use the [same environment and inputs](../Figure7-8/). The public scripts
+support only ShareGPT and the vLLM benchmark. The Coding Agent trace is
+private and cannot be released.
 Verify [the four SSD addresses](../bdev.json). Each stage starts its own
 `ckv-meta` and recreates the scratch pool.
 
@@ -19,13 +21,16 @@ All four stages use synchronous KVCache restores and synchronous vLLM
 scheduling. Each rank uses 25 GiB of private staging. Use a new `OUT`
 for this experiment.
 
-| Stage | Change from the previous stage |
+| Stage | Cumulative changes |
 | --- | --- |
 | `base` | Serial reads and writes. Each request waits for all blocks on the CPU before GPU copies. |
-| `cc` | Overlap requests while keeping one outstanding read per request. |
-| `cc_scheduler` | Prioritize reads, batch writes and take GPU snapshots. Reuse committed blocks in staging until a writer needs the space. |
-| `full` | Group reads by scheduling step and pipeline chunked SSD reads with GPU copies at QD 4 per rank. |
+| `cc` | Allow concurrent requests. Each request still reads one block at a time. |
+| `cc_scheduler` | Keep cross-request concurrency and add the read-biased I/O scheduler, batched writeback and GPU snapshots. |
+| `full` | Pipeline chunked SSD reads with GPU copies at QD 4 per rank. |
 
-`$OUT/9/<model>/<workload>/prefill.csv` reports mean prefill latency and
-engine TTFT in ms. Positive percentages indicate lower prefill latency
-relative to Base or the preceding stage.
+After batched writeback, `cc_scheduler` and `full` keep committed blocks in
+host staging until a writer needs the space.
+
+`$OUT/9/<model>/<workload>/prefill.csv` reports mean prefill latency
+and engine TTFT in ms, plus mean TPOT in ms/token. Positive percentages
+indicate lower prefill latency relative to `base` or the preceding stage.

@@ -2,7 +2,7 @@
 #include "ckv/io.h"
 #include "ckv/profile.h"
 
-#include <cuda_runtime_api.h>
+#include "../cuda_probe.h"
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
@@ -18,48 +18,20 @@ double seconds(Clock::time_point start) {
   return std::chrono::duration<double>(Clock::now() - start).count();
 }
 
-void check(cudaError_t rc) {
-  if (rc != cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
-}
-
-// Only ckv-meta calls this, before publishing the socket. Release its CUDA
-// context before the inference workers size their GPU allocations.
-void measure_h2d(Profile& p) {
-  constexpr size_t bytes = 4 * MiB;
-  void *host, *gpu;
-  check(cudaSetDevice(0));
-  check(cudaMallocHost(&host, bytes));
-  std::memset(host, 0x69, bytes);
-  check(cudaMalloc(&gpu, bytes));
-  cudaStream_t stream;
-  check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-  auto copy = [&] {
-    check(cudaMemcpyAsync(gpu, host, bytes, cudaMemcpyHostToDevice, stream));
-  };
-  copy();
-  check(cudaStreamSynchronize(stream));
-  constexpr int rounds = 7, copies = 16;
-  double transfer = 0, submission = 0;
-  for (int r = 0; r < rounds; ++r) {
-    auto start = Clock::now();
-    for (int i = 0; i < copies; ++i) copy();
-    submission += seconds(start);
-    check(cudaStreamSynchronize(stream));
-    transfer += seconds(start);
-  }
-  p.h2d_gib_s = double(bytes * rounds * copies) / GiB / transfer;
-  p.control_us = submission * 1e6 / (rounds * copies);
-  check(cudaStreamDestroy(stream));
-  check(cudaFree(gpu));
-  check(cudaFreeHost(host));
-  check(cudaDeviceReset());
-}
 }  // namespace
 
 void calibrate(Profile& p, ckv_io_t* io) {
   if (!p.recreate_blobstore)
     throw std::runtime_error("calibration needs a fresh pool");
-  measure_h2d(p);
+  {
+    CudaProbe gpu;
+    gpu.init(0);
+    auto result = gpu.measure();
+    p.sizing.h2d_gib_s = result.first;
+    p.sizing.control_us = result.second;
+  }
+  // Release the metadata service's context before vLLM sizes its allocations.
+  CudaProbe::check(cudaDeviceReset());
   // Use the same striped queues and thick KVCache blobs as normal reads.
   // No metadata blob or user-selected LBA range is used for scratch data.
   const uint64_t width = p.devices.size() * stripe;
@@ -146,15 +118,15 @@ void calibrate(Profile& p, ckv_io_t* io) {
                  "CascadeKV scan bytes=%" PRIu64 " qd=%u mean=%.3f GiB/s\n",
                  width << i, p.read_qd, points[i]);
   auto window = sequential_window(points, 0.95);
-  p.ssd_gib_s = window.peak;
-  p.seq_kib = (stripe / 1024) << window.first;
-  p.seq_max_kib = (stripe / 1024) << window.last;
+  p.sizing.ssd_gib_s = window.peak;
+  p.sizing.dseq_kib = (stripe / 1024) << window.first;
+  p.sizing.dseq_max_kib = (stripe / 1024) << window.last;
   double control = 0;
   for (int i = 0; i < rounds; ++i)
     scan(std::min(limit, std::max(width, MiB)), &control);
-  p.control_us += control / rounds;
+  p.sizing.control_us += control / rounds;
   if (ckv_free(io, region))
     throw std::runtime_error("cannot free calibration staging");
-  p.save_calibration();
+  save_calibration(p);
 }
 }  // namespace ckv

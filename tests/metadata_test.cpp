@@ -450,7 +450,7 @@ int main(int argc, char** argv) try {
   reject([&] { select_chunk_size(48u << 20, inputs); });
   Profile p{};
   p.block_bytes = 24u << 20;
-  p.devices.resize(4);
+  p.sizing.ssd_count = 4;
   for (unsigned qd = 1; qd <= 256; ++qd) {
     p.read_qd = qd;
     auto limit = p.calibration_limit();
@@ -460,25 +460,25 @@ int main(int argc, char** argv) try {
     REQUIRE(p.chunk_bytes() == 4u << 20);
   }
   p.read_qd = 4;
-  p.control_us = 80;
+  p.sizing.control_us = 80;
   REQUIRE(p.chunk_bytes() == 8u << 20);
-  p.devices.resize(1);
+  p.sizing.ssd_count = 1;
   p.block_bytes = 48u << 20;
-  p.control_us = 0.5;
+  p.sizing.control_us = 0.5;
   REQUIRE(p.chunk_bytes() == 1u << 20);  // Target exactly at the 1 MiB floor.
-  p.control_us = 1;  // D* is about 1.09 MiB, closer to 1 MiB than 2 MiB.
+  p.sizing.control_us = 1;  // D* is about 1.09 MiB, closer to 1 MiB than 2 MiB.
   REQUIRE(p.chunk_bytes() == 2u << 20);
-  p.seq_kib = 128;
-  p.seq_max_kib = 2048;
+  p.sizing.dseq_kib = 128;
+  p.sizing.dseq_max_kib = 2048;
   REQUIRE(p.chunk_bytes() == 2u << 20);
-  p.seq_max_kib = 512;
+  p.sizing.dseq_max_kib = 512;
   REQUIRE(p.chunk_bytes() == 512u << 10);
-  p.seq_kib = 1024;
-  p.seq_max_kib = 0;
+  p.sizing.dseq_kib = 1024;
+  p.sizing.dseq_max_kib = 0;
   p.block_bytes = 7776u << 10;
   REQUIRE(p.calibration_limit() == p.block_bytes);
   REQUIRE(p.chunk_bytes() == 1u << 20);
-  p.seq_kib = 16384;
+  p.sizing.dseq_kib = 16384;
   REQUIRE(p.chunk_bytes() == p.block_bytes);
 
   load("4");
@@ -491,9 +491,9 @@ int main(int argc, char** argv) try {
   reject([&] { Profile::load(profile.c_str()); });
   auto fresh = Profile::load(profile.c_str(), true);
   REQUIRE(!fresh.calibration_file.empty());
-  fresh.seq_kib = 128;
-  fresh.seq_max_kib = 512;
-  fresh.save_calibration();
+  fresh.sizing.dseq_kib = 128;
+  fresh.sizing.dseq_max_kib = 512;
+  save_calibration(fresh);
   auto cached = Profile::load(profile.c_str());
   REQUIRE(cached.calibration_file.empty());
   REQUIRE(cached.chunk_bytes() == 512u << 10);

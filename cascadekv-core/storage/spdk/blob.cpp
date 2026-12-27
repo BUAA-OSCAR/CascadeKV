@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "blob.h"
-#include "snapshot.h"
+#include "ckv/snapshot.h"
 #include <spdk/blob.h>
 #include <spdk/thread.h>
 #include <spdk/env.h>
@@ -22,7 +22,7 @@ constexpr uint64_t page = 4096;
 constexpr size_t buffer_bytes = 1u << 20;
 constexpr size_t batch = 32;
 uint64_t index_size(const Profile& p) {
-  return Snapshot::reserved(p.capacity, p.shards());
+  return Snapshot::reserved(p.capacity, p.shards(), stripe);
 }
 uint64_t index_clusters(const Profile& p) {
   return (index_size(p) + p.block_bytes - 1) / p.block_bytes;

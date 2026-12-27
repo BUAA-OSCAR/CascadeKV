@@ -78,7 +78,8 @@ int cascadekv_lane_finish(Lane* l, Request* r, Row* rows, FenceTiming* timing,
                           Profile* profiles, Summary* total, int cancel);
 void cascadekv_lane_kick(Lane* l);
 int cascadekv_lane_busy(Lane* l);
-int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle);
+int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle,
+                         WritePressure pressure = WritePressure::Normal);
 Queue* cascadekv_mla_queue_create_pipelined(const uint64_t* ptrs,
                                             int64_t layers, int64_t width,
                                             int64_t capacity, int device,

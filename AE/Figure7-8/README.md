@@ -15,7 +15,8 @@ Choose one model (`qwen2.5`, `deepseek` or `qwen3`) and one workload per run.
   [ShareGPT Vicuna](https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered).
 - `vllm` generates the vLLM benchmark prompts locally.
 
-The Coding Agent trace is private and is excluded from the public experiments.
+The public scripts cover only these two workloads. The Coding Agent trace
+is private and cannot be released.
 
 ```bash
 export MODEL_ROOT=/path/to/models
@@ -70,7 +71,12 @@ first token), engine TTFT (queue entry to first token) and prefill reduction
 
 ### Figure 8 bandwidth
 
-`bandwidth.csv` reports two metrics in GiB/s.
+`bandwidth.csv` reports two bandwidth metrics in GiB/s and mean TPOT in
+ms/token for each phase. For each request, `tpot_ms` is the engine time
+from the first to the last output token divided by 15 for a 16-token
+completion. Each request contributes equally, including cache misses.
+`requests.json` stores per-request values and `prefill.csv` includes the
+overall mean. Older runs without decode timings leave TPOT blank.
 
 - **SSD read bandwidth** measures KVCache throughput from SSDs to CPU memory
   while at least one SSD read is outstanding. GDS reads directly into GPU memory.

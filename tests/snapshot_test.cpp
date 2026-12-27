@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "snapshot.h"
+#include "ckv/snapshot.h"
 
 #include <cstring>
 #include <stdexcept>
@@ -30,7 +30,8 @@ struct Disk : SnapshotDevice {
     check(id > (1ull << 32));
     return id - (1ull << 32);
   }
-  std::vector<char> data = std::vector<char>(Snapshot::reserved(capacity, 2));
+  std::vector<char> data =
+      std::vector<char>(Snapshot::reserved(capacity, 2, stripe));
   int fail = -1;
   void transfer(bool write, uint64_t offset, void* p, size_t n) override {
     check(offset % 4096 == 0 && n % 4096 == 0 && offset + n <= data.size());

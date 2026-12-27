@@ -17,6 +17,10 @@ struct ckv_layout {
   uint64_t write_bytes = 0;
   uint32_t read_qd = 0;
 };
+// Logical writeback policy. The storage owner may reserve device queue
+// entries for delayed writes without inspecting Runtime state.
+enum class WritePressure { Normal, Aged, HighWater, Drain };
+
 struct ckv_result {
   uint64_t request_id;
   int status;
@@ -39,5 +43,6 @@ int ckv_read(ckv_io_t*, uintptr_t block, uint64_t region, uint64_t offset,
              uint64_t pos, uint64_t bytes, uint64_t* id);
 int ckv_write(ckv_io_t*, uintptr_t block, uint64_t region, uint64_t offset,
               uint64_t pos, uint64_t bytes, uint64_t* id);
-int ckv_poll(ckv_io_t*, ckv_result*, uint32_t limit);
+int ckv_poll(ckv_io_t*, ckv_result*, uint32_t limit,
+             WritePressure pressure = WritePressure::Normal);
 }

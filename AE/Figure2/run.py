@@ -62,6 +62,7 @@ def measure(args):
             VLLM_NO_USAGE_STATS="1",
             VLLM_ALLOW_LONG_MAX_MODEL_LEN="1",
             LMCACHE_USE_EXPERIMENTAL="True",
+            LMCACHE_TRACK_USAGE="false",
             LMCACHE_CONFIG_FILE=str(profile / "lmcache.yaml"),
         )
         write(

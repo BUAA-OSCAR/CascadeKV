@@ -72,7 +72,8 @@ extern "C" int ckv_read(ckv_io_t* c, uintptr_t block_id, uint64_t ref,
   return 0;
 }
 
-extern "C" int ckv_poll(ckv_io_t* c, ckv_result* out, uint32_t limit) {
+extern "C" int ckv_poll(ckv_io_t* c, ckv_result* out, uint32_t limit,
+                        WritePressure) {
   uint32_t n = 0;
   while (!c->pending.empty() && n < limit) {
     if (c->mla && c->pending.size() == 1 && !tail_seen) break;

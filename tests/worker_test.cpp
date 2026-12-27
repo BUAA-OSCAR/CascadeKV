@@ -161,7 +161,8 @@ extern "C" int ckv_read(ckv_io_t* c, uintptr_t handle, uint64_t ref,
   ++reads;
   return rc;
 }
-extern "C" int ckv_poll(ckv_io_t* c, ckv_result* out, uint32_t limit) {
+extern "C" int ckv_poll(ckv_io_t* c, ckv_result* out, uint32_t limit,
+                        WritePressure) {
   uint32_t n = 0;
   while (n < limit && !c->completions.empty()) {
     if (hold_read && c->completions.back().request_id == c->held) break;

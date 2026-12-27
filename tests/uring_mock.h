@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: Apache-2.0
+// Host-only CUDA shim for testing real file I/O without an accelerator.
+#pragma once
+#include "fake_cuda.h"
+#include <cstdlib>
+extern "C" cudaError_t cudaEventQuery(cudaEvent_t) {
+  return cudaSuccess;
+}
+extern "C" cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t,
+                                           unsigned) {
+  return cudaSuccess;
+}
+extern "C" cudaError_t cudaMalloc(void** out, size_t bytes) {
+  *out = std::malloc(bytes);
+  return *out ? cudaSuccess : cudaErrorMemoryAllocation;
+}
+extern "C" cudaError_t cudaFree(void* p) {
+  std::free(p);
+  return cudaSuccess;
+}
+int GatherSnapshot(const uint64_t* pools, bool mla, int layers, int width,
+                   int page, const uint32_t* pages, void* output,
+                   cudaStream_t) {
+  if (mla) return cudaErrorInvalidValue;
+  size_t stride = page * layers * 2 * width;
+  for (int i = 0; i < 256 / page; i++)
+    std::memcpy(static_cast<char*>(output) + i * stride,
+                reinterpret_cast<const char*>(pools[0]) + pages[i] * stride,
+                stride);
+  return cudaSuccess;
+}
+extern "C" cudaError_t cudaHostRegister(void*, size_t, unsigned) {
+  return cudaSuccess;
+}
+extern "C" cudaError_t cudaHostUnregister(void*) {
+  return cudaSuccess;
+}
+extern "C" cudaError_t cudaStreamCreateWithFlags(cudaStream_t* s, unsigned) {
+  *s = reinterpret_cast<cudaStream_t>(s);
+  return cudaSuccess;
+}
+extern "C" cudaError_t cudaStreamDestroy(cudaStream_t) {
+  return cudaSuccess;
+}
+extern "C" cudaError_t cudaStreamSynchronize(cudaStream_t) {
+  return cudaSuccess;
+}
+extern "C" cudaError_t cudaMemcpyBatchAsync(void* const* dsts,
+                                            const void* const* srcs,
+                                            const size_t* sizes, size_t count,
+                                            cudaMemcpyAttributes*, size_t*,
+                                            size_t, cudaStream_t) {
+  for (size_t i = 0; i < count; ++i) std::memcpy(dsts[i], srcs[i], sizes[i]);
+  return cudaSuccess;
+}

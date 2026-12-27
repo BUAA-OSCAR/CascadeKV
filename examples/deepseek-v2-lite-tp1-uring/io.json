@@ -1,0 +1,12 @@
+{
+  "backend": "io_uring",
+  "storage_path": "/absolute/path/to/deepseek-v2-lite-tp1-uring",
+  "ranks": 1,
+  "cores": [0],
+  "snapshot_core": 1,
+  "capacity": 135,
+  "block_bytes": 7962624,
+  "read_qd": 32,
+  "read_priority": true,
+  "snapshot_interval_ms": 5000
+}

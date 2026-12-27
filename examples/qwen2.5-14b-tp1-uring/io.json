@@ -1,0 +1,12 @@
+{
+  "backend": "io_uring",
+  "storage_path": "/absolute/path/to/qwen2.5-14b-tp1-uring",
+  "ranks": 1,
+  "cores": [0],
+  "snapshot_core": 1,
+  "capacity": 28,
+  "block_bytes": 50331648,
+  "read_qd": 32,
+  "read_priority": true,
+  "snapshot_interval_ms": 5000
+}

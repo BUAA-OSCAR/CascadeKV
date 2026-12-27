@@ -15,17 +15,21 @@ struct IndexRow {
   std::vector<uint64_t> extents;
 };
 
-// Relative offsets in the Blobstore super blob. A completed
-// write must be durable before the caller can issue the next one.
+// A completed transfer must be durable before the next write.
 struct SnapshotDevice {
   virtual ~SnapshotDevice() = default;
-  // Durable images store real blob IDs. Dense handles only live for one boot.
+  // After a durable save, leave only safe-to-reuse slots in the batch.
+  // Return true if another checkpoint is needed to release older references.
+  virtual bool retire(std::vector<uint32_t>&) { return false; }
+  virtual void start_checkpoint() {}
+  uint32_t retire_threshold = 0;
+  // Dense handles only live for one boot.
   virtual uint64_t persistent_id(uint64_t ref) const = 0;
   virtual uint64_t runtime_id(uint64_t id) const = 0;
   virtual void transfer(bool write, uint64_t offset, void* data,
                         size_t bytes) = 0;
 };
-std::unique_ptr<SnapshotDevice> open_snapshot_device(const Profile& profile,
+std::unique_ptr<SnapshotDevice> open_snapshot_device(Profile& profile,
                                                      const std::string& pool);
 
 class Snapshot {
@@ -37,10 +41,11 @@ class Snapshot {
             page) *
            page;
   }
-  static constexpr uint64_t reserved(uint32_t capacity, uint32_t shards) {
-    return ((2 * page + 2 * bank_size(capacity, shards) + stripe - 1) /
-            stripe) *
-           stripe;
+  static constexpr uint64_t reserved(uint32_t capacity, uint32_t shards,
+                                     uint64_t alignment) {
+    return ((2 * page + 2 * bank_size(capacity, shards) + alignment - 1) /
+            alignment) *
+           alignment;
   }
   Snapshot(SnapshotDevice& device, uint32_t capacity, uint32_t shards,
            std::string identity);

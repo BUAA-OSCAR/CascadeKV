@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Single writer for a node-local pool. KVCache transfers stay in workers.
 #include "wire.h"
-#include "snapshot.h"
+#include "ckv/snapshot.h"
 #include "ckv/flight.h"
 #include "ckv/profile.h"
 #include "ckv/slots.h"
@@ -186,12 +186,15 @@ class Directory {
     if (!covered[id]) return false;
     covered[id] = false;
     held.push_back(id);
+    if (held.size() == device->retire_threshold) wake.notify_one();
     dirty = true;
     return true;
   }
   void checkpoint_loop() {
     using namespace std::chrono;
     try {
+      device->start_checkpoint();
+      bool follow_up = false;
       const auto period = milliseconds(cfg.snapshot_interval_ms);
       auto next = steady_clock::now() + period;
       std::vector<IndexRow> rows;
@@ -199,12 +202,15 @@ class Directory {
         // Concurrent RPCs can update read pins, lease state and the LRU.
         // Only this thread touches checkpoint bookkeeping in shared mode.
         std::shared_lock lock(pool.mutex);
-        wake.wait_until(lock, next, [&] { return closing; });
-        if (closing && !dirty) return;
+        wake.wait_until(lock, next, [&] {
+          return closing || follow_up ||
+                 (device->retire_threshold &&
+                  held.size() >= device->retire_threshold);
+        });
+        if (closing && !dirty && !follow_up) return;
         auto start = steady_clock::now();
-        next += period;
-        if (next <= start) next = start + period;
-        if (!dirty) continue;
+        next = start + period;
+        if (!dirty && !follow_up) continue;
         // Traverse contiguous slots and reuse the previous copy's key storage.
         rows.resize(keys.size());
         size_t n = 0;
@@ -226,6 +232,7 @@ class Directory {
         lock.unlock();
         auto copied = steady_clock::now();
         snapshot->save(rows);
+        follow_up = device->retire(retiring);
         auto end = steady_clock::now();
         std::fprintf(stderr,
                      "CascadeKV snapshot blocks=%zu retired=%zu capture_us=%ld "
@@ -314,7 +321,6 @@ class Directory {
  public:
   explicit Directory(Profile p)
       : cfg(std::move(p)),
-        layout(cfg.identity()),
         mask(UINT64_MAX >> (64 - cfg.ranks)),
         writers(cfg.replicated ? 1 : mask),
         slots(cfg.capacity),
@@ -340,6 +346,7 @@ class Directory {
       throw std::runtime_error("pool id failed");
     auto name = "shared-" + std::to_string(epoch);
     device = open_snapshot_device(cfg, name);
+    layout = cfg.identity();
     auto shards = cfg.replicated ? 1u : cfg.ranks;
     stage_slots = stage_count(cfg.capacity, cfg.block_bytes, shards);
     publication =
@@ -566,14 +573,7 @@ int serve(Profile config, const std::string& path) {
 }
 }  // namespace
 int main(int argc, char** argv) try {
-  const bool fresh =
-      argc == 4 && std::string(argv[1]) == "--recreate-blobstore";
-  if (argc != 3 && !fresh)
-    throw std::invalid_argument(
-        "usage: ckv-meta [--recreate-blobstore] io.json "
-        "/absolute/path/to/socket");
-  auto cfg = ckv::Profile::load(argv[argc - 2], fresh);
-  cfg.recreate_blobstore = fresh;
+  auto cfg = ckv::Profile::service(argc, argv);
   return serve(std::move(cfg), argv[argc - 1]);
 } catch (const std::exception& e) {
   fprintf(stderr, "ckv-meta: %s\n", e.what());

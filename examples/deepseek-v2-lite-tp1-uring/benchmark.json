@@ -1,0 +1,31 @@
+{
+  "model_root": "/path/to/models",
+  "scratch_mount": "/mnt/ssd",
+  "gpu": 0,
+  "numa_node": 0,
+  "prompt_tokens": 32768,
+  "staging_gib": 22,
+  "io": {
+    "backend": "io_uring",
+    "ranks": 1,
+    "cores": [
+      0
+    ],
+    "snapshot_core": 1,
+    "capacity": 138084,
+    "block_bytes": 7962624,
+    "read_qd": 32,
+    "read_priority": true,
+    "snapshot_interval_ms": 5000
+  },
+  "engine": {
+    "tensor_parallel_size": 1,
+    "dtype": "bfloat16",
+    "gpu_memory_utilization": 0.93,
+    "cpu_offload_gb": 0,
+    "block_size": 16,
+    "max_num_seqs": 64,
+    "max_model_len": 33024,
+    "trust_remote_code": false
+  }
+}

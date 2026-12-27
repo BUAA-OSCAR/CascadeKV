@@ -6,7 +6,7 @@
 #include <spdk/env.h>
 #include <spdk/nvme.h>
 #include "claims.h"
-#include "snapshot.h"
+#include "ckv/snapshot.h"
 #include "blob.h"
 #include <sys/mman.h>
 #include <linux/mman.h>
@@ -461,7 +461,7 @@ class NvmeSnapshot final : public SnapshotDevice {
   }
 };
 }  // namespace
-std::unique_ptr<SnapshotDevice> open_snapshot_device(const Profile& cfg,
+std::unique_ptr<SnapshotDevice> open_snapshot_device(Profile& cfg,
                                                      const std::string& pool) {
   return std::make_unique<NvmeSnapshot>(cfg, pool);
 }
@@ -540,6 +540,6 @@ extern "C" int ckv_write(ckv_io_t* c, uintptr_t b, uint64_t r, uint64_t off,
                          uint64_t pos, uint64_t n, uint64_t* id) {
   return c->submit(true, b, r, off, pos, n, id);
 }
-extern "C" int ckv_poll(ckv_io_t* c, ckv_result* r, uint32_t n) {
+extern "C" int ckv_poll(ckv_io_t* c, ckv_result* r, uint32_t n, WritePressure) {
   return c->poll(r, n);
 }

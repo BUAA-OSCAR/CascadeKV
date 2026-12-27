@@ -9,7 +9,8 @@ struct ckv_io {
   int polls = 0;
 };
 
-extern "C" int ckv_poll(ckv_io_t* client, ckv_result* results, uint32_t limit) {
+extern "C" int ckv_poll(ckv_io_t* client, ckv_result* results, uint32_t limit,
+                        WritePressure) {
   if (limit != CKV_IO_BURST) return -EINVAL;
   if (client->polls++) return -EIO;
   results[0] = {13, 0, 4096};

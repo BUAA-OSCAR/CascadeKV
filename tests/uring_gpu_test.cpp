@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: Apache-2.0
+// One process runs the scheduler and TP=1 worker. Use a separate ckv-meta.
+#include "worker.h"
+#include <cuda_runtime_api.h>
+#include <cstdio>
+#include <chrono>
+#include <thread>
+#include <cstring>
+#include <numeric>
+#include <stdexcept>
+#include <unistd.h>
+#ifdef CKV_MOCK_GPU
+#include "uring_mock.h"
+#endif
+
+using namespace cascadekv;
+#define REQUIRE(x)                          \
+  do {                                      \
+    if (!(x)) throw std::runtime_error(#x); \
+  } while (0)
+int main(int argc, char** argv) try {
+  REQUIRE(argc == 4);
+  const std::string phase = argv[3];
+  const bool recover = phase == "recover" || phase == "verify";
+  const bool replaced = phase == "evict" || phase == "verify";
+  const std::string engine = "uring-test-" + std::to_string(getpid());
+  constexpr int blocks = 2;
+  constexpr size_t size = blocks * (48ull << 20);
+  std::vector<unsigned char> input(size), output(size);
+  for (size_t i = 0; i < size; ++i)
+    input[i] = static_cast<unsigned char>((i >> 17) ^ i ^ (i >> 23) ^
+                                          (replaced ? 0x5a : 0));
+#ifdef CKV_MOCK_GPU
+  void* gpu = output.data();
+#else
+  void* gpu = nullptr;
+  REQUIRE(cudaMalloc(&gpu, size) == cudaSuccess);
+#endif
+  {
+    ckv::Metadata client(argv[2], argv[1], engine, "uring-test", -1, 1, 4);
+    Worker w({0,
+              1,
+              0,
+              16,
+              48,
+              2048,
+              blocks * 16,
+              4,
+              size,
+              Stage::Full,
+              argv[1],
+              engine,
+              {uintptr_t(gpu)},
+              false,
+              argv[2],
+              "uring-test"});
+    auto plan = [](const std::vector<ckv::Ticket>& tickets) {
+      REQUIRE(tickets.size() == blocks);
+      std::vector<Op> ops;
+      for (auto t : tickets) {
+        REQUIRE(t.generation);
+        Op op{t.generation, t.slot, 0, {}, t.lease, t.flight, t.stage};
+        for (int j = 0; j < 16; ++j)
+          op.pages[j] = (17 * (ops.size() * 16 + j) + 1) % (blocks * 16);
+        ops.push_back(op);
+      }
+      return ops;
+    };
+    std::vector<std::string> keys{"block-a", "block-b"};
+    if (replaced) keys = {"new-a", "new-b"};
+    if (!recover) {
+      if (replaced) {
+        // Fill the free slots first, so both old mappings must be retired.
+        auto fill = plan(client.reserve({"fill-a", "fill-b"}));
+        for (auto& op : fill) op.stage = 0;
+#ifdef CKV_MOCK_GPU
+        std::memset(gpu, 0, size);
+#else
+        REQUIRE(cudaMemset(gpu, 0, size) == cudaSuccess);
+#endif
+        w.save(fill, 0);
+        w.flush();
+      }
+      std::vector<ckv::Ticket> tickets;
+      for (const auto& key : keys) {
+        for (int retry = 0; retry < 500; ++retry) {
+          auto t = client.reserve({key}).at(0);
+          if (t.generation) {
+            tickets.push_back(t);
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+      }
+      auto writes = plan(tickets);
+      if (replaced) REQUIRE(client.evictions() >= 2);
+      // Force one private write and one published staging hit.
+      writes[0].stage = 0;
+      REQUIRE(writes[1].stage != 0);
+#ifdef CKV_MOCK_GPU
+      std::memcpy(gpu, input.data(), size);
+#else
+      REQUIRE(cudaMemcpy(gpu, input.data(), size, cudaMemcpyHostToDevice) ==
+              cudaSuccess);
+#endif
+      w.save(writes, 0);
+      w.flush();
+    }
+#ifdef CKV_MOCK_GPU
+    std::memset(gpu, 0, size);
+#else
+    REQUIRE(cudaMemset(gpu, 0, size) == cudaSuccess);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+#endif
+    if (replaced) REQUIRE(client.acquire({"block-a"}).empty());
+    auto reads = plan(client.acquire(keys));
+    REQUIRE(!reads[0].stage && bool(reads[1].stage) == !recover);
+    auto before = w.read_bytes();
+    w.restore(reads);
+    w.flush();
+    auto submitted = w.read_bytes() - before;
+    REQUIRE(submitted == (recover ? size : size / 2));
+#ifndef CKV_MOCK_GPU
+    REQUIRE(cudaMemcpy(output.data(), gpu, size, cudaMemcpyDeviceToHost) ==
+            cudaSuccess);
+#endif
+    REQUIRE(input == output);
+    std::printf("PASS phase=%s SSD bytes=%lu verified=%zu\n", argv[3],
+                submitted, size);
+  }
+#ifndef CKV_MOCK_GPU
+  REQUIRE(cudaFree(gpu) == cudaSuccess);
+#endif
+} catch (const std::exception& e) {
+  std::fprintf(stderr, "worker integration: %s\n", e.what());
+  return 1;
+}

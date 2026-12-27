@@ -35,6 +35,13 @@ class PrefillTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "dedicated NVMe"):
                 devices.spdk_profile()
 
+    def test_file_benchmark_prompts(self):
+        prompts, order = workloads.offline_inputs(32)
+        self.assertEqual(len(prompts), 30)
+        self.assertEqual({len(row) for row in prompts}, {32})
+        self.assertEqual(sorted(order), sorted(list(range(30)) * 3))
+        self.assertEqual(workloads.VLLM_PROMPT_TOKENS, 100_000)
+
     def test_profiles(self):
         for model, capacity in zip(MODELS, [21845, 69042, 43690], strict=True):
             for stage in (*STAGES, "cascadekv"):
@@ -67,9 +74,10 @@ class PrefillTest(unittest.TestCase):
                 self.assertEqual(cfg["block_bytes"], MODELS[model][1] * 1024)
                 self.assertFalse(cfg["replicated_mla"])
         for case in prefill.BASELINES[:-1]:
-            env = {}
+            env = {"LMCACHE_TRACK_USAGE": "true"}
             connector = lmcache(self.root, "qwen3", case, env, self.root)
             self.assertEqual(connector["kv_connector"], "LMCacheConnectorV1")
+            self.assertEqual(env["LMCACHE_TRACK_USAGE"], "false")
             config = prefill.read(Path(env["LMCACHE_CONFIG_FILE"]))
             self.assertIs(config["enable_async_loading"], False)
             self.assertEqual(config["chunk_size"], 256)
@@ -174,6 +182,7 @@ class PrefillTest(unittest.TestCase):
             rows = workloads.offline({})
         self.assertEqual([row["prefill_ms"] for row in rows], [250] * 3)
         self.assertEqual([row["ttft_ms"] for row in rows], [2250] * 3)
+        self.assertEqual([row["tpot_ms"] for row in rows], [250] * 3)
         self.assertEqual([row["request_id"] for row in rows], ["0-1", "1-0", "2-0"])
 
     def test_sharegpt_includes_both_passes(self):
@@ -192,6 +201,7 @@ class PrefillTest(unittest.TestCase):
                         prompt_tokens=78,
                         generation_tokens=16,
                         prefill_seconds=time,
+                        decode_seconds=0.3 if name == "populate" else 0.45,
                         queue_seconds=3,
                     )
                 )
@@ -201,6 +211,14 @@ class PrefillTest(unittest.TestCase):
         rows = workloads.online_rows(path, prompts)
         self.assertEqual(sorted(r["prefill_ms"] for r in rows), [90, 150])
         self.assertEqual(sorted(r["ttft_ms"] for r in rows), [3090, 3150])
+        self.assertEqual([r["tpot_ms"] for r in rows], [30, 20])
+        rows.append(dict(rows[-1], request_id="online-ae-populate-s00001-t01"))
+        with patch.dict(prefill.COUNTS, sharegpt=3):
+            mean = prefill.summarize(rows, "sharegpt")["tpot_ms"]
+        self.assertEqual(
+            prefill.phase_tpot(rows, "sharegpt", mean),
+            {"all": 70 / 3, "fill": 20, "replay": 30},
+        )
         for invalid in [entries[:1], entries + entries[:1]]:
             path.write_text("".join(invalid))
             with self.assertRaises(ValueError):
@@ -218,6 +236,7 @@ class PrefillTest(unittest.TestCase):
                         sha256=str(k),
                         prefill_ms=100 - 10 * i,
                         ttft_ms=125 - 10 * i,
+                        tpot_ms=10 + k % 2,
                     )
                     for k in range(90)
                 ]
@@ -234,6 +253,7 @@ class PrefillTest(unittest.TestCase):
             report()
             with (self.root / figure / "prefill.csv").open() as f:
                 result = list(csv.DictReader(f))
+            self.assertEqual(float(result[0]["tpot_ms"]), 10.5)
             if figure == "9":
                 self.assertEqual(
                     [r["case"] for r in result], ["base", "cc", "cc_scheduler", "full"]
@@ -262,8 +282,11 @@ class PrefillTest(unittest.TestCase):
                     report()
                 prefill.write(path, engine)
             for value in (0, float("nan")):
-                with self.assertRaises(ValueError):
-                    prefill.summarize([dict(rows[0], ttft_ms=value), *rows[1:]], "vllm")
+                for field in ("ttft_ms", "tpot_ms"):
+                    with self.assertRaises(ValueError):
+                        prefill.summarize(
+                            [{**rows[0], field: value}, *rows[1:]], "vllm"
+                        )
             old = [
                 dict(
                     request_id=r["request_id"],
@@ -272,7 +295,11 @@ class PrefillTest(unittest.TestCase):
                 )
                 for r in rows
             ]
-            self.assertIsNone(prefill.summarize(old, "vllm")["ttft_ms"])
+            legacy = prefill.summarize(old, "vllm")
+            self.assertIsNone(legacy["ttft_ms"])
+            self.assertIsNone(legacy["tpot_ms"])
+            with self.assertRaisesRegex(ValueError, "TPOT"):
+                prefill.summarize([dict(old[0], ttft_ms=125), *rows[1:]], "vllm")
             with self.assertRaises(ValueError):
                 prefill.summarize([old[0], *rows[1:]], "vllm")
             rows[0]["sha256"] = "different"

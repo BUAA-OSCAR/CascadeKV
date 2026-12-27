@@ -31,7 +31,7 @@ inline SequentialWindow sequential_window(const std::vector<double>& points,
     throw std::invalid_argument("invalid sequential bandwidth scan");
   size_t best = 0;
   for (size_t i = 0; i < points.size(); ++i) {
-    if (!(points[i] > 0))
+    if (!(points[i] > 0) || !std::isfinite(points[i]))
       throw std::invalid_argument("invalid bandwidth sample");
     if (points[i] > points[best]) best = i;
   }

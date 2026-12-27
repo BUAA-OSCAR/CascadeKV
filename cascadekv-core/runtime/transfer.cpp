@@ -611,7 +611,8 @@ const std::vector<ckv::Ticket>& completed_reads(const Lane* lane) {
 // Called only by the single NVMe queue owner, never by a second poller.
 // Pass through writes and non-fused reads in dequeue order.
 // Bound the time away from the scheduler even under continuous reads.
-extern "C" int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle) {
+extern "C" int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle,
+                                    WritePressure pressure) {
   if (!l || !other) return -EINVAL;
   Lock guard(l->mu);
   auto& inflight = l->outstanding;
@@ -691,7 +692,7 @@ extern "C" int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle) {
       }
       if (idle && inflight.empty() && !l->first) return 0;
       guard.unlock();
-      int n = ckv_poll(l->client, results, CKV_IO_BURST);
+      int n = ckv_poll(l->client, results, CKV_IO_BURST, pressure);
       const auto burst = Now();
       guard.lock();
       if (n < 0) return n;
