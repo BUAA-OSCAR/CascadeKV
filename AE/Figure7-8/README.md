@@ -49,6 +49,17 @@ Use the same `OUT` across backends and keep ShareGPT histories private.
 Budgets exclude model weights, shared staging and runtime overhead.
 Mooncake writes one KVCache block per SSD bucket (`MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT=1`).
 
+## DeepSeek block alignment
+
+For DeepSeek-V2-Lite, a BF16 MLA token occupies 27 × 576 × 2 = 31,104 bytes
+per rank. A full 256-token block is 7,776 KiB, exactly 1,944 × 4 KiB.
+LMCache Disk also saves partial blocks (`save_unfull_chunk: true`).
+With a 4 KiB filesystem block, only lengths divisible by 32 tokens pass
+its size check for `O_DIRECT`. Other tails use buffered I/O. ShareGPT turns
+have variable lengths, while a 100,000-token prompt leaves an aligned
+160-token tail. Count positive read records in `worker-*.bin` and compare
+their byte lengths with the alignment warnings in the engine log.
+
 ## Results
 
 Reports are in `$OUT/7-8/<model>/<workload>/`.

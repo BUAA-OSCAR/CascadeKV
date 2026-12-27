@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "transfer.h"
-#include "ckv/profile.h"
 
 #include "backend.h"
 
@@ -372,7 +371,7 @@ static Request* Begin(int parts, Lane* l, Queue* q, const Input* items, int n,
   const bool chunked = parts != 0;
   if (!chunked) parts = 1;
   if (!l || !q || !map || !items || n <= 0 || len < 0 || parts < 1 ||
-      parts > int(ckv::max_pieces) || n > INT32_MAX / parts)
+      n > INT32_MAX / parts)
     return nullptr;
   int borrowed = 0;
   for (int i = 0; i < n; i++) {

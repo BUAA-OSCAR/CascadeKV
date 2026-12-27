@@ -4,6 +4,7 @@ local_cpu: false
 local_disk: null  # The runner sets a temporary directory for each run.
 max_local_disk_size: 64
 use_layerwise: false
+enable_async_loading: false
 save_unfull_chunk: true
 py_enable_gc: false
 extra_config:

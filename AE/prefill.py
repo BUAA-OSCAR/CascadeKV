@@ -162,16 +162,18 @@ def report(parent, figure, model, workload):
     for case in CASES[figure]:
         root = parent / case
         result = read(root / "requests.json")
-        if figure == "9":
-            # Older runs used the same directory names with async restores.
-            config = read(root / "engine.json")
+        config = read(root / "engine.json")
+        if case in NATIVE_CASES:
             extra = config["kv_transfer_config"]["kv_connector_extra_config"]
-            if (
-                config.get("async_scheduling") is not False
-                or extra.get("async_restore") is not False
-                or extra.get("stage") != case
-            ):
-                raise ValueError(f"expected a synchronous Figure 9 run for {case}")
+            stage = "full" if case == "cascadekv" else case
+            sync = extra.get("async_restore") is False and extra.get("stage") == stage
+        else:
+            # LMCache 0.4.3 defaults to synchronous loading in older runs.
+            sync = (
+                read(root / "lmcache.yaml").get("enable_async_loading", False) is False
+            )
+        if config.get("async_scheduling") is not False or not sync:
+            raise ValueError(f"expected a synchronous Figure {figure} run for {case}")
         if (result["model"], result["workload"], result["case"]) != (
             model,
             workload,

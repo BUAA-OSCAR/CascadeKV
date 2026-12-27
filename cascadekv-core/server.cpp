@@ -572,7 +572,7 @@ int main(int argc, char** argv) try {
     throw std::invalid_argument(
         "usage: ckv-meta [--recreate-blobstore] io.json "
         "/absolute/path/to/socket");
-  auto cfg = ckv::Profile::load(argv[argc - 2]);
+  auto cfg = ckv::Profile::load(argv[argc - 2], fresh);
   cfg.recreate_blobstore = fresh;
   return serve(std::move(cfg), argv[argc - 1]);
 } catch (const std::exception& e) {

@@ -109,10 +109,13 @@ and omit `--recreate-blobstore`, which destroys existing data.
 
 In the first terminal, start `ckv-meta` and leave it running. Use a private
 directory. The socket path must match `metadata_socket` in the connector.
+Use the same `CUDA_VISIBLE_DEVICES` for both processes. Calibration uses
+the first visible GPU.
 
 ```bash
 mkdir -p -m 700 /tmp/cascadekv
-ckv-meta examples/qwen2.5-14b-tp2/io.json /tmp/cascadekv/meta.sock
+CUDA_VISIBLE_DEVICES=0,1 ckv-meta examples/qwen2.5-14b-tp2/io.json \
+  /tmp/cascadekv/meta.sock
 ```
 
 Wait for `CascadeKV metadata ready`. In a second terminal, activate the
@@ -172,6 +175,14 @@ curl -fsS http://127.0.0.1:8000/metrics | grep '^vllm:external_prefix_cache_hits
   with execution, pass `--async-scheduling`. For synchronous restores, set
   `async_restore` to `false` in `kv_connector_extra_config` and keep
   `--no-async-scheduling`.
+- **Chunk sizing.** To calibrate a new CUDA/SPDK pool, set `auto_calibrate`
+  to `true` and start `ckv-meta` with `--recreate-blobstore` on disposable
+  drives only. The service measures aggregate SSD bandwidth at `read_qd`,
+  H2D bandwidth and control overhead. It reuses a compatible
+  `io.json.calibration.json` even when recreating the pool. Keep this file
+  for workers and restarts. Use a new profile path to recalibrate.
+  A complete `chunk_sizing` object in the profile bypasses the probe.
+  Without either option the sizing model uses built-in estimates.
 - **Capacity.** Match `capacity` in both JSON files. The example reserves
   4 GiB of private host staging per rank. The default `staging_gib` is 50.
   Budget up to eight additional KVCache blocks per GPU for writeback

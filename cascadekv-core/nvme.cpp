@@ -24,6 +24,10 @@
 #include <stdexcept>
 #include <thread>
 
+namespace ckv {
+void calibrate(Profile& p, ckv_io_t* io);
+}
+
 namespace {
 constexpr size_t huge = 2ull << 20;
 struct Drive {
@@ -107,16 +111,19 @@ struct ckv_io final : ckv::BlobDisk {
   char* shared = nullptr;
   size_t shared_bytes = 0;
   ckv::ReadFence* fences = nullptr;
-  uint64_t piece = 0;
+  uint64_t piece = 0, fence_stride = 0;
   void init_shared() {
     auto count = ckv::window_count(cfg.capacity, cfg.block_bytes);
     shared_bytes = cfg.block_bytes * count;
     piece = cfg.chunk_bytes();
-    auto len = shared_bytes + sizeof(ckv::ReadFence) * count * ckv::max_pieces;
+    // Every non-tail piece spans at least one stripe. Keep the shared
+    // layout independent of any particular engine's calibrated size.
+    fence_stride = 1 + (cfg.block_bytes - 1) / ckv::stripe;
+    auto len = shared_bytes + sizeof(ckv::ReadFence) * count * fence_stride;
     shared = map_zone(zone, len);
     fences = reinterpret_cast<ckv::ReadFence*>(shared + shared_bytes);
     if (spdk_process_is_primary())
-      std::fill_n(fences, count * ckv::max_pieces, ckv::ReadFence{});
+      std::fill_n(fences, count * fence_stride, ckv::ReadFence{});
   }
   void* base = nullptr;
   size_t size = 0, mapped = 0;
@@ -189,7 +196,6 @@ struct ckv_io final : ckv::BlobDisk {
     if (!spdk_process_is_primary()) peers->shared();
     if (spdk_nvme_probe(nullptr, this, probe, attach, nullptr))
       throw std::runtime_error("NVMe probe failed");
-    if (cfg.replicated) init_shared();
     auto shards = cfg.replicated ? 1u : cfg.ranks;
     write_bytes = ckv::stage_count(cfg.capacity, cfg.block_bytes, shards) *
                   cfg.block_bytes * shards;
@@ -232,8 +238,16 @@ struct ckv_io final : ckv::BlobDisk {
         map_zone(address_zone, cfg.extent_count() * sizeof(*addresses)));
     if (spdk_process_is_primary()) {
       blobs = ckv::BlobPool::open(cfg, *this, addresses);
+      if (!cfg.calibration_file.empty()) {
+#ifdef CKV_CUDA_CALIBRATION
+        ckv::calibrate(cfg, this);
+#else
+        throw std::runtime_error("automatic calibration requires CUDA");
+#endif
+      }
       read_bytes.store(0);
     }
+    if (cfg.replicated) init_shared();
     fprintf(stderr, "CascadeKV NVMe %s rank %d, %zu SSDs, %s\n",
             spdk_process_is_primary() ? "primary" : "secondary", rank,
             drives.size(), cfg.priority ? "WRR 8:1" : "RR");
@@ -317,7 +331,8 @@ struct ckv_io final : ckv::BlobDisk {
       return -EINVAL;
     if (failed) return -EIO;
     if (active.size() >= CKV_MAX_INFLIGHT) return -EAGAIN;
-    if (cfg.replicated && write && rank != 0) return -EPERM;
+    // The primary (rank -1) writes fresh scratch blobs during calibration.
+    if (cfg.replicated && write && rank > 0) return -EPERM;
     const auto start = addresses[block - 1].logical;
     active.push_back({++seq, start + pos, bytes, bytes,
                       (staging  ? write_base
@@ -331,8 +346,7 @@ struct ckv_io final : ckv::BlobDisk {
       c.flight = region;
       // Whole-block CPU barriers use flag zero. Registration prevents
       // mixing a whole-block writer and chunk writers in one window.
-      c.fence =
-          &fences[ckv::window_index(region) * ckv::max_pieces + pos / piece];
+      c.fence = &fences[ckv::window_index(region) * fence_stride + pos / piece];
       if (!c.fence->claim(region)) {
         c.joined = true;
         c.deadline = spdk_get_ticks() + 30 * spdk_get_ticks_hz();

@@ -204,8 +204,7 @@ struct Worker::State {
       parts = 0;
     else {
       chunk = m.chunk_bytes;
-      if (!chunk || chunk % unit || chunk > bytes ||
-          (bytes - 1) / chunk >= ckv::max_pieces)
+      if (!chunk || chunk % unit || chunk > bytes)
         throw std::invalid_argument("invalid NVMe chunk size");
       parts = 1 + (bytes - 1) / chunk;
     }

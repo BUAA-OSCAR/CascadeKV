@@ -32,7 +32,6 @@ def snapshot_core(env, mask):
 
 
 def native(root, model, backend, mask, bdev, core):
-    # Figures 7–8 use the connector default. Figure 9 holds restore mode fixed.
     stage = "full" if backend == "cascadekv" else backend
     ops = bdev["subsystems"][0]["config"]
     devices = [
@@ -58,6 +57,7 @@ def native(root, model, backend, mask, bdev, core):
             offset_mib=1024,
             capacity=capacity,
             block_bytes=size,
+            auto_calibrate=stage == "full",
             read_priority=stage in ("cc_scheduler", "full"),
             replicated_mla=False,
         ),
@@ -73,7 +73,7 @@ def native(root, model, backend, mask, bdev, core):
             io_config=str(profile.resolve()),
             cache_namespace=f"ae-{model}",
             metadata_socket=str(root.resolve() / "meta.sock"),
-            async_restore=backend == "cascadekv",
+            async_restore=False,
         ),
     )
 
@@ -93,6 +93,7 @@ def lmcache(root, model, backend, env, cache):
             - MOONCAKE_OFFLOAD_GIB,
         }[backend],
         use_layerwise=False,
+        enable_async_loading=False,
         save_unfull_chunk=True,
         py_enable_gc=False,
     )

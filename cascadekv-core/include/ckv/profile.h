@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include <algorithm>
+#include "ckv/chunk_sizing.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -16,16 +16,19 @@ struct Profile {
   bool recreate_blobstore = false;
   int snapshot_core = -1;
   uint32_t snapshot_interval_ms = 5000;
-  uint32_t seq_kib = 1024;
+  uint32_t seq_kib = 1024, seq_max_kib = 0;
+  std::string calibration_file;
+  uint64_t calibration_limit() const;
+  void save_calibration() const;
+  ChunkSizingResult choice() const;
   uint32_t read_qd = 4;
   uint32_t shards() const { return replicated ? 1u : ranks; }
   uint64_t extent_count() const { return uint64_t(capacity) * shards(); }
   uint64_t chunk_bytes() const;
   std::string identity() const;
   std::string storage_identity() const;
-  static Profile load(const char* path);
+  static Profile load(const char* path, bool fresh = false);
 };
-constexpr uint64_t max_pieces = 32;
 constexpr uint64_t stripe = 128 * 1024;
 struct Address {
   size_t device;

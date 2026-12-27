@@ -5,7 +5,10 @@
 #include <json-c/json.h>
 #include <algorithm>
 #include <memory>
-#include <cmath>
+#include <unistd.h>
+#include <filesystem>
+#include <cinttypes>
+#include <cstdio>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -19,7 +22,14 @@ static bool valid_bdf(std::string_view bdf) {
          bdf.substr(8, 2).find_first_not_of(hex) == bdf.npos && bdf[8] <= '1' &&
          bdf[11] >= '0' && bdf[11] <= '7';
 }
-Profile Profile::load(const char* path) {
+static std::string calibration_key(const Profile& p) {
+  std::string key = "spdk-v1/" + std::to_string(p.read_qd) + "/" +
+                    std::to_string(p.priority) + "/" + std::to_string(p.ranks) +
+                    "/" + std::to_string(p.block_bytes);
+  for (auto& device : p.devices) key += "/" + device;
+  return key;
+}
+Profile Profile::load(const char* path, bool fresh) {
   std::unique_ptr<json_object, decltype(&json_object_put)> json(
       json_object_from_file(path), json_object_put);
   if (!json) throw std::invalid_argument("cannot open storage profile");
@@ -62,8 +72,31 @@ Profile Profile::load(const char* path) {
       p.capacity > (UINT64_MAX - (p.offset_bytes * p.devices.size())) /
                        p.block_bytes / p.ranks)
     throw std::invalid_argument("invalid NVMe geometry");
-  if (json_object_object_get_ex(json.get(), "chunk_sizing", nullptr)) {
-    auto* params = field("chunk_sizing", json_type_object);
+  json_object* params = nullptr;
+  std::unique_ptr<json_object, decltype(&json_object_put)> saved(
+      nullptr, json_object_put);
+  if (json_object_object_get_ex(json.get(), "chunk_sizing", &params)) {
+    params = field("chunk_sizing", json_type_object);
+  } else if (json_object_object_get_ex(json.get(), "auto_calibrate", nullptr) &&
+             json_object_get_boolean(
+                 field("auto_calibrate", json_type_boolean)) &&
+             p.block_bytes >= stripe * p.devices.size()) {
+    auto file = std::string(path) + ".calibration.json";
+    if (std::filesystem::exists(file)) {
+      saved.reset(json_object_from_file(file.c_str()));
+      json_object* key;
+      if (!saved || !json_object_object_get_ex(saved.get(), "profile", &key) ||
+          !json_object_is_type(key, json_type_string) ||
+          calibration_key(p) != json_object_get_string(key))
+        throw std::invalid_argument("incompatible SPDK calibration: " + file);
+      params = saved.get();
+    } else if (fresh) {
+      p.calibration_file = file;
+    } else {
+      throw std::invalid_argument("missing SPDK calibration: " + file);
+    }
+  }
+  if (params) {
     auto positive = [&](const char* key) {
       json_object* v;
       if (!json_object_object_get_ex(params, key, &v) ||
@@ -77,9 +110,17 @@ Profile Profile::load(const char* path) {
     p.control_us = positive("control_us");
     p.ssd_gib_s = positive("ssd_gib_s");
     p.h2d_gib_s = positive("h2d_gib_s");
-    auto seq = positive("seq_kib");
-    if (seq != std::floor(seq)) throw std::invalid_argument("seq_kib");
-    p.seq_kib = seq;
+    auto kib = [&](const char* name) {
+      auto v = positive(name);
+      if (v != std::floor(v)) throw std::invalid_argument(name);
+      return uint32_t(v);
+    };
+    p.seq_kib =
+        kib(json_object_object_get_ex(params, "dseq_kib", nullptr) ? "dseq_kib"
+                                                                   : "seq_kib");
+    if (saved || json_object_object_get_ex(params, "dseq_max_kib", nullptr))
+      p.seq_max_kib = kib("dseq_max_kib");
+    p.choice();
   }
   if (json_object_object_get_ex(json.get(), "index_path", nullptr))
     throw std::invalid_argument(
@@ -111,17 +152,47 @@ Profile Profile::load(const char* path) {
     throw std::invalid_argument("one core per rank required");
   return p;
 }
+ChunkSizingResult Profile::choice() const {
+  return select_chunk_size(
+      block_bytes, {ssd_gib_s, h2d_gib_s, control_us, seq_kib, devices.size(),
+                    stripe / 1024, seq_max_kib});
+}
 uint64_t Profile::chunk_bytes() const {
-  // Estimate a single-read window, then spread the bytes across the rank's
-  // outstanding reads. Keep at least one sequential transfer per chunk.
-  double fastest = std::max(ssd_gib_s, h2d_gib_s) * (1ull << 30);
-  auto optimum =
-      uint64_t(std::ceil(std::sqrt(block_bytes * control_us * 1e-6 * fastest)));
-  const uint64_t sequential = uint64_t(seq_kib) * 1024;
-  const auto window = std::max(optimum, sequential * devices.size());
-  auto target = std::max<uint64_t>({1 + (window - 1) / read_qd, sequential,
-                                    1 + (block_bytes - 1) / max_pieces});
-  return std::min(block_bytes, ((target + stripe - 1) / stripe) * stripe);
+  return choice().bytes;
+}
+
+uint64_t Profile::calibration_limit() const {
+  // The per-read budget also bounds the stride of the prewrite loop.
+  const uint64_t budget = (256u << 20) / read_qd;
+  return std::min<uint64_t>({8u << 20, block_bytes, budget - budget % 4096});
+}
+
+void Profile::save_calibration() const {
+  auto c = choice();
+  std::unique_ptr<json_object, decltype(&json_object_put)> obj(
+      json_object_new_object(), json_object_put);
+  auto add = [&](const char* k, json_object* v) {
+    json_object_object_add(obj.get(), k, v);
+  };
+  add("profile", json_object_new_string(calibration_key(*this).c_str()));
+  add("control_us", json_object_new_double(control_us));
+  add("ssd_gib_s", json_object_new_double(ssd_gib_s));
+  add("h2d_gib_s", json_object_new_double(h2d_gib_s));
+  add("dseq_kib", json_object_new_int64(seq_kib));
+  add("dseq_max_kib", json_object_new_int64(seq_max_kib));
+  std::string tmp = calibration_file + ".XXXXXX";
+  int fd = mkstemp(tmp.data());
+  if (fd < 0) throw std::runtime_error("cannot create calibration file");
+  int rc = json_object_to_fd(fd, obj.get(), JSON_C_TO_STRING_PRETTY);
+  if (close(fd) || rc || rename(tmp.c_str(), calibration_file.c_str())) {
+    unlink(tmp.c_str());
+    throw std::runtime_error("cannot publish calibration file");
+  }
+  std::fprintf(stderr,
+               "CascadeKV calibrated SSD=%.3f H2D=%.3f GiB/s control=%.3f us "
+               "Dstar=%.1f Dmin=%" PRIu64 " target=%.1f chunk=%" PRIu64 "\n",
+               ssd_gib_s, h2d_gib_s, control_us, c.optimum, c.minimum, c.target,
+               c.bytes);
 }
 std::string Profile::storage_identity() const {
   // Runtime choices must match live peers, but may change between boots.

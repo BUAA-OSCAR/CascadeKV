@@ -73,6 +73,7 @@ def measure(args):
                 local_disk="file://" + cache,
                 max_local_disk_size=512,
                 use_layerwise=False,
+                enable_async_loading=False,
                 save_unfull_chunk=True,
                 extra_config={
                     "use_odirect": True,
@@ -95,6 +96,7 @@ def measure(args):
             "--tensor-parallel-size",
             "2",
             "--enforce-eager",
+            "--no-async-scheduling",
             "--trust-remote-code",
             "--cpu-offload-gb",
             "0",
