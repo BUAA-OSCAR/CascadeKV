@@ -4,7 +4,11 @@
 #include <cuda_runtime_api.h>
 #include <json-c/json.h>
 #include <liburing.h>
+#include <linux/btrfs.h>
+#include <linux/magic.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -49,6 +53,40 @@ T value(const fs::path& path) {
     throw std::runtime_error("cannot read " + path.string());
   return v;
 }
+
+fs::path backing_device(int fd) {
+  struct stat s{};
+  check(fstat(fd, &s) ? -errno : 0, "fstat");
+  if (major(s.st_dev) != 0)
+    return fs::canonical(fs::path("/sys/dev/block") /
+                         (std::to_string(major(s.st_dev)) + ":" +
+                          std::to_string(minor(s.st_dev))));
+
+  // Btrfs gives each subvolume an anonymous device number. Resolve the
+  // filesystem UUID to its single backing device before inspecting MD.
+  struct statfs type{};
+  check(fstatfs(fd, &type) ? -errno : 0, "fstatfs");
+  require(type.f_type == BTRFS_SUPER_MAGIC, "unsupported anonymous filesystem");
+  struct btrfs_ioctl_fs_info_args info{};
+  check(ioctl(fd, BTRFS_IOC_FS_INFO, &info) ? -errno : 0, "BTRFS_IOC_FS_INFO");
+  require(info.num_devices == 1, "calibration requires single-device Btrfs");
+  constexpr char hex[] = "0123456789abcdef";
+  std::string id;
+  for (size_t i = 0; i < sizeof(info.fsid); ++i) {
+    if (i == 4 || i == 6 || i == 8 || i == 10) id += '-';
+    id += hex[info.fsid[i] >> 4];
+    id += hex[info.fsid[i] & 15];
+  }
+  fs::path dev;
+  for (const auto& entry : fs::directory_iterator(
+           fs::path("/sys/fs/btrfs") / id / "devices")) {
+    require(dev.empty(), "expected one Btrfs backing device");
+    dev = fs::canonical(entry.path());
+  }
+  require(!dev.empty(), "missing Btrfs backing device");
+  return dev;
+}
+
 struct Layout {
   size_t stripe = 4096;
   size_t members = 0;
@@ -60,11 +98,7 @@ struct Layout {
     ++members;
   }
   explicit Layout(int fd) {
-    struct stat s{};
-    check(fstat(fd, &s) ? -errno : 0, "fstat");
-    auto dev = fs::canonical(fs::path("/sys/dev/block") /
-                             (std::to_string(major(s.st_dev)) + ":" +
-                              std::to_string(minor(s.st_dev))));
+    auto dev = backing_device(fd);
     auto md = (fs::exists(dev / "partition") ? dev.parent_path() : dev) / "md";
     if (!fs::exists(md)) {
       add(dev);

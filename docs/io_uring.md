@@ -208,10 +208,10 @@ Stop the workers before gracefully terminating the service.
 
 ### Storage layout
 
-The same io_uring build works on ext4, XFS and F2FS. Set `storage_path`
+The same io_uring build works on ext4, XFS, F2FS and Btrfs. Set `storage_path`
 to a dedicated pool directory on the target mount. For Figure 8 benchmarks,
 set `scratch_mount` and optionally `scratch_subdir`. No filesystem selector
-is needed. All three filesystems were tested with 4 KiB blocks on Linux 6.8
+is needed. All four filesystems were tested with 4 KiB I/O alignment on Linux 6.8
 over a two-SSD MD RAID0. Automatic calibration also checks the underlying
 [device layout](#offline-calibration-recommended).
 
@@ -220,6 +220,14 @@ background garbage collection and discard enabled. The same setup passed
 the file I/O and recovery tests and reused the saved calibration after a
 restart. Calibrate a fresh pool on the target mount because the selected
 chunk size can vary across filesystems.
+
+On Btrfs, keep the default data copy-on-write and checksums enabled.
+The DeepSeek-V2-Lite TP=1 benchmark ran with both enabled. Offline and
+first-start calibration support Btrfs on a single block device, including
+a Linux MD RAID0 volume. The probe resolves the filesystem UUID through
+`/sys/fs/btrfs/<uuid>/devices` before inspecting the underlying device.
+Make that directory visible to the calibrator. Native multi-device Btrfs
+layouts are unsupported by the probe.
 
 Check that the target accepts 4 KiB-aligned direct I/O, including the final
 partial chunk. The pool checks direct I/O alignment with `STATX_DIOALIGN`
