@@ -1,5 +1,7 @@
 # Figure 1 · Single-request bandwidth
 
+[Claims and expected runtimes](../README.md#claims-and-expected-runtimes) · 3–6 min for all four cases.
+
 Replay one 16,384-token prompt per inference backend with TP2. Follow the
 [AE setup](../). The standalone SPDK reference issues 48 MiB random reads
 at QD 4 and needs exclusive access to the SSDs.

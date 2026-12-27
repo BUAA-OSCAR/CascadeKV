@@ -64,10 +64,16 @@ def main():
     parser.add_argument("--raid", type=Path, default=os.getenv("RAID_MOUNT") or None)
     parser.add_argument("--build", type=Path, default=HERE.parents[1] / "build")
     parser.add_argument(
-        "--pairs", type=int, default=3, help="valid pairs per concurrency"
+        "--pairs",
+        type=int,
+        default=100,
+        help="valid pairs per concurrency (default %(default)s for P99)",
     )
     parser.add_argument(
-        "--extra-pairs", type=int, default=2, help="retry budget per concurrency"
+        "--extra-pairs",
+        type=int,
+        default=50,
+        help="retry budget per concurrency (default %(default)s)",
     )
     args = parser.parse_args()
     if args.pairs < 1 or args.extra_pairs < 0:

@@ -1,14 +1,19 @@
-"""Qwen3-8B smoke test for vLLM-Ascend and the volatile storage build."""
+"""Check vLLM-Ascend KVCache reuse on a configured SPDK pool or test storage."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import csv
+import json
 import os
 from pathlib import Path
 import tempfile
 import time
 
+from transformers import AutoConfig
 from vllm import LLM, SamplingParams
+from vllm.config import KVTransferConfig
+
+from cascadekv import _cascadekv as native
 from ascend_storage import storage
 
 
@@ -22,9 +27,39 @@ def shutdown_connector(worker):
     ensure_kv_transfer_shutdown()
 
 
-def run(root, model, ranks, sync):
-    # 36 layers, two BF16 planes per layer, 8 KV heads, 128 elements per head.
-    block_bytes = 36 * 2 * (8 // ranks) * 128 * 2 * 256
+def configured_pool(path, ranks, block_bytes, sync):
+    if native.DEVICE != "npu" or getattr(native, "TEST_STORAGE", False):
+        raise RuntimeError("use the production Ascend build for a configured pool")
+    connector = json.loads(path.read_text())
+    extra = connector["kv_connector_extra_config"]
+    profile = json.loads(Path(extra["io_config"]).read_text())
+    if (
+        profile.get("backend", "spdk") != "spdk"
+        or not profile.get("allow_raw_nvme")
+        or len(profile["devices"]) != 1
+        or profile["ranks"] != ranks
+        or profile["block_bytes"] != block_bytes
+        or profile["capacity"] < 30
+    ):
+        raise ValueError("check the SPDK device, rank count, block size and capacity")
+    extra["async_restore"] = not sync
+    return KVTransferConfig(**connector)
+
+
+def run(root, model, ranks, sync, connector=None):
+    # Each block holds 256 BF16 tokens across both K and V on this rank.
+    cfg = AutoConfig.from_pretrained(model)
+    head_dim = (
+        getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
+    )
+    block_bytes = (
+        cfg.num_hidden_layers
+        * 2
+        * (cfg.num_key_value_heads // ranks)
+        * head_dim
+        * 2
+        * 256
+    )
     os.environ["CASCADEKV_IO_TRACE"] = str(root / "io")
 
     def counts(rank):
@@ -42,10 +77,12 @@ def run(root, model, ranks, sync):
                 raise TimeoutError([counts(r) for r in range(ranks)])
             time.sleep(0.01)
 
-    with (
-        storage(root, block_bytes, 64, ranks, async_restore=not sync) as transfer,
-        ExitStack() as cleanup,
-    ):
+    pool = (
+        nullcontext(configured_pool(connector, ranks, block_bytes, sync))
+        if connector
+        else storage(root, block_bytes, 64, ranks, async_restore=not sync)
+    )
+    with pool as transfer, ExitStack() as cleanup:
         llm = LLM(
             model=model,
             dtype="bfloat16",
@@ -74,8 +111,8 @@ def run(root, model, ranks, sync):
         for rank in range(ranks):
             hit = counts(rank)
             assert hit["H"] == 2 * block_bytes and hit["R"] == 0, hit
-        # Keep both keys live but reclaim their staging slots. The write
-        # window holds 28 blocks of 36 MiB, 64 index slots avoid LRU eviction.
+        # Reclaim the two staging slots without evicting their keys. The
+        # 1 GiB write window holds 21 Qwen2.5-14B or 28 Qwen3-8B blocks.
         for i in range(4):
             generate(2000 * (i + 1), 7 * 256 + 1)
         await_writes(30)
@@ -94,6 +131,19 @@ if __name__ == "__main__":
     parser.add_argument("model")
     parser.add_argument("--tp", type=int, choices=(1, 2), default=1)
     parser.add_argument("--sync", action="store_true", help="Restore synchronously")
+    parser.add_argument(
+        "--connector", type=Path, help="SPDK connector JSON for a running ckv-meta"
+    )
+    parser.add_argument(
+        "--out", type=Path, help="new directory for per-rank I/O traces"
+    )
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory() as directory:
-        run(Path(directory), args.model, args.tp, args.sync)
+    if not __debug__:
+        parser.error("enable Python assertions to validate the results")
+    if args.out:
+        args.out.mkdir(parents=True)
+        run(args.out.resolve(), args.model, args.tp, args.sync, args.connector)
+    else:
+        with tempfile.TemporaryDirectory() as directory:
+            run(Path(directory), args.model, args.tp, args.sync, args.connector)
+    print("PASS vLLM-Ascend", "SPDK NVMe" if args.connector else "test storage")

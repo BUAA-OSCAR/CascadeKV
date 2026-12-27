@@ -6,7 +6,7 @@
     "io_config": "YOUR_CONFIG_DIR/io.json",
     "metadata_socket": "YOUR_CONFIG_DIR/meta.sock",
     "cache_namespace": "qwen2.5-14b-bf16-v1",
-    "capacity": 43690,
+    "capacity": 1024,
     "staging_gib": 25
   }
 }

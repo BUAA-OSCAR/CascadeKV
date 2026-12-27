@@ -1,5 +1,9 @@
 # Figures 7–8 · Prefill latency and KVCache loading bandwidth
 
+[Claims and expected runtimes](../README.md#claims-and-expected-runtimes) · 5–30 min per case, 5–7 h for both figures together.
+
+[Compare the submitted and standalone CascadeKV results](../README.md#implementation-comparison).
+
 Use the [host setup](../) and [baseline builds](../patches/).
 Place the following weights under `MODEL_ROOT`. The local DeepSeek name differs from upstream.
 
@@ -87,7 +91,9 @@ Both metrics use bytes read from SSDs. Timing ends when the host observes
 completion. Overlaps count once across ranks. Idle gaps, writes and CPU-only
 hits are excluded.
 
-LMCache CPU reports only end-to-end bandwidth from CPU to GPU memory.
+LMCache CPU reports only CPU-to-GPU loading bandwidth. For Qwen, count
+the bytes copied per rank after skipping tokens already cached by vLLM,
+including any cached prefix inside the first LMCache chunk.
 When all CPU lookups miss, Figure 7 retains the latencies and Figure 8
 reports N/A for loading bandwidth.
 

@@ -3,12 +3,14 @@
 import csv
 import json
 import os
+import runpy
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "AE"))
 import bandwidth as bw
@@ -69,6 +71,36 @@ class Bandwidth(unittest.TestCase):
         [row] = bw.measure(self.root, "disk", "vllm")
         self.assertEqual(row["read_bytes"], 50)
         self.assertEqual(row["either_active_s"], 15e-9)
+
+    def test_lmcache_batch_bytes(self):
+        patch = Path(bw.__file__).parent / "patches" / "lmcache-v0.4.3.patch"
+        helper = "lmcache/v1/ae_bandwidth.py"
+        subprocess.run(
+            ["git", "apply", f"--include={helper}", patch], cwd=self.root, check=True
+        )
+        batch_bytes = runpy.run_path(str(self.root / helper))["batch_bytes"]
+        backends = {"LocalCPUBackend": None}
+        engine = SimpleNamespace(
+            save_only_first_rank=False,
+            storage_manager=SimpleNamespace(storage_backends=backends),
+        )
+
+        def chunk(start, end):
+            obj = SimpleNamespace(get_size=lambda: (end - start) * 16)
+            return None, obj, start, end
+
+        tail = [chunk(0, 62)]
+        self.assertEqual(batch_bytes(engine, tail, 48, 62 * 16), 14 * 16)
+        self.assertEqual(batch_bytes(engine, tail, 0, 62 * 16), 62 * 16)
+        self.assertEqual(batch_bytes(engine, tail, 64, 62 * 16), 0)
+        batch = [chunk(256, 512), chunk(512, 530)]
+        self.assertEqual(batch_bytes(engine, batch, 496, 274 * 16), 34 * 16)
+        backends["LocalDiskBackend"] = None
+        self.assertEqual(batch_bytes(engine, tail, 48, 62 * 16), 62 * 16)
+        engine.save_only_first_rank = True
+        engine.storage_manager = None
+        self.assertEqual(batch_bytes(engine, tail, 48, 62 * 16), 62 * 16)
+        self.assertEqual(batch_bytes(engine, tail, 48, 0), 0)
 
     def test_cpu_has_no_ssd_bandwidth(self):
         self.emit("worker-1", (-100, 1, 50, 10, 50))

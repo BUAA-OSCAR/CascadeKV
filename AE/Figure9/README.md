@@ -1,5 +1,7 @@
 # Figure 9 · Prefill latency by stage
 
+[Claims and expected runtimes](../README.md#claims-and-expected-runtimes) · 5–20 min per stage, 4–5 h for all 24 cases.
+
 Use the [same environment and inputs](../Figure7-8/). The public scripts
 support only ShareGPT and the vLLM benchmark. The Coding Agent trace is
 private and cannot be released.
@@ -17,9 +19,10 @@ Verify [the four SSD addresses](../bdev.json). Each stage starts its own
 )
 ```
 
-All four stages use synchronous KVCache restores and synchronous vLLM
-scheduling. Each rank uses 25 GiB of private staging. Use a new `OUT`
-for this experiment.
+All four stages disable vLLM GPU prefix caching (`enable_prefix_caching=false`)
+to isolate KVCache reuse from host memory and SSDs. They use synchronous
+KVCache restores, synchronous vLLM scheduling and 25 GiB of private staging
+per rank. Use a new `OUT` for this experiment.
 
 | Stage | Cumulative changes |
 | --- | --- |

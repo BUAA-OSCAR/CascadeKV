@@ -1,8 +1,15 @@
 # Figure 11 · Continuous eviction
 
+[Claims and expected runtimes](../README.md#claims-and-expected-runtimes) · 8–9 h for both backends.
+
 Compare 1 MiB reads with and without eviction at 16 MiB/s of writes
-in both arms. Concurrency is the number of outstanding reads at the
-backend. The native benchmark bypasses vLLM and GPU copies.
+in both arms. Concurrency is the number of outstanding backend reads.
+
+[CascadeKV](native.cpp) pins 1,024 keys before timing and reads their
+extents directly through the SPDK backend. `ckv-meta` handles eviction.
+The timed reads exclude key lookup, vLLM scheduling and GPU copies.
+[LMCache Disk](disk.py) uses `LocalDiskBackend` with `O_DIRECT`.
+
 Use the [AE setup](../). Verify the SSD addresses, worker core and
 `snapshot_core` in [io.json](io.json) and set `allow_raw_nvme` to true.
 The driver starts `build/ckv-meta` with a fresh pool for each arm.
@@ -23,6 +30,13 @@ CUDA_VISIBLE_DEVICES="${AE_GPUS%%,*}" python AE/Figure11/run.py disk "$OUT/11"
 python AE/Figure11/report.py "$OUT/11"
 ```
 
-`fig11-1mib-summary.csv` reports median paired bandwidth loss by concurrency.
-P99 is the 99th percentile of paired bandwidth losses across runs.
-For P99, add `--pairs 100 --extra-pairs 50` to both runs in a fresh output root.
+Each backend collects 100 valid pairs at each of seven concurrency levels
+(700 pairs per backend, 1,400 total), with up to 50 replacement pairs per point.
+
+`fig11-1mib-pairs.csv` records all attempts. For each valid pair, the report
+computes `loss_pct = 100 × (1 − eviction / headroom)` from the two read
+bandwidths. A negative loss means the eviction run was faster.
+
+`fig11-1mib-summary.csv` reports the mean, P50 and P99 bandwidth loss for
+each backend and concurrency level. P99 uses inclusive linear interpolation
+over the 100 valid paired losses.

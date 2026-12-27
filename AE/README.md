@@ -3,29 +3,72 @@
 Run the experiments from the repository root. Install the
 [baseline dependencies](patches/) for the backends you plan to use.
 
-| Figure | Experiment | Output |
+## Implementation comparison
+
+[![Figures 7 and 8 compare prefill latency, TPOT and bandwidth for the submitted and standalone CascadeKV implementations](images/cascadekv_comparison.png)](images/cascadekv_comparison.pdf)
+
+**Submitted** shows the LMCache-integrated implementation evaluated in the
+paper. **Camera-ready** shows the standalone vLLM connector used by these
+scripts. Both implement the chunked I/O pipeline, read-biased scheduling
+and concurrency control described in Sections 5.2–5.4. The refactor changes
+the vLLM integration and storage runtime.
+
+The [full-resolution chart (PDF)](images/cascadekv_comparison.pdf) compares
+prefill latency, time per output token (TPOT), SSD read bandwidth and
+end-to-end KVCache loading bandwidth. **Agent Trace** refers to the private
+Coding Agent workload.
+
+## Claims and expected runtimes
+
+Budget **17–21 hours** for all public figure runs. Estimates use earlier
+sequential runs on two A100 80 GB GPUs and four PM1743 SSDs.
+They exclude setup, downloads and storage-mode changes.
+
+Figures 7–9 cover the vLLM benchmark and ShareGPT. The Coding Agent trace
+is private and cannot be released.
+
+| Figure and driver | Claim | What to compare | Estimated wall time |
+| --- | --- | --- | --- |
+| [1](Figure1/) · [run.sh](Figure1/run.sh) | End-to-end bandwidth falls below SSD read bandwidth. | In `summary.csv`, divide SSD → GPU bandwidth by SSD → CPU bandwidth. We measured 54.84% for Direct and 17.26% for Mooncake. | 3–6 min for all four cases |
+| [2](Figure2/) · [run.py](Figure2/run.py) | Writes interfere with reads under ShareGPT. | Compare `mean_read_GB_s` in `summary.json`. Expect higher read bandwidth in replay and zero replay write bytes. | 2–4 min for both passes |
+| [7](Figure7-8/) · [run.py](Figure7-8/run.py) | 14.2–28.6% lower prefill vs Disk and 33.4–54.8% vs Mooncake (public workloads). | Compare mean prefill and TPOT for matching inputs in `prefill.csv`. | 5–30 min per case, 5–7 h for 30 cases |
+| [8](Figure7-8/README.md#figure-8-bandwidth) · [same run](Figure7-8/run.py) | 1.88–2.21× Disk and 2.77–3.60× Mooncake E2E bandwidth (public workloads). | Compare `ssd_gib_s` and `e2e_gib_s` in `bandwidth.csv` for the same phase. | Included in Figure 7 |
+| [9](Figure9/) · [run.py](Figure9/run.py) | Full reduced prefill latency by 20.52–49.66% vs Base (public workloads). | Inspect `vs_base_pct` and `vs_previous_pct` in `prefill.csv` for all four stages. | 5–20 min per stage, 4–5 h for 24 cases |
+| [10](Figure10/) · [run.py](Figure10/run.py) | Intermediate chunks can outperform a single whole-block transfer. | Maximize `speedup_vs_whole` in `summary.json`. The paper's best chunks were 4, 1 and 2 MiB for 48, 8 and 24 MiB blocks. | 2–4 min for 1, 2 and 4 SSDs |
+| [11](Figure11/) · [run.py](Figure11/run.py) | Impact of eviction on foreground read bandwidth in CascadeKV and Disk. | Compare mean, P50 and P99 bandwidth loss in `fig11-1mib-summary.csv`. Each pair uses 1 MiB reads and 16 MiB/s of background writes, with eviction enabled in one run. | 8–9 h for 100 pairs per point across both backends |
+
+**Scope.** Figures 7 and 8 share 3 models × 2 public workloads × 5 backends.
+Figure 9 uses 3 models × 2 public workloads × 4 stages. The ranges above cover
+the standalone implementation on the two public workloads (`vLLM` and
+`ShareGPT`) and exclude the private Coding Agent trace. Figure 10 isolates a
+single block. [Figure 11](Figure11/) collects 100 valid pairs per backend at
+each of seven concurrency levels.
+
+**Comparison.** Require exact request counts and matching inputs across
+backends. Use the [output checks](#validate-the-output) for Figures 1, 2,
+10 and 11. Figure 11 allows ±5% around the target write rate. For noisy
+performance comparisons, repeat the affected cases three times and report
+the median and range. If the difference changes sign, report it as
+inconclusive. Use the ranges above for context.
+
+Figures 3–6 illustrate the design. The [functional guide](functional.md)
+maps Sections 5.2–5.5 to the source code.
+
+### Functional checks
+
+| Check | What to verify | Estimated time |
 | --- | --- | --- |
-| [1](Figure1/) | Single-request replay and SPDK reference | Bandwidth per transfer stage (GiB/s) |
-| [2](Figure2/) | ShareGPT replay with LMCache Disk | RAID read and write time series (GB/s) |
-| [7](Figure7-8/) | Prefill latency | Mean prefill and TTFT (ms), prefill reduction (%) |
-| [8](Figure7-8/README.md#figure-8-bandwidth) | KVCache loading | SSD read and end-to-end bandwidth (GiB/s), mean TPOT (ms/token) |
-| [9](Figure9/) | CascadeKV ablation | Mean prefill and TTFT (ms), TPOT (ms/token), prefill reduction by stage (%) |
-| [10](Figure10/) | Single-block SPDK and CUDA pipeline | Latency and speedup by chunk size |
-| [11](Figure11/) | Continuous eviction under a paced writer | Bandwidth and paired loss by concurrency |
+| [Getting Started](../docs/getting-started.md) | All host tests pass without dedicated hardware. | About 30 min including the build |
+| [io_uring](../docs/io_uring.md#persistent-pools) | A valid functional check of writes, recovery and prefix reuse on a mounted filesystem without raw NVMe access. | 5–10 min |
+| [SPDK](#verify-spdk-on-two-gpus-and-four-ssds) | 90 requests and physical reads on both ranks. | 10–15 min, one Figure 7–8 case |
+| [Ascend NPU](../docs/ascend.md) · [verify-ascend.sh](../examples/qwen2.5-14b-tp1/verify-ascend.sh) | Check identical tokens and transfer counts with Qwen2.5-14B, one NPU and one SSD. | Allow 2–5 min |
 
-Figures 3–6 illustrate the design and have no experiment scripts.
-
-The [functional guide](functional.md) maps Sections 5.2–5.5 of the paper
-to the corresponding source files.
-The [io_uring backend](../docs/io_uring.md#persistent-pools) is a valid
-functional check for KVCache writes, restart recovery and prefix reuse on a
-mounted filesystem without raw NVMe access. Use SPDK for the paper's NVMe
-scheduling and performance experiments.
+Use SPDK for the paper's NVMe scheduling and performance experiments.
 
 ## Prepare the host
 
 Use a Linux host with a CUDA 13 development environment, Python 3.12,
-the [build prerequisites](../README.md#quickstart), numactl, jq, ripgrep
+the [build prerequisites](../docs/quickstart.md), numactl, jq, ripgrep
 and util-linux. Keep results, model weights and the input trace **outside**
 the experimental array. Pick a new output root for each run.
 
@@ -58,7 +101,7 @@ corresponding Linux MD device.
 > verify every PCI address in [bdev.json](bdev.json) and [Figure 11](Figure11/io.json).
 > For Figures 7–9 and 11 the [driver](ckv_service.py) starts its own
 > `ckv-meta --recreate-blobstore` for each CascadeKV case. This destroys
-> the prior pool. Keep the [Quickstart](../README.md#quickstart) pool
+> the prior pool. Keep the [Quickstart](../docs/quickstart.md) pool
 > separate and stop any service using the benchmark drives.
 
 Replace each `YOUR_NVME_BDF_*` with a distinct scratch SSD address.
@@ -67,7 +110,7 @@ SPDK driver before the native runs. Only one benchmark may use the drives.
 
 ## Build the native dependencies
 
-Follow the [Quickstart](../README.md#quickstart) to build SPDK and export
+Follow the [Quickstart](../docs/quickstart.md) to build SPDK and export
 the library path. From the repository root, run
 
 ```bash
@@ -82,9 +125,6 @@ nonstandard CUDA installation.
 
 ## Figures 7–9
 
-The public scripts for Figures 7–9 cover only ShareGPT and the vLLM benchmark.
-The Coding Agent trace used in the paper is private and cannot be released.
-
 Install the connector with `python -m pip install '.[vllm]'` and follow the
 [baseline instructions](patches/). Check that `ckv-meta` is on `PATH`.
 Choose two GPUs and three CPU cores on the same NUMA node. Set `AE_IO_MASK`
@@ -92,8 +132,9 @@ to the two worker cores and `AE_SNAPSHOT_CORE` to the third. If omitted,
 the service core defaults to the core after the highest set bit in the mask.
 The driver reserves the same three cores across backends. Figures 7–9 use
 synchronous KVCache restore and synchronous vLLM scheduling for every case.
-[Figure 9](Figure9/) enables features cumulatively across `base`, `cc`,
-`cc_scheduler` and `full`. Only `full` overlaps chunked SSD reads with GPU
+Figures 7–8 enable vLLM GPU prefix caching. [Figure 9](Figure9/) disables
+it in all four stages to isolate KVCache reuse from host memory and SSDs.
+The stages are cumulative. Only `full` overlaps chunked SSD reads with GPU
 copies within each restore.
 
 Figures 7–9 use 25 GiB of private staging per rank. For TP2, reserve
@@ -158,6 +199,7 @@ sets of equivalent drives.
 
 ## Validate the output
 
+Run `python tests/test_prefill.py` to check the prefill drivers offline.
 Run `python AE/check.py "$OUT"` after completing Figures 1, 2, 10 and 11.
 It recomputes both bandwidth reports, checks the ShareGPT intervals and
 recomputes the chunk medians from every recorded repetition. No storage

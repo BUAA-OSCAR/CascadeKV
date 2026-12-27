@@ -1,5 +1,7 @@
 # Figure 10 · Single-block pipeline
 
+[Claims and expected runtimes](../README.md#claims-and-expected-runtimes) · 2–4 min for all three drive counts.
+
 Use the [SPDK build](../). Each sample loads one 48, 8 or
 24 MiB block on the first GPU in `AE_GPUS`.
 

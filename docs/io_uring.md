@@ -308,8 +308,7 @@ also accounts for the upper end of the measured range.
 ### Storage layout
 
 Use a mounted filesystem that supports 4 KiB-aligned direct I/O,
-preallocation and directory sync. The [upstream guide](https://github.com/BUAA-OSCAR/CascadeKV/blob/3bb54193f82ae21de3d357e45d9e308d2078d3e0/docs/io_uring.md#storage-layout)
-reports tests on ext4, XFS, F2FS and Btrfs.
+preallocation and directory sync. Tested on ext4, XFS, F2FS and Btrfs.
 Calibration supports a single SSD or an equal-size Linux MD RAID0.
 
 CascadeKV stores the cache in files of about 1 GiB each. Set `capacity`
@@ -367,5 +366,4 @@ Older binaries cannot reopen the upgraded snapshots. Keep a separate copy
 before upgrading if you need to use an older binary again.
 
 Both TP=1 and TP=2 are supported. Use a separate pool when changing TP.
-The [upstream cross-TP layouts](https://github.com/BUAA-OSCAR/CascadeKV/blob/3bb54193f82ae21de3d357e45d9e308d2078d3e0/docs/io_uring.md#changing-chunk-size-or-tp)
-are experimental and unavailable in this build.
+Cross-TP layouts are experimental and unavailable in this build.

@@ -1,5 +1,7 @@
 # Figure 2 · ShareGPT I/O
 
+[Claims and expected runtimes](../README.md#claims-and-expected-runtimes) · 2–4 min for both passes.
+
 Use [LMCache Disk](../patches/) with Qwen2.5-14B, TP2 and an idle
 [RAID0 array](../). Keep port 8162 free.
 

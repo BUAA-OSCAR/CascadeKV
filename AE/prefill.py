@@ -49,7 +49,7 @@ def options(model, backend, connector, env):
         gpu_memory_utilization=0.80 if backend == "gds" else 0.90,
         max_num_seqs=64,
         max_model_len=100256,
-        enable_prefix_caching=True,
+        enable_prefix_caching=backend not in STAGES,
         async_scheduling=False,
         hf_overrides=overrides,
         kv_transfer_config=connector,
@@ -181,10 +181,15 @@ def phase_tpot(rows, workload, mean):
 def report(parent, figure, model, workload):
     summaries = {}
     reference = None
+    prefix_caching = figure == "7-8"
     for case in CASES[figure]:
         root = parent / case
         result = read(root / "requests.json")
         config = read(root / "engine.json")
+        if config.get("enable_prefix_caching") is not prefix_caching:
+            raise ValueError(
+                f"expected enable_prefix_caching={prefix_caching} for Figure {figure} ({case})"
+            )
         if case in NATIVE_CASES:
             extra = config["kv_transfer_config"]["kv_connector_extra_config"]
             stage = "full" if case == "cascadekv" else case

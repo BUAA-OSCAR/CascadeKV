@@ -61,6 +61,13 @@ class PrefillTest(unittest.TestCase):
                 self.assertIs(args["async_restore"], False)
                 options = prefill.options(model, stage, config, {"MODEL_ROOT": "."})
                 self.assertIs(options["async_scheduling"], False)
+                self.assertIs(options["enable_prefix_caching"], stage == "cascadekv")
+                flag = (
+                    "--enable-prefix-caching"
+                    if stage == "cascadekv"
+                    else "--no-enable-prefix-caching"
+                )
+                self.assertIn(flag, prefill.server(options, 1234))
                 cfg = prefill.read(Path(args["io_config"]))
                 self.assertEqual(cfg["read_priority"], stage not in ("base", "cc"))
                 self.assertEqual(cfg["auto_calibrate"], args["stage"] == "full")
@@ -270,6 +277,10 @@ class PrefillTest(unittest.TestCase):
                     report()
                 prefill.write(disk, config)
             path = root / "engine.json"
+            prefill.write(path, dict(engine, enable_prefix_caching=figure == "9"))
+            with self.assertRaisesRegex(ValueError, "enable_prefix_caching"):
+                report()
+            prefill.write(path, engine)
             for key in ("async_restore", "async_scheduling", "stage"):
                 invalid = prefill.read(path)
                 if key == "async_scheduling":

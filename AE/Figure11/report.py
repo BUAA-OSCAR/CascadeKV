@@ -117,13 +117,12 @@ for backend in ("cascadekv", "disk"):
                 head.append(a["read_gib_s"])
                 evict.append(b["read_gib_s"])
         assert len(losses) == cell["pairs"]
-        if cell.get("target", 3) >= 100:
-            # Inclusive linear interpolation at position 0.99 * (n - 1).
-            tail = (
-                quantiles(losses, n=100, method="inclusive")[98]
-                if len(losses) >= 100
-                else None
-            )
+        # P99 interpolates at 0.99 * (n - 1) across valid paired losses.
+        p99 = (
+            quantiles(losses, n=100, method="inclusive")[-1]
+            if len(losses) >= 100
+            else None
+        )
         rows.append(
             dict(
                 backend=backend,
@@ -138,7 +137,7 @@ for backend in ("cascadekv", "disk"):
                 max_loss_pct=max(losses, default=None),
                 valid=len(losses),
                 attempted=len(trials),
-                **({"p99_loss_pct": tail} if cell.get("target", 3) >= 100 else {}),
+                **({"p99_loss_pct": p99} if cell.get("target", 3) >= 100 else {}),
             )
         )
 
