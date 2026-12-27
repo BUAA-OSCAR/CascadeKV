@@ -58,7 +58,7 @@ void set_read_budget(Lane* lane, uint64_t bytes);
 // The caller owns the client, host regions and GPU pools through the last
 // finish. A single thread drives each NVMe client. Supply
 // CKV_IO_BURST entries to drive() for completions that belong to
-// other operations. Split uses parts=0 for the CPU barrier, or 1..32 pieces for
+// other operations. Split uses parts=0 for the CPU barrier and parts>0 for
 // streaming. The caller joins both ranks between wait_cpu() and finish() for a
 // barrier. Split updates the input lengths and skips in place. For n blocks,
 // optional output arrays passed to finish() require n * max(1, parts) entries.
@@ -83,7 +83,8 @@ int cascadekv_lane_finish(Lane* l, Request* r, Row* rows, FenceTiming* timing,
                           Profile* profiles, Summary* total, int cancel);
 void cascadekv_lane_kick(Lane* l);
 int cascadekv_lane_busy(Lane* l);
-int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle);
+int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle,
+                         WritePressure pressure = WritePressure::Normal);
 Queue* cascadekv_mla_queue_create_pipelined(const uint64_t* ptrs,
                                             int64_t layers, int64_t width,
                                             int64_t capacity, int device,

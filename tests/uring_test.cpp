@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Standalone test only creates files under a new temporary directory.
-#include "../cascadekv-core/uring/file_blob.h"
-#include "../cascadekv-core/snapshot.h"
+#include "file_blob.h"
+#include "ckv/snapshot.h"
+#include "stats.h"
 #include "ckv/io.h"
 #include <filesystem>
 #include <fstream>
@@ -32,17 +33,18 @@ struct Scratch {
   }
 };
 void run(uint64_t block, uint64_t expected_piece, uint64_t last,
-         double control_us = 0) {
+         double control_us = 0, bool priority = true) {
   const auto capacity = last + 1;
   Scratch tmp;
   const auto config = tmp.path / "io.json";
   auto path = tmp.path / "store";
   std::ofstream file_config(config);
   file_config << R"({"backend":"io_uring","storage_path":)" << path
-                        << R"(,"block_bytes":)" << block
-                        << R"(,"capacity":)" << capacity
-                        << R"(,"read_qd":32,"ranks":1,
-         "read_priority":true,"cores":[0],"snapshot_core":1)";
+              << R"(,"block_bytes":)" << block << R"(,"capacity":)" << capacity
+              << R"(,"read_qd":32,"ranks":1,
+         "read_priority":)"
+              << std::boolalpha << priority
+              << R"(,"cores":[0],"snapshot_core":1)";
   if (control_us)
     file_config << R"(,"chunk_sizing":{"method":"paper","ssd_gib_s":8,)"
                 << R"("h2d_gib_s":16,"dseq_kib":128,"ssd_count":2,)"
@@ -193,8 +195,20 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
   expected[id] = block;
   ckv_result result{};
   REQUIRE(ckv_poll(c, &result, 1) == 0);
-  REQUIRE(ckv_uring_counters(c).writes == count);
+  REQUIRE(ckv_uring_counters(c).writes ==
+          count + (priority ? 0 : std::min<uint64_t>(32, count / 2)));
   drain();
+  if (priority) {
+    // An aged write gets one credit even when reads could fill the ring.
+    auto writes = ckv_uring_counters(c).writes;
+    REQUIRE(!ckv_write(c, 1, ref, 0, 0, block, &id));
+    expected[id] = block;
+    REQUIRE(!ckv_read(c, capacity, ref, stride, 0, block, &id));
+    expected[id] = block;
+    REQUIRE(ckv_poll(c, &result, 1, WritePressure::Aged) == 0);
+    REQUIRE(ckv_uring_counters(c).writes == writes + 1);
+    drain();
+  }
   // EOF on the payload boundary is valid. A missing 4 KiB must fail.
   REQUIRE(!ckv_read(c, capacity, ref, 0, 0, block, &id));
   expected[id] = block;
@@ -211,10 +225,14 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
   fs::resize_file(second, block);
   REQUIRE(!ckv_free(c, ref));
   owner.reset();
+  std::vector<uint32_t> retiring{3, 4};
+  REQUIRE(device->retire(retiring) && retiring.empty());
+  REQUIRE(!device->retire(retiring) &&
+          retiring == std::vector<uint32_t>({3, 4}));
   state.save({{0, 1, "key-a", {last}}});  // A, generation 2
   state.save({{1, 2, "key-b", {capacity}}});  // B, generation 3
   device.reset();
-  REQUIRE(identity.find("uring-v2/") == 0);
+  REQUIRE(identity.find("uring-v3/") == 0);
   auto v3 = cfg;
   v3.format = Profile::Format::Native;
   v3.calibration_input = config.string();
@@ -267,12 +285,12 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
   for (auto format : {Profile::Format::Qwen, Profile::Format::Mla}) {
     v3.format = format;
     v3.block_bytes = v3.global_heads() ? 48 * MiB : 7962624;
-    v3.paper_chunk_bytes = MiB;
+    v3.sizing = {};
     auto two = v3;
     two.ranks = 2;
     two.cores.push_back(2);
     if (two.global_heads()) two.block_bytes /= 2;
-    two.paper_chunk_bytes = MiB / 2;
+    two.sizing = {8, 16, .25, 256, 2, 128, 256};
     REQUIRE(two.storage_identity() == v3.storage_identity());
     REQUIRE(two.identity() != v3.identity());
     REQUIRE(two.disk_bytes() == v3.disk_bytes());
@@ -380,11 +398,50 @@ void staging_budget() {
   }
 }
 
+void migrate() {
+  Scratch tmp;
+  auto dir = tmp.path / "files";
+  auto config = tmp.path / "io.json";
+  std::ofstream(config)
+      << R"({"backend":"io_uring","storage_path":)" << dir
+      << R"(,"block_bytes":50331648,"ranks":1,"capacity":2,"cores":[0],"snapshot_core":1,"read_priority":true})";
+  auto initial = Profile::load(config.c_str());
+  auto device = open_snapshot_device(initial, "first");
+  const std::string model("m\0odel", 6);
+  std::string legacy = model + "uring-v2/1/2/50331648/1048576/" + dir.string();
+  Snapshot old(*device, 2, 1, legacy);
+  REQUIRE(old.load().empty());
+  old.save({{0, 7, "prefix", {1}}});
+  device.reset();
+  // v2 recorded the previous rounding decision with the measurements.
+  std::ofstream(dir / "calibration.json")
+      << R"({"block_bytes":50331648,"ranks":1,"chunk_bytes":1048576,"chunk_sizing":{"ssd_count":1,"stripe_kib":128,"dseq_kib":128,"dseq_max_kib":4096,"control_us":1,"h2d_gib_s":24,"ssd_gib_s":8}})";
+  auto current = Profile::load(config.c_str());
+  REQUIRE(initial.chunk_bytes() == MiB && current.chunk_bytes() == 2 * MiB);
+  REQUIRE(initial.storage_identity() == current.storage_identity());
+  REQUIRE(initial.identity() != current.identity());
+  for (int i = 0; i < 2; ++i) {
+    device = open_snapshot_device(current, "next");
+    bool rejected = false;
+    try {
+      Snapshot(*device, 2, 1, "wrong" + current.storage_identity()).load();
+    } catch (const std::runtime_error&) {
+      rejected = true;
+    }
+    REQUIRE(rejected);
+    auto rows =
+        Snapshot(*device, 2, 1, model + current.storage_identity()).load();
+    REQUIRE(rows.size() == 1 && rows[0].key == "prefix" &&
+            rows[0].version == 7 && rows[0].extents[0] == 1);
+    device.reset();
+  }
+}
 int main() try {
+  migrate();
   staging_budget();
   run(48 * MiB, MiB, 21);
   run(47 * MiB, 2 * MiB, 22, 4);
-  run(7776 * 1024, MiB, 135);
+  run(7776 * 1024, MiB, 135, 0, false);
   run(7776 * 1024, MiB / 2, 135, 2);
   run(48 * MiB, MiB / 2, 21, .25);
 } catch (const std::exception& e) {

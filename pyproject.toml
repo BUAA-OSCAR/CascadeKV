@@ -5,7 +5,7 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "cascadekv"
 version = "0.1.0"
-description = "Native SPDK-backed KVCache connector for vLLM"
+description = "Native vLLM KVCache connector with SPDK and io_uring storage"
 readme = "README.md"
 license = {file = "LICENSE"}
 requires-python = ">=3.10"

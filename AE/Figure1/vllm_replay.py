@@ -18,6 +18,7 @@ def main(model, out):
         tensor_parallel_size=2,
         enforce_eager=True,
         enable_prefix_caching=False,
+        async_scheduling=False,
         trust_remote_code=True,
         max_num_seqs=1,
         max_model_len=len(ids) + 256,

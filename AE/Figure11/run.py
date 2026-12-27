@@ -79,6 +79,7 @@ def main():
     if args.backend == "cascadekv":
         exe = args.build.resolve() / "ckv-evict"
     else:
+        os.environ["LMCACHE_TRACK_USAGE"] = "false"
         from disk import run
 
         dev = disk_device(args.raid)

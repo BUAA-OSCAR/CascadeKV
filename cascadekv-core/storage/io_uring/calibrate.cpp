@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Offline probe. Only a private scratch file is written, never a device.
-#include "paper_chunk.h"
-#include <cuda_runtime_api.h>
-#include <json-c/json.h>
+#include "ckv/profile.h"
+#include "../config.h"
+#include "../cuda_probe.h"
 #include <liburing.h>
 #include <linux/btrfs.h>
 #include <linux/magic.h>
@@ -18,22 +18,18 @@
 #include <cerrno>
 #include <filesystem>
 #include <fstream>
-#include <memory>
+#include <string_view>
 #include <numeric>
 #include <system_error>
 
 namespace {
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
-using Json = std::unique_ptr<json_object, decltype(&json_object_put)>;
 constexpr size_t MiB = 1ull << 20, pool = 256 * MiB;
 constexpr double GiB = 1ull << 30;
 
 void require(bool ok, const char* error) {
   if (!ok) throw std::runtime_error(error);
-}
-void cuda_ok(cudaError_t rc) {
-  if (rc != cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
 }
 void check(int rc, const char* where) {
   if (rc < 0) throw std::system_error(-rc, std::generic_category(), where);
@@ -78,8 +74,8 @@ fs::path backing_device(int fd) {
     id += hex[info.fsid[i] & 15];
   }
   fs::path dev;
-  for (const auto& entry : fs::directory_iterator(
-           fs::path("/sys/fs/btrfs") / id / "devices")) {
+  for (const auto& entry :
+       fs::directory_iterator(fs::path("/sys/fs/btrfs") / id / "devices")) {
     require(dev.empty(), "expected one Btrfs backing device");
     dev = fs::canonical(entry.path());
   }
@@ -107,12 +103,14 @@ struct Layout {
     require(value<std::string>(md / "level") == "raid0", "expected RAID0");
     stripe = value<size_t>(md / "chunk_size");
     auto n = value<size_t>(md / "raid_disks");
-    require(n && n <= 128 && stripe && stripe % 4096 == 0 &&
-                stripe <= 8 * MiB / n, "unsupported stripe geometry");
+    require(
+        n && n <= 128 && stripe && stripe % 4096 == 0 && stripe <= 8 * MiB / n,
+        "unsupported stripe geometry");
     for (size_t i = 0; i < n; ++i) {
       auto slot = md / ("rd" + std::to_string(i));
-      require(value<uint64_t>(slot / "size") == value<uint64_t>(md / "rd0/size"),
-              "unequal RAID0 zones need a manual profile");
+      require(
+          value<uint64_t>(slot / "size") == value<uint64_t>(md / "rd0/size"),
+          "unequal RAID0 zones need a manual profile");
       add(fs::canonical(slot / "block"));
     }
   }
@@ -126,7 +124,8 @@ struct Scratch {
       auto name = (dir / ".ckv-calibrate-XXXXXX").string();
       fd = mkostemp(name.data(), O_DIRECT | O_CLOEXEC);
       if (fd >= 0 && unlink(name.c_str()))
-        throw std::system_error(errno, std::generic_category(), "unlink scratch");
+        throw std::system_error(errno, std::generic_category(),
+                                "unlink scratch");
     }
     check(fd < 0 ? -errno : 0, "open direct scratch file");
   }
@@ -206,76 +205,32 @@ double median(std::vector<double> v) {
   return v.at(v.size() / 2);
 }
 
-struct Gpu {
-  void* device = nullptr;
-  cudaStream_t stream = nullptr;
-  cudaEvent_t begin = nullptr, end = nullptr;
-  void* host = nullptr;
-
-  void init(int ordinal, size_t bytes, size_t reference) {
-    cuda_ok(cudaSetDevice(ordinal));
-    cuda_ok(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    cuda_ok(cudaEventCreate(&begin));
-    cuda_ok(cudaEventCreate(&end));
-    cuda_ok(cudaMalloc(&device, std::max(4 * MiB, reference)));
-    cuda_ok(cudaMallocHost(&host, bytes));
-    require(uintptr_t(host) % 4096 == 0, "unaligned pinned memory");
-  }
-  ~Gpu() {
-    if (stream) cudaStreamSynchronize(stream);
-    if (device) cudaFree(device);
-    if (host) cudaFreeHost(host);
-    if (begin) cudaEventDestroy(begin);
-    if (end) cudaEventDestroy(end);
-    if (stream) cudaStreamDestroy(stream);
-  }
-  std::pair<double, double> measure(size_t reference) {
-    std::vector<double> rates, issue;
-    for (int i = 0; i < 9; ++i) {
-      cuda_ok(cudaEventRecord(begin, stream));
-      for (int j = 0; j < 16; ++j)
-        cuda_ok(cudaMemcpyAsync(device, host, 4 * MiB, cudaMemcpyHostToDevice,
-                                stream));
-      cuda_ok(cudaEventRecord(end, stream));
-      cuda_ok(cudaEventSynchronize(end));
-      float ms;
-      cuda_ok(cudaEventElapsedTime(&ms, begin, end));
-      auto start = cpu_ns();
-      for (int j = 0; j < 16; ++j)
-        cuda_ok(cudaMemcpyAsync(device, host, reference, cudaMemcpyHostToDevice,
-                                stream));
-      auto cpu = cpu_ns() - start;
-      cuda_ok(cudaStreamSynchronize(stream));
-      if (i >= 2) {
-        rates.push_back(64 * MiB / GiB * 1000 / ms);
-        issue.push_back(double(cpu) / 16000);
-      }
-    }
-    return {mean(rates), mean(issue)};
-  }
-};
-
-ckv::PaperInputs probe(Scratch& scratch, int gpu, unsigned qd, double threshold,
-                       size_t reference, int rounds) {
+ckv::ChunkSizingInputs probe(Scratch& scratch, size_t block, int gpu,
+                             unsigned qd, double threshold, size_t reference,
+                             int rounds) {
   Layout layout(scratch.fd);
   const size_t n = layout.members;
   const auto width = layout.stripe * n;
-  const auto cap = std::min(8 * MiB, pool / qd);
-  require(width <= cap, "stripe * QD exceeds 256 MiB");
+  const auto cap = std::min({8 * MiB, block, pool / qd});
+  require(width <= cap,
+          "one full stripe must fit in the block and per-read budget");
   std::vector<size_t> sizes;
   for (auto b = width; b <= cap; b *= 2) sizes.push_back(b);
-  require(sizes.size() >= 2, "need at least two sizes; reduce QD");
-  fprintf(stderr, "members=%zu stripe_KiB=%zu qd=%u threshold=%.3f\n",
-          n, layout.stripe / 1024, qd, threshold);
+  fprintf(stderr, "members=%zu stripe_KiB=%zu qd=%u threshold=%.3f\n", n,
+          layout.stripe / 1024, qd, threshold);
   if (!reference) reference = width;
-  require(reference <= cap && reference % 4096 == 0,
-          "control size must be 4 KiB aligned and fit the probe buffer at this QD");
+  require(
+      reference <= cap && reference % 4096 == 0,
+      "control size must be 4 KiB aligned and fit the probe buffer at this QD");
   fprintf(stderr, "control reference=%zu KiB\n", reference / 1024);
-  Gpu g;
-  g.init(gpu, std::max(4 * MiB, std::max(sizes.back(), reference) * qd), reference);
+  ckv::CudaProbe g;
+  g.init(gpu, std::max(4 * MiB, std::max(sizes.back(), reference) * qd),
+         reference);
+  require(uintptr_t(g.host) % 4096 == 0, "unaligned pinned memory");
   auto* buf = static_cast<char*>(g.host);
   scratch.prepare(buf);
-  fprintf(stderr, "ckv-calibrate: measuring H2D and control (7 samples each)\n");
+  fprintf(stderr,
+          "ckv-calibrate: measuring H2D and control (7 samples each)\n");
   auto h2d = g.measure(reference);
   std::vector<double> clock;
   for (int i = 0; i < 501; ++i) {
@@ -291,7 +246,8 @@ ckv::PaperInputs probe(Scratch& scratch, int gpu, unsigned qd, double threshold,
     control.push_back(ring.read(scratch.fd, buf, qd, reference, .015).issue_us);
   std::vector<double> samples(sizes.size());
   for (int pass = 0; pass < rounds; ++pass) {
-    fprintf(stderr, "ckv-calibrate: SSD round %d/%d (KiB=GiB/s)", pass + 1, rounds);
+    fprintf(stderr, "ckv-calibrate: SSD round %d/%d (KiB=GiB/s)", pass + 1,
+            rounds);
     for (size_t j = 0; j < sizes.size(); ++j) {
       const auto i = pass % 2 ? sizes.size() - 1 - j : j;
       const auto r = ring.read(scratch.fd, buf, qd, sizes[i], .032);
@@ -302,8 +258,8 @@ ckv::PaperInputs probe(Scratch& scratch, int gpu, unsigned qd, double threshold,
   }
   for (size_t i = 0; i < sizes.size(); ++i) {
     samples[i] /= rounds;
-    fprintf(stderr, "%5zu KiB: %6.2f GiB/s aggregate mean\n",
-            sizes[i] / 1024, samples[i]);
+    fprintf(stderr, "%5zu KiB: %6.2f GiB/s aggregate mean\n", sizes[i] / 1024,
+            samples[i]);
   }
   const auto window = ckv::sequential_window(samples, threshold);
   const auto lower = sizes[window.first] / 1024;
@@ -312,58 +268,49 @@ ckv::PaperInputs probe(Scratch& scratch, int gpu, unsigned qd, double threshold,
   double io = mean(control) - 2 * timer;
   double copy = h2d.second - timer / 16;
   require(io > 0 && copy > 0, "unstable CPU clock; retry");
-  fprintf(stderr, "SSD=%.3f H2D=%.3f GiB/s Dseq=%zu..%zu KiB/SSD "
-                  "Tctrl=%.3f+%.3f us\n",
+  fprintf(stderr,
+          "SSD=%.3f H2D=%.3f GiB/s Dseq=%zu..%zu KiB/SSD "
+          "Tctrl=%.3f+%.3f us\n",
           window.peak, h2d.first, lower / n, upper / n, io, copy);
-  fprintf(stderr, "Qualified I/O range=%zu..%zu KiB (%.1f%% of peak)\n",
-          lower, upper, threshold * 100);
-  return {window.peak, h2d.first, io + copy, lower / n, n,
+  fprintf(stderr, "Qualified I/O range=%zu..%zu KiB (%.1f%% of peak)\n", lower,
+          upper, threshold * 100);
+  return {window.peak,          h2d.first, io + copy, lower / n, n,
           layout.stripe / 1024, upper / n};
-}
-int64_t integer(json_object* obj, const char* key, int64_t fallback) {
-  json_object* v;
-  if (!json_object_object_get_ex(obj, key, &v)) return fallback;
-  require(json_object_is_type(v, json_type_int), key);
-  return json_object_get_int64(v);
-}
-std::string str(json_object* obj, const char* key) {
-  json_object* v = json_object_object_get(obj, key);
-  require(json_object_is_type(v, json_type_string), key);
-  return json_object_get_string(v);
 }
 }  // namespace
 
 int main(int argc, char** argv) try {
   auto start = Clock::now();
   if (argc < 2 || std::string(argv[1]) == "--help") {
-    fprintf(stderr, "Usage: ckv-calibrate INPUT.json [--gpu 0] [--rounds 5] [--threshold 0.95] [--control-kib N]\n"
-                    "Writes a calibrated copy to stdout. Use an idle GPU and "
-                    "256 MiB of free scratch space. Never redirect over INPUT.\n");
+    fprintf(stderr,
+            "Usage: ckv-calibrate INPUT.json [--gpu 0] [--rounds 5] "
+            "[--threshold 0.95] [--control-kib N]\n"
+            "Writes a calibrated copy to stdout. Use an idle GPU and "
+            "256 MiB of free scratch space. Never redirect over INPUT.\n");
     return argc < 2 ? 2 : 0;
   }
-  Json root(json_object_from_file(argv[1]), json_object_put);
-  require(json_object_is_type(root.get(), json_type_object), "invalid input JSON");
-  auto* io = json_object_object_get(root.get(), "io");
+  ckv::Json root(json_object_from_file(argv[1]), json_object_put);
+  require(json_object_is_type(root.get(), json_type_object),
+          "invalid input JSON");
+  ckv::Config cfg{root.get()}, io = cfg;
   fs::path dir;
-  if (io) {
-    require(json_object_is_type(io, json_type_object), "invalid io");
-    dir = str(root.get(), "scratch_mount");
-    if (json_object_object_get(root.get(), "scratch_subdir"))
-      dir /= str(root.get(), "scratch_subdir");
+  if (cfg.has("io")) {
+    io = {cfg.field("io", json_type_object)};
+    dir = cfg.text("scratch_mount");
+    if (cfg.has("scratch_subdir")) dir /= cfg.text("scratch_subdir");
   } else {
-    io = root.get();
-    dir = str(io, "storage_path");
+    dir = io.text("storage_path");
     if (!fs::exists(dir)) dir = dir.parent_path();
   }
-  require(dir.is_absolute() && fs::canonical(dir) != "/" && fs::is_directory(dir),
-          "need an existing scratch directory");
-  require(str(io, "backend") == "io_uring", "expected io_uring");
-  auto qd = integer(io, "read_qd", 32);
-  auto block = integer(io, "block_bytes", 0);
-  auto budget = integer(io, "kbudget_mib", 0);
-  require(qd > 0 && qd <= 128 && block > 0 && block <= (1 << 30) &&
-              block % 4096 == 0 && budget >= 0 && budget <= INT32_MAX,
-          "invalid read_qd, block_bytes or kbudget_mib");
+  require(
+      dir.is_absolute() && fs::canonical(dir) != "/" && fs::is_directory(dir),
+      "need an existing scratch directory");
+  require(std::string_view(io.text("backend")) == "io_uring",
+          "expected io_uring");
+  const auto qd = io.has("read_qd") ? io.number("read_qd", ckv::Profile::max_qd)
+                                    : ckv::Profile::default_qd;
+  const auto block = io.number("block_bytes", 1ll << 30);
+  require(block % 4096 == 0, "invalid block_bytes");
   int gpu = 0, rounds = 5;
   double threshold = .95;
   size_t reference = 0;
@@ -371,37 +318,43 @@ int main(int argc, char** argv) try {
     require(i + 1 < argc, "missing option value");
     std::string key(argv[i]), arg(argv[i + 1]);
     size_t used = 0;
-    if (key == "--gpu") gpu = std::stoi(arg, &used);
+    if (key == "--gpu")
+      gpu = std::stoi(arg, &used);
     else if (key == "--rounds") {
       rounds = std::stoi(arg, &used);
       require(rounds >= 1 && rounds <= 50, "expected --rounds in [1, 50]");
-    } else if (key == "--threshold") threshold = std::stod(arg, &used);
+    } else if (key == "--threshold")
+      threshold = std::stod(arg, &used);
     else if (key == "--control-kib") {
       auto kib = std::stoi(arg, &used);
       require(kib > 0 && kib <= 8192 && kib % 4 == 0, "invalid --control-kib");
       reference = size_t(kib) * 1024;
-    } else throw std::invalid_argument("unknown option: " + key);
+    } else
+      throw std::invalid_argument("unknown option: " + key);
     require(used == arg.size() && gpu >= 0 && threshold > 0 && threshold <= 1,
             "invalid option value");
   }
   Scratch scratch(dir);
-  auto p = probe(scratch, gpu, qd, threshold, reference, rounds);
-  auto choice = ckv::paper_chunk(block, p);
+  auto p = probe(scratch, block, gpu, qd, threshold, reference, rounds);
+  auto choice = ckv::select_chunk_size(block, p);
   fprintf(stderr, "Eq6=%.1f Eq7=%lu Eq8=%.1f selected=%lu KiB elapsed=%.3fs\n",
           choice.optimum / 1024, choice.minimum / 1024, choice.target / 1024,
           choice.bytes / 1024, elapsed(start));
-  require(!budget || uint64_t(budget) * MiB >= choice.bytes,
-          "kbudget_mib cannot hold the selected chunk");
   auto* sizing = json_object_new_object();
-  json_object_object_add(io, "chunk_sizing", sizing);
-  json_object_object_add(sizing, "method", json_object_new_string("paper"));
-  json_object_object_add(sizing, "control_us", json_object_new_double(p.control_us));
-  json_object_object_add(sizing, "ssd_gib_s", json_object_new_double(p.ssd_gib_s));
-  json_object_object_add(sizing, "h2d_gib_s", json_object_new_double(p.h2d_gib_s));
+  json_object_object_add(io.obj, "chunk_sizing", sizing);
+  json_object_object_add(sizing, "control_us",
+                         json_object_new_double(p.control_us));
+  json_object_object_add(sizing, "ssd_gib_s",
+                         json_object_new_double(p.ssd_gib_s));
+  json_object_object_add(sizing, "h2d_gib_s",
+                         json_object_new_double(p.h2d_gib_s));
   json_object_object_add(sizing, "dseq_kib", json_object_new_int64(p.dseq_kib));
-  json_object_object_add(sizing, "dseq_max_kib", json_object_new_int64(p.dseq_max_kib));
-  json_object_object_add(sizing, "ssd_count", json_object_new_int64(p.ssd_count));
-  json_object_object_add(sizing, "stripe_kib", json_object_new_int64(p.stripe_kib));
+  json_object_object_add(sizing, "dseq_max_kib",
+                         json_object_new_int64(p.dseq_max_kib));
+  json_object_object_add(sizing, "ssd_count",
+                         json_object_new_int64(p.ssd_count));
+  json_object_object_add(sizing, "stripe_kib",
+                         json_object_new_int64(p.stripe_kib));
   puts(json_object_to_json_string_ext(root.get(), JSON_C_TO_STRING_PRETTY));
   return 0;
 } catch (const std::exception& e) {

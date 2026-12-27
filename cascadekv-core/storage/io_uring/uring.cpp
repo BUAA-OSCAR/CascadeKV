@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "file_blob.h"
-#include "ckv/io.h"
+#include "stats.h"
 #include <liburing.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -33,6 +33,7 @@ struct Request {
   uint64_t flight = 0;
   bool follower = false;
   uint64_t logical = 0;
+  bool busy() const { return pending || ready(); }
   bool ready() const { return !error && issued < size; }
 };
 struct Mapping {
@@ -74,7 +75,6 @@ struct ckv_io {
   ckv_uring_stats stats;
 
   unsigned writing = 0;
-  bool high_water = false, draining = false;
   int fatal = 0;
 
   ckv_io(ckv::Profile p, uint32_t r, const char* name)
@@ -197,40 +197,37 @@ struct ckv_io {
     }
   }
 
-  int dispatch() {
+  void schedule(WritePressure pressure) {
     // Credits count physical SQEs, not parent blocks or SQ ring capacity.
-    bool reads = false;
-    Request* first_write = nullptr;
-    for (auto* q : active) {
-      if (!q->write && !q->error) reads = true;
-      if (q->write && q->ready() && !first_write) first_write = q;
-    }
-    if (!cfg.priority) {
+    if (stats.outstanding == cfg.read_qd) return;
+    const bool prioritize =
+        cfg.priority &&
+        std::any_of(active.begin(), active.end(),
+                    [](const Request* q) { return !q->write && q->busy(); });
+    if (!prioritize) {
       for (auto* q : active) issue(*q, cfg.read_qd);
+      return;
     }
-    unsigned limit = cfg.read_qd;
-    if (cfg.priority && reads && !draining && first_write) {
-      const bool old =
-          Clock::now() - first_write->queued >= std::chrono::milliseconds(100);
-      limit = high_water ? 4 : old ? 1 : 0;
-      // Reserve a bounded number of credits before reads refill the ring.
-      if (limit) issue(*first_write, limit);
-    }
-    if (cfg.priority) {
+    // Give delayed writes a bounded head start before reads refill the ring.
+    const unsigned limit = pressure == WritePressure::Drain       ? cfg.read_qd
+                           : pressure == WritePressure::HighWater ? 4
+                           : pressure == WritePressure::Aged      ? 1
+                                                                  : 0;
+    if (writing < limit) {
       for (auto* q : active)
-        if (!q->write) issue(*q, 0);
+        if (q->write && q->ready()) {
+          issue(*q, limit);
+          break;
+        }
+    }
+    for (auto* q : active)
+      if (!q->write) issue(*q, 0);
+    if (writing < limit)
       for (auto* q : active)
         if (q->write) issue(*q, limit);
-    }
-    if (io_uring_sq_ready(&ring)) {
-      int rc = io_uring_submit(&ring);
-      if (rc < 0 && rc != -EINTR && rc != -EAGAIN && rc != -EBUSY)
-        return fatal = rc;
-    }
-    return 0;
   }
 
-  int poll(ckv_result* results, unsigned max) {
+  int poll(ckv_result* results, unsigned max, WritePressure pressure) {
     if (fatal) return fatal;
     if (!results || !max) return -EINVAL;
     unsigned head, count = 0;
@@ -297,7 +294,12 @@ struct ckv_io {
       return true;
     });
     active.erase(end, active.end());
-    if (dispatch() < 0) return fatal;
+    schedule(pressure);
+    if (io_uring_sq_ready(&ring)) {
+      int rc = io_uring_submit(&ring);
+      if (rc < 0 && rc != -EINTR && rc != -EAGAIN && rc != -EBUSY)
+        return fatal = rc;
+    }
     return int(out);
   }
 };
@@ -384,17 +386,14 @@ extern "C" int ckv_write(ckv_io_t* c, uintptr_t b, uint64_t r, uint64_t off,
                          uint64_t pos, uint64_t n, uint64_t* id) {
   return c->enqueue(true, b, r, off, pos, n, id);
 }
-extern "C" int ckv_poll(ckv_io_t* c, ckv_result* out, uint32_t n) {
-  return c->poll(out, n);
-}
-extern "C" void ckv_write_pressure(ckv_io_t* c, bool high, bool drain) {
-  c->high_water = high;
-  c->draining = drain;
+extern "C" int ckv_poll(ckv_io_t* c, ckv_result* out, uint32_t n,
+                        WritePressure pressure) {
+  return c->poll(out, n, pressure);
 }
 extern "C" uint64_t ckv_read_bytes(ckv_io_t* c) {
   return c->bytes.load();
 }
-extern "C" ckv_uring_stats ckv_uring_counters(ckv_io_t* c) {
+ckv_uring_stats ckv_uring_counters(ckv_io_t* c) {
   return c->stats;
 }
 extern "C" int ckv_maintain(ckv_io_t* c) {

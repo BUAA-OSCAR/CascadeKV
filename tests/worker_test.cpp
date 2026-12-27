@@ -161,7 +161,8 @@ extern "C" int ckv_read(ckv_io_t* c, uintptr_t handle, uint64_t ref,
   ++reads;
   return rc;
 }
-extern "C" int ckv_poll(ckv_io_t* c, ckv_result* out, uint32_t limit) {
+extern "C" int ckv_poll(ckv_io_t* c, ckv_result* out, uint32_t limit,
+                        WritePressure) {
   uint32_t n = 0;
   while (n < limit && !c->completions.empty()) {
     if (hold_read && c->completions.back().request_id == c->held) break;
@@ -671,13 +672,13 @@ void completions() {
   CHECK(next.at(0).stage && next.at(1).stage && next[0].stage != next[1].stage);
 }
 // One staging hit and one SSD block with a shorter final chunk.
-void bandwidth_trace(const char* directory = nullptr) {
+void bandwidth_trace(const char* directory = nullptr, size_t size = 5 << 20) {
   TestPool pool(2, 1);
   std::string dir = directory ? directory : pool.root;
   auto scheduler = pool.client("bandwidth", -1);
   std::vector<unsigned char> gpu(2 * block, 7);
   CHECK(setenv("AE_BANDWIDTH_DIR", dir.c_str(), 1) == 0);
-  chunk_bytes = 5 << 20;
+  chunk_bytes = size;
   Worker worker({0,
                  1,
                  0,
@@ -704,9 +705,10 @@ void bandwidth_trace(const char* directory = nullptr) {
   reads = 0;
   worker.submit({operation(hits[0]), operation(hits[1], 16)}, {{"mixed", 2}});
   worker.flush();
-  CHECK(reads == 2);
+  CHECK(reads == int(1 + (block - 1) / size));
   std::ifstream file(dir + "/rank-0.bin", std::ios::binary);
-  for (size_t expected : {chunk_bytes, block - chunk_bytes}) {
+  for (size_t pos = 0; pos < block; pos += size) {
+    size_t expected = std::min(size, block - pos);
     std::array<int64_t, 5> row;
     CHECK(file.read(reinterpret_cast<char*>(row.data()), sizeof(row)));
     auto [bytes, start, end, copy, done] = row;
@@ -803,6 +805,7 @@ int main(int argc, char** argv) {
     return 0;
   }
   bandwidth_trace();
+  bandwidth_trace(nullptr, 128 << 10);  // 64 pieces in a single block.
   for (auto mode : {Stage::Base, Stage::CC, Stage::Scheduler}) io_depth(mode);
   failed_save(Stage::Base);
   failed_save(Stage::Full);

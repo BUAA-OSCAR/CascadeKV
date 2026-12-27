@@ -24,7 +24,10 @@ def token_hash(tokens):
     return hashlib.sha256(array("I", tokens)).hexdigest()
 
 
-def offline_inputs(prompt_tokens=100_000):
+VLLM_PROMPT_TOKENS = 100_000
+
+
+def offline_inputs(prompt_tokens=VLLM_PROMPT_TOKENS):
     rng = random.Random(20260908)
     prompts = []
     for i in range(30):
@@ -35,7 +38,12 @@ def offline_inputs(prompt_tokens=100_000):
     return prompts, order
 
 
-def offline(options, prompt_tokens=100_000):
+def tpot_ms(decode_seconds, tokens):
+    # The first token ends prefill. Only the remaining tokens span decode.
+    return 1000 * decode_seconds / (tokens - 1)
+
+
+def offline(options, prompt_tokens=VLLM_PROMPT_TOKENS):
     from vllm import LLM, SamplingParams
 
     prompts, order = offline_inputs(prompt_tokens)
@@ -49,9 +57,10 @@ def offline(options, prompt_tokens=100_000):
     rows = []
     for index, (i, output) in enumerate(zip(order, outputs, strict=True)):
         stats = output.metrics
+        tokens = len(output.outputs[0].token_ids)
         if (
             not output.finished
-            or len(output.outputs[0].token_ids) != 16
+            or tokens != 16
             or stats is None
             or stats.scheduled_ts <= 0
             or output.prompt_token_ids != prompts[i]
@@ -63,6 +72,7 @@ def offline(options, prompt_tokens=100_000):
                 sha256=hashes[i],
                 prefill_ms=1000 * (stats.first_token_ts - stats.scheduled_ts),
                 ttft_ms=1000 * (stats.first_token_ts - stats.queued_ts),
+                tpot_ms=tpot_ms(stats.last_token_ts - stats.first_token_ts, tokens),
             )
         )
     return rows
@@ -175,20 +185,18 @@ def online_rows(log, prompts):
                 or ms <= 0
             ):
                 raise ValueError(f"invalid vLLM timing for {key}")
-            times[key] = (ms, ms + 1000 * data["queue_seconds"])
+            times[key] = dict(
+                request_id=key,
+                sha256=prompts[key][1],
+                prefill_ms=ms,
+                ttft_ms=ms + 1000 * data["queue_seconds"],
+                tpot_ms=tpot_ms(data["decode_seconds"], data["generation_tokens"]),
+            )
     if times.keys() != prompts.keys():
         raise ValueError(
             f"missing {len(prompts) - len(times)} vLLM timings, check the vLLM patch"
         )
-    return [
-        dict(
-            request_id=k,
-            sha256=prompts[k][1],
-            prefill_ms=times[k][0],
-            ttft_ms=times[k][1],
-        )
-        for k in sorted(times)
-    ]
+    return [times[k] for k in sorted(times)]
 
 
 def sharegpt(url, model, source, history, trace_root=None):
@@ -216,8 +224,6 @@ def sharegpt(url, model, source, history, trace_root=None):
 
 if __name__ == "__main__":
     root = Path(sys.argv[1])
-    prompt_tokens = int(os.environ.get("AE_VLLM_PROMPT_TOKENS", "100000"))
-    if prompt_tokens < 1:
-        raise ValueError("AE_VLLM_PROMPT_TOKENS must be positive")
+    prompt_tokens = int(sys.argv[2]) if len(sys.argv) > 2 else VLLM_PROMPT_TOKENS
     results = offline(json.loads((root / "engine.json").read_bytes()), prompt_tokens)
     (root / "offline.json").write_text(json.dumps(results) + "\n")

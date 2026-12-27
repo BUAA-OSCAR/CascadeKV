@@ -146,7 +146,7 @@ def transfers(root, case):
         yield io, gpu
 
 
-def measure(root, case, workload):
+def measure(root, case, workload, *, tpot_ms=None):
     import numpy as np
 
     streams = list(transfers(root, case))
@@ -174,6 +174,7 @@ def measure(root, case, workload):
             dict(
                 case=case,
                 phase=phase,
+                tpot_ms=tpot_ms[phase] if tpot_ms else None,
                 reads=len(r),
                 read_bytes=size,
                 e2e_bytes=e2e_bytes,
@@ -200,10 +201,10 @@ def report(parent, cases, workload):
             raise ValueError(f"unexpected bandwidth rows for {case}")
         if any("e2e_bytes" not in row for row in data):
             raise ValueError(f"missing e2e_bytes in {case}/bandwidth.json")
-        if case == "cpu":
-            for row in data:
-                if not row["e2e_bytes"] and row["e2e_gib_s"] is None:
-                    row["e2e_gib_s"] = "N/A"
+        for row in data:
+            row.setdefault("tpot_ms", None)  # Older traces have no decode timings.
+            if case == "cpu" and not row["e2e_bytes"] and row["e2e_gib_s"] is None:
+                row["e2e_gib_s"] = "N/A"
         rows.extend(data)
     with (parent / "bandwidth.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=rows[0])

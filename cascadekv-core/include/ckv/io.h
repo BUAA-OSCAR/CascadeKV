@@ -30,6 +30,10 @@ struct ckv_layout {
   bool mla_primary_only = false;
 #endif
 };
+// Logical writeback policy. The storage owner may reserve device queue
+// entries for delayed writes without inspecting Runtime state.
+enum class WritePressure { Normal, Aged, HighWater, Drain };
+
 struct ckv_result {
   uint64_t request_id;
   int status;
@@ -48,13 +52,6 @@ int ckv_maintain(ckv_io_t*);
 // The worker serializes map/unmap and holds one mapping through H2D.
 int ckv_split_map(ckv_io_t*, uint64_t ref, void** addr);
 int ckv_split_unmap(ckv_io_t*, uint64_t ref);
-void ckv_write_pressure(ckv_io_t*, bool high_water, bool drain);
-// Single-owner counters, in application SQEs (not hardware commands).
-struct ckv_uring_stats {
-  uint64_t reads = 0, writes = 0, completed = 0;
-  unsigned outstanding = 0, peak = 0;
-};
-ckv_uring_stats ckv_uring_counters(ckv_io_t*);
 #endif
 void ckv_close(ckv_io_t*);
 int ckv_get_layout(ckv_io_t*, ckv_layout*);
@@ -64,5 +61,6 @@ int ckv_read(ckv_io_t*, uintptr_t block, uint64_t region, uint64_t offset,
              uint64_t pos, uint64_t bytes, uint64_t* id);
 int ckv_write(ckv_io_t*, uintptr_t block, uint64_t region, uint64_t offset,
               uint64_t pos, uint64_t bytes, uint64_t* id);
-int ckv_poll(ckv_io_t*, ckv_result*, uint32_t limit);
+int ckv_poll(ckv_io_t*, ckv_result*, uint32_t limit,
+             WritePressure pressure = WritePressure::Normal);
 }

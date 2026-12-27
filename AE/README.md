@@ -8,8 +8,8 @@ Run the experiments from the repository root. Install the
 | [1](Figure1/) | Single-request replay and SPDK reference | Bandwidth per transfer stage (GiB/s) |
 | [2](Figure2/) | ShareGPT replay with LMCache Disk | RAID read and write time series (GB/s) |
 | [7](Figure7-8/) | Prefill latency | Mean prefill and TTFT (ms), prefill reduction (%) |
-| [8](Figure7-8/README.md#figure-8-bandwidth) | KVCache loading | SSD read and end-to-end bandwidth (GiB/s) |
-| [9](Figure9/) | CascadeKV ablation | Mean prefill and TTFT (ms), prefill reduction by stage (%) |
+| [8](Figure7-8/README.md#figure-8-bandwidth) | KVCache loading | SSD read and end-to-end bandwidth (GiB/s), mean TPOT (ms/token) |
+| [9](Figure9/) | CascadeKV ablation | Mean prefill and TTFT (ms), TPOT (ms/token), prefill reduction by stage (%) |
 | [10](Figure10/) | Single-block SPDK and CUDA pipeline | Latency and speedup by chunk size |
 | [11](Figure11/) | Continuous eviction under a paced writer | Bandwidth and paired loss by concurrency |
 
@@ -78,17 +78,19 @@ nonstandard CUDA installation.
 
 ## Figures 7–9
 
-Figures 7–9 cover only ShareGPT and the vLLM benchmark.
-The Coding Agent trace used in the paper is private.
+The public scripts for Figures 7–9 cover only ShareGPT and the vLLM benchmark.
+The Coding Agent trace used in the paper is private and cannot be released.
 
 Install the connector with `python -m pip install '.[vllm]'` and follow the
 [baseline instructions](patches/). Check that `ckv-meta` is on `PATH`.
 Choose two GPUs and three CPU cores on the same NUMA node. Set `AE_IO_MASK`
 to the two worker cores and `AE_SNAPSHOT_CORE` to the third. If omitted,
 the service core defaults to the core after the highest set bit in the mask.
-The driver reserves the same three cores across backends. Figures 7–8 use
-asynchronous CascadeKV restores. Figure 9 uses synchronous restores for all
-four stages. Both drivers keep vLLM scheduling synchronous.
+The driver reserves the same three cores across backends. Figures 7–9 use
+synchronous KVCache restore and synchronous vLLM scheduling for every case.
+[Figure 9](Figure9/) enables features cumulatively across `base`, `cc`,
+`cc_scheduler` and `full`. Only `full` overlaps chunked SSD reads with GPU
+copies within each restore.
 
 Figures 7–9 use 25 GiB of private staging per rank. For TP2, reserve
 56 GiB of 2 MiB hugepages on the selected NUMA node to leave space for
@@ -98,6 +100,19 @@ Supply model weights and dataset files separately. See [Figures 7–8](Figure7-8
 and [Figure 9](Figure9/) for commands. Use `--dry-run` to inspect generated
 profiles without starting services. For a live CascadeKV run, check
 `ckv-meta.log` in the case directory.
+
+Full runs in Figures 7–9 calibrate before inference on the fresh pool.
+The service prewrites nonzero data, scans full-stripe reads at QD 4 and
+records the five-round mean for each size. It keeps the contiguous range
+around the peak where aggregate SSD bandwidth reaches at least 95% of
+that peak. The service rounds the target from §5.2 (Eqs. 6–8) up to the
+smallest measured size in this range that meets the target. If the target
+exceeds the range, the service uses its largest size. The last
+chunk may be shorter.
+Keep `io.json.calibration.json` and `ckv-meta.log` with the results.
+To repeat a case, use a new `OUT`. The driver preserves existing case directories.
+
+Figure 10 independently sweeps fixed sizes at QD 1.
 
 ## Run by storage mode
 

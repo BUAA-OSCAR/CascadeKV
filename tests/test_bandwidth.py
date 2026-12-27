@@ -165,12 +165,14 @@ class Bandwidth(unittest.TestCase):
             (-70, 90, 160, 150, 160),
         )
         (self.root / "gds/replay_ns.json").write_text("55")
-        rows = bw.measure(self.root / "gds", "gds", "sharegpt")
+        tpot = {"all": 12, "fill": 10, "replay": 20}
+        rows = bw.measure(self.root / "gds", "gds", "sharegpt", tpot_ms=tpot)
+        self.assertEqual([r["tpot_ms"] for r in rows], [12, 10, 20])
         self.assertEqual([r["read_bytes"] for r in rows], [80, 10, 70])
         bw.report(self.root, ["gds"], "sharegpt")
         with (self.root / "bandwidth.csv").open() as f:
             self.assertEqual(
-                [r["phase"] for r in csv.DictReader(f)], ["all", "fill", "replay"]
+                {r["phase"]: float(r["tpot_ms"]) for r in csv.DictReader(f)}, tpot
             )
 
     def test_mooncake_excludes_rpc_gap(self):

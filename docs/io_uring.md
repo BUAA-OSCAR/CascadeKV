@@ -290,8 +290,10 @@ $$
 Here $D_{\mathrm{block}}$ is the block size in bytes, $T_{\mathrm{ctrl}}$
 is the CPU overhead per chunk in seconds, and both bandwidths are in
 bytes per second. The tool uses aggregate SSD bandwidth for an array.
-It compares eligible transfer sizes around this estimate and chooses
-the one with the lowest estimated cost.
+Starting at the smallest eligible size, CascadeKV doubles the transfer
+size until it reaches the estimate. If the estimate falls between two
+sizes, it rounds up. If no size reaches the estimate, it uses the largest
+eligible size. A transfer never exceeds one KV block.
 
 Check `selected=` in the calibration output or `chunk=` in the worker
 log. For example, `chunk=1048576` means 1 MiB. The final read transfers
@@ -303,7 +305,7 @@ reach at least 95% of the best measured mean read bandwidth.
 
 For the derivation, see Section 5.2 of the
 [CascadeKV paper at FAST '27](https://www.usenix.org/conference/fast27/presentation/yang-xinchen).
-The [io_uring implementation](../cascadekv-core/uring/paper_chunk.h)
+The [shared sizing code](../cascadekv-core/include/ckv/chunk_sizing.h)
 also accounts for the upper end of the measured range.
 
 ### Storage layout
@@ -390,14 +392,19 @@ cannot convert previously saved data.
 
 | `storage_layout` | Can change chunk size on restart | Can change TP on restart | `block_bytes` per rank |
 | --- | --- | --- | --- |
-| Omitted (v2) | No | No | As in the original profile |
+| Omitted (default) | Yes | No | As in the original profile |
 | `native-v3` | Yes | No | As in the original profile |
 | `qwen2.5-14b-page-v4` | Yes | 1, 2, 4 or 8 | 50331648, 25165824, 12582912 or 6291456 respectively |
 | `qwen2.5-14b-v3` | Yes | 1 or 2 | 50331648 at TP=1, 25165824 at TP=2 |
 | `deepseek-v2-lite-v3` | Yes | 1 or 2 | 7962624 at both settings |
 
+The default reads earlier v2 checkpoints when the model, path, rank count,
+capacity and block size match. Its next checkpoint uses the upstream v3
+identifier, so older binaries may no longer open the pool. To change only
+the chunk size, supply new measurements and keep the same layout.
+
 The model-specific formats are experimental. Use CUDA, BF16 weights
-and KV data, and `stage: full`. Both v3 and v4 keep a `layout.v3` marker alongside the
+and KV data, and `stage: full`. All explicitly selected layouts keep a `layout.v3` marker alongside the
 data and snapshots. Leave it in place.
 
 1. Stop all vLLM processes, then stop `ckv-meta`. Keep `capacity`, the

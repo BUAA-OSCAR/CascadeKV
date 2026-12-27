@@ -35,6 +35,14 @@ class PrefillTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "dedicated NVMe"):
                 devices.spdk_profile()
 
+    def test_file_benchmark_prompts(self):
+        prompts, order = workloads.offline_inputs(32)
+        self.assertEqual(len(prompts), 30)
+        self.assertEqual({len(row) for row in prompts}, {32})
+        self.assertEqual(sorted(order), sorted(list(range(30)) * 3))
+        self.assertEqual(workloads.offline_inputs(33)[1], order)
+        self.assertEqual(workloads.VLLM_PROMPT_TOKENS, 100_000)
+
     def test_profiles(self):
         for model, capacity in zip(MODELS, [21845, 69042, 43690], strict=True):
             for stage in (*STAGES, "cascadekv"):
@@ -51,11 +59,12 @@ class PrefillTest(unittest.TestCase):
                     args["stage"], "full" if stage == "cascadekv" else stage
                 )
                 self.assertEqual(args["staging_gib"], 25)
-                self.assertIs(args["async_restore"], stage == "cascadekv")
+                self.assertIs(args["async_restore"], False)
                 options = prefill.options(model, stage, config, {"MODEL_ROOT": "."})
                 self.assertIs(options["async_scheduling"], False)
                 cfg = prefill.read(Path(args["io_config"]))
                 self.assertEqual(cfg["read_priority"], stage not in ("base", "cc"))
+                self.assertEqual(cfg["auto_calibrate"], args["stage"] == "full")
                 self.assertEqual(cfg["cores"], [0, 1])
                 self.assertEqual(cfg["snapshot_core"], 2)
                 self.assertNotIn("recreate_blobstore", cfg)
@@ -66,10 +75,12 @@ class PrefillTest(unittest.TestCase):
                 self.assertEqual(cfg["block_bytes"], MODELS[model][1] * 1024)
                 self.assertFalse(cfg["replicated_mla"])
         for case in prefill.BASELINES[:-1]:
-            env = {}
+            env = {"LMCACHE_TRACK_USAGE": "true"}
             connector = lmcache(self.root, "qwen3", case, env, self.root)
             self.assertEqual(connector["kv_connector"], "LMCacheConnectorV1")
+            self.assertEqual(env["LMCACHE_TRACK_USAGE"], "false")
             config = prefill.read(Path(env["LMCACHE_CONFIG_FILE"]))
+            self.assertIs(config["enable_async_loading"], False)
             self.assertEqual(config["chunk_size"], 256)
             if case in ("disk", "mooncake"):
                 extra = config["extra_config"]
@@ -118,7 +129,7 @@ class PrefillTest(unittest.TestCase):
             patch("prefill_backends.scratch_pool") as service,
         ):
             with prefill.storage(self.root, "deepseek", "cascadekv", env, True) as cfg:
-                self.assertTrue(cfg["kv_connector_extra_config"]["async_restore"])
+                self.assertFalse(cfg["kv_connector_extra_config"]["async_restore"])
                 self.assertFalse(
                     prefill.options("deepseek", "cascadekv", cfg, {"MODEL_ROOT": "."})[
                         "async_scheduling"
@@ -137,13 +148,6 @@ class PrefillTest(unittest.TestCase):
             service.return_value.__exit__.assert_called_once()
         with self.assertRaises(ValueError):
             prefill.snapshot_core({"AE_SNAPSHOT_CORE": "4"}, 0x30)
-
-    def test_single_gpu_prompt_length(self):
-        prompts, order = workloads.offline_inputs(32)
-        self.assertEqual(len(prompts), 30)
-        self.assertTrue(all(len(p) == 32 for p in prompts))
-        self.assertEqual(sorted(order), sorted(list(range(30)) * 3))
-        self.assertEqual(workloads.offline_inputs(33)[1], order)
 
     def test_offline_timing(self):
         prompts = [[4], [7]]
@@ -179,6 +183,7 @@ class PrefillTest(unittest.TestCase):
             rows = workloads.offline({})
         self.assertEqual([row["prefill_ms"] for row in rows], [250] * 3)
         self.assertEqual([row["ttft_ms"] for row in rows], [2250] * 3)
+        self.assertEqual([row["tpot_ms"] for row in rows], [250] * 3)
         self.assertEqual([row["request_id"] for row in rows], ["0-1", "1-0", "2-0"])
 
     def test_sharegpt_includes_both_passes(self):
@@ -197,6 +202,7 @@ class PrefillTest(unittest.TestCase):
                         prompt_tokens=78,
                         generation_tokens=16,
                         prefill_seconds=time,
+                        decode_seconds=0.3 if name == "populate" else 0.45,
                         queue_seconds=3,
                     )
                 )
@@ -206,6 +212,14 @@ class PrefillTest(unittest.TestCase):
         rows = workloads.online_rows(path, prompts)
         self.assertEqual(sorted(r["prefill_ms"] for r in rows), [90, 150])
         self.assertEqual(sorted(r["ttft_ms"] for r in rows), [3090, 3150])
+        self.assertEqual([r["tpot_ms"] for r in rows], [30, 20])
+        rows.append(dict(rows[-1], request_id="online-ae-populate-s00001-t01"))
+        with patch.dict(prefill.COUNTS, sharegpt=3):
+            mean = prefill.summarize(rows, "sharegpt")["tpot_ms"]
+        self.assertEqual(
+            prefill.phase_tpot(rows, "sharegpt", mean),
+            {"all": 70 / 3, "fill": 20, "replay": 30},
+        )
         for invalid in [entries[:1], entries + entries[:1]]:
             path.write_text("".join(invalid))
             with self.assertRaises(ValueError):
@@ -223,16 +237,15 @@ class PrefillTest(unittest.TestCase):
                         sha256=str(k),
                         prefill_ms=100 - 10 * i,
                         ttft_ms=125 - 10 * i,
+                        tpot_ms=10 + k % 2,
                     )
                     for k in range(90)
                 ]
                 prefill.write(root / "requests.json", dict(data, case=case, rows=rows))
-                if figure == "9":
-                    with prefill.storage(root, "deepseek", case, {}, True) as cfg:
-                        engine = prefill.options(
-                            "deepseek", case, cfg, {"MODEL_ROOT": "."}
-                        )
-                        prefill.write(root / "engine.json", engine)
+                env = {"RAID_MOUNT": str(self.root), "MODEL_ROOT": "."}
+                with prefill.storage(root, "deepseek", case, env, True) as cfg:
+                    engine = prefill.options("deepseek", case, cfg, env)
+                    prefill.write(root / "engine.json", engine)
 
             def report():
                 with contextlib.redirect_stdout(io.StringIO()):
@@ -241,6 +254,7 @@ class PrefillTest(unittest.TestCase):
             report()
             with (self.root / figure / "prefill.csv").open() as f:
                 result = list(csv.DictReader(f))
+            self.assertEqual(float(result[0]["tpot_ms"]), 10.5)
             if figure == "9":
                 self.assertEqual(
                     [r["case"] for r in result], ["base", "cc", "cc_scheduler", "full"]
@@ -248,25 +262,32 @@ class PrefillTest(unittest.TestCase):
                 self.assertEqual(float(result[-1]["ttft_ms"]), 95)
                 self.assertEqual(float(result[-1]["vs_previous_pct"]), 12.5)
                 self.assertEqual(float(result[-1]["vs_base_pct"]), 30)
-                path = root / "engine.json"
-                for key in ("async_restore", "async_scheduling", "stage"):
-                    invalid = prefill.read(path)
-                    if key == "async_scheduling":
-                        invalid[key] = True
-                    else:
-                        extra = invalid["kv_transfer_config"][
-                            "kv_connector_extra_config"
-                        ]
-                        extra[key] = "cc_scheduler" if key == "stage" else True
-                    prefill.write(path, invalid)
-                    with self.assertRaisesRegex(ValueError, "synchronous Figure 9"):
-                        report()
-                    prefill.write(path, engine)
             else:
                 self.assertEqual(float(result[0]["cascadekv_gain_pct"]), 40)
+                disk = root.parent / "disk" / "lmcache.yaml"
+                config = prefill.read(disk)
+                prefill.write(disk, dict(config, enable_async_loading=True))
+                with self.assertRaisesRegex(ValueError, "synchronous Figure 7-8"):
+                    report()
+                prefill.write(disk, config)
+            path = root / "engine.json"
+            for key in ("async_restore", "async_scheduling", "stage"):
+                invalid = prefill.read(path)
+                if key == "async_scheduling":
+                    invalid[key] = True
+                else:
+                    extra = invalid["kv_transfer_config"]["kv_connector_extra_config"]
+                    extra[key] = "cc_scheduler" if key == "stage" else True
+                prefill.write(path, invalid)
+                with self.assertRaisesRegex(ValueError, f"synchronous Figure {figure}"):
+                    report()
+                prefill.write(path, engine)
             for value in (0, float("nan")):
-                with self.assertRaises(ValueError):
-                    prefill.summarize([dict(rows[0], ttft_ms=value), *rows[1:]], "vllm")
+                for field in ("ttft_ms", "tpot_ms"):
+                    with self.assertRaises(ValueError):
+                        prefill.summarize(
+                            [{**rows[0], field: value}, *rows[1:]], "vllm"
+                        )
             old = [
                 dict(
                     request_id=r["request_id"],
@@ -275,7 +296,11 @@ class PrefillTest(unittest.TestCase):
                 )
                 for r in rows
             ]
-            self.assertIsNone(prefill.summarize(old, "vllm")["ttft_ms"])
+            legacy = prefill.summarize(old, "vllm")
+            self.assertIsNone(legacy["ttft_ms"])
+            self.assertIsNone(legacy["tpot_ms"])
+            with self.assertRaisesRegex(ValueError, "TPOT"):
+                prefill.summarize([dict(old[0], ttft_ms=125), *rows[1:]], "vllm")
             with self.assertRaises(ValueError):
                 prefill.summarize([old[0], *rows[1:]], "vllm")
             rows[0]["sha256"] = "different"

@@ -15,7 +15,8 @@ Choose one model (`qwen2.5`, `deepseek` or `qwen3`) and one workload per run.
   [ShareGPT Vicuna](https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered).
 - `vllm` generates the vLLM benchmark prompts locally.
 
-The Coding Agent trace is private and is excluded from the public experiments.
+The public scripts cover only these two workloads. The Coding Agent trace
+is private and cannot be released.
 
 ```bash
 export MODEL_ROOT=/path/to/models
@@ -49,6 +50,17 @@ Use the same `OUT` across backends and keep ShareGPT histories private.
 Budgets exclude model weights, shared staging and runtime overhead.
 Mooncake writes one KVCache block per SSD bucket (`MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT=1`).
 
+## DeepSeek block alignment
+
+For DeepSeek-V2-Lite, a BF16 MLA token occupies 27 × 576 × 2 = 31,104 bytes
+per rank. A full 256-token block is 7,776 KiB, exactly 1,944 × 4 KiB.
+LMCache Disk also saves partial blocks (`save_unfull_chunk: true`).
+With a 4 KiB filesystem block, only lengths divisible by 32 tokens pass
+its size check for `O_DIRECT`. Other tails use buffered I/O. ShareGPT turns
+have variable lengths, while a 100,000-token prompt leaves an aligned
+160-token tail. Count positive read records in `worker-*.bin` and compare
+their byte lengths with the alignment warnings in the engine log.
+
 ## Results
 
 Reports are in `$OUT/7-8/<model>/<workload>/`.
@@ -59,7 +71,12 @@ first token), engine TTFT (queue entry to first token) and prefill reduction
 
 ### Figure 8 bandwidth
 
-`bandwidth.csv` reports two metrics in GiB/s.
+`bandwidth.csv` reports two bandwidth metrics in GiB/s and mean TPOT in
+ms/token for each phase. For each request, `tpot_ms` is the engine time
+from the first to the last output token divided by 15 for a 16-token
+completion. Each request contributes equally, including cache misses.
+`requests.json` stores per-request values and `prefill.csv` includes the
+overall mean. Older runs without decode timings leave TPOT blank.
 
 - **SSD read bandwidth** measures KVCache throughput from SSDs to CPU memory
   while at least one SSD read is outstanding. GDS reads directly into GPU memory.

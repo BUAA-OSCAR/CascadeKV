@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "transfer.h"
-#include "ckv/profile.h"
 
 #include "backend.h"
 
@@ -415,7 +414,7 @@ static Request* Begin(int parts, Lane* l, Queue* q, const Input* items, int n,
   const bool chunked = parts != 0;
   if (!chunked) parts = 1;
   if (!l || !q || !map || !items || n <= 0 || len < 0 || parts < 1 ||
-      parts > int(ckv::max_pieces) || n > INT32_MAX / parts)
+      n > INT32_MAX / parts)
     return nullptr;
   int borrowed = 0;
   for (int i = 0; i < n; i++) {
@@ -658,7 +657,8 @@ const std::vector<ckv::Ticket>& completed_reads(const Lane* lane) {
 // Called only by the single NVMe queue owner, never by a second poller.
 // Pass through writes and non-fused reads in dequeue order.
 // Bound the time away from the scheduler even under continuous reads.
-extern "C" int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle) {
+extern "C" int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle,
+                                    WritePressure pressure) {
   if (!l || !other) return -EINVAL;
   Lock guard(l->mu);
   auto& inflight = l->outstanding;
@@ -757,7 +757,7 @@ extern "C" int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle) {
       }
 #endif
       guard.unlock();
-      int n = ckv_poll(l->client, results, CKV_IO_BURST);
+      int n = ckv_poll(l->client, results, CKV_IO_BURST, pressure);
       const auto burst = Now();
       guard.lock();
       if (n < 0) return n;

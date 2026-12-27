@@ -20,15 +20,16 @@ GPU eviction or a service restart.
 
 ## Key Features
 
-- **Asynchronous Chunked I/O Pipeline.** Each worker overlaps user-space
-  NVMe reads through [SPDK](spdk) with host-to-GPU transfers of earlier chunks.
-- **Read-Biased I/O Scheduler.** On NVMe controllers with weighted round robin,
-  prefill reads take priority over batched background writes.
+- **Asynchronous Chunked I/O Pipeline.** Workers overlap SSD reads through
+  [SPDK](spdk) or [io_uring](docs/io_uring.md) with GPU transfers of earlier chunks.
+- **Read-Biased I/O Scheduler.** Prefill reads take priority over batched writes
+  through hardware weighted round robin on supported NVMe controllers or
+  software scheduling with io_uring.
 - **KVCache-Native Concurrency Control.** Concurrent requests pin the blocks
   they need while CascadeKV evicts unused blocks in the background.
 - **Persistent and Recoverable Shared Prefix Index.** `ckv-meta` shares a
   prefix index across compatible engines on the same host and restores it
-  from the latest SPDK Blobstore snapshot after a restart.
+  from a durable snapshot after a restart.
 - **Native vLLM Integration.** Use [`--kv-transfer-config`](examples/qwen2.5-14b-tp2/connector.json)
   with CUDA or [vLLM-Ascend](#ascend-npu) for synchronous or asynchronous
   KVCache restores.
@@ -41,17 +42,24 @@ The [connector](cascadekv-connector/) passes vLLM requests to the
 
 | Path | What to look for |
 | --- | --- |
-| [cascadekv-core/](cascadekv-core/) | NVMe striping, Blobstore allocation, queue priorities, shared metadata and index recovery. |
+| [cascadekv-core/](cascadekv-core/) | Shared metadata, index recovery and chunk sizing. |
+| [storage/spdk/](cascadekv-core/storage/spdk/) | Direct NVMe access, striping, hardware queue priorities and Blobstore. |
+| [storage/io_uring/](cascadekv-core/storage/io_uring/) | Preallocated files, direct I/O, software read priority and A/B snapshots. |
 | [cascadekv-core/runtime/](cascadekv-core/runtime/) | Shared prefix matching, read and save plans, staging, chunk scheduling and writeback. |
 | [runtime/cuda/](cascadekv-core/runtime/cuda/) and [runtime/ascend/](cascadekv-core/runtime/ascend/) | GPU and NPU backends for KVCache snapshots and host transfers. |
 | [cascadekv-connector/](cascadekv-connector/) | vLLM callbacks, GPU and NPU tensor registration, and Python bindings. |
 | [spdk/](spdk) | Pinned upstream submodule providing the NVMe driver, DMA memory and Blobstore. |
-| [examples/](examples/qwen2.5-14b-tp2/) | `connector.json` configures vLLM integration. `io.json` describes devices, CPU placement and storage geometry. |
+| [examples/](examples/) | `connector.json` configures vLLM integration. `io.json` describes devices, CPU placement and storage geometry. |
 | [tests/](tests/) | Host tests, Python connector checks and a destructive [NVMe hardware test](tests/nvme_roundtrip.cpp). |
 | [CMakeLists.txt](CMakeLists.txt) and [pyproject.toml](pyproject.toml) | Native build targets, Python packaging and the vLLM version. |
 | [AE/](AE/) | Experiment drivers, baseline patches and result checks. |
 
 ## Quickstart
+
+The default build uses SPDK with dedicated NVMe devices. To use a mounted
+filesystem without rebinding drives, follow the [io_uring guide](docs/io_uring.md).
+For one- and two-GPU benchmarks, see [Qwen2.5-14B](examples/qwen2.5-14b-tp1-uring/README.md)
+and [DeepSeek-V2-Lite](examples/deepseek-v2-lite-tp1-uring/README.md).
 
 Serve **Qwen2.5-14B in BF16 on two GPUs** with vLLM 0.18.0. This example
 uses one metadata service, one engine and two tensor-parallel (TP) workers.
@@ -109,10 +117,13 @@ and omit `--recreate-blobstore`, which destroys existing data.
 
 In the first terminal, start `ckv-meta` and leave it running. Use a private
 directory. The socket path must match `metadata_socket` in the connector.
+Use the same `CUDA_VISIBLE_DEVICES` for both processes. Calibration uses
+the first visible GPU.
 
 ```bash
 mkdir -p -m 700 /tmp/cascadekv
-ckv-meta examples/qwen2.5-14b-tp2/io.json /tmp/cascadekv/meta.sock
+CUDA_VISIBLE_DEVICES=0,1 ckv-meta examples/qwen2.5-14b-tp2/io.json \
+  /tmp/cascadekv/meta.sock
 ```
 
 Wait for `CascadeKV metadata ready`. In a second terminal, activate the
@@ -121,7 +132,7 @@ Set `MODEL` to the local weights. Keep the model path, `cache_namespace`
 and numeric `PYTHONHASHSEED` stable across restarts.
 
 ```bash
-export PYTHONHASHSEED=0
+export PYTHONHASHSEED=0 VLLM_NO_USAGE_STATS=1
 MODEL=/path/to/Qwen2.5-14B
 CUDA_VISIBLE_DEVICES=0,1 vllm serve "$MODEL" --served-model-name qwen \
   --host 127.0.0.1 --port 8000 \
@@ -172,6 +183,14 @@ curl -fsS http://127.0.0.1:8000/metrics | grep '^vllm:external_prefix_cache_hits
   with execution, pass `--async-scheduling`. For synchronous restores, set
   `async_restore` to `false` in `kv_connector_extra_config` and keep
   `--no-async-scheduling`.
+- **Chunk sizing.** To calibrate a new CUDA/SPDK pool, set `auto_calibrate`
+  to `true` and start `ckv-meta` with `--recreate-blobstore` on disposable
+  drives only. The service measures aggregate SSD bandwidth at `read_qd`,
+  H2D bandwidth and control overhead. It reuses a compatible
+  `io.json.calibration.json` even when recreating the pool. Keep this file
+  for workers and restarts. Use a new profile path to recalibrate.
+  A complete `chunk_sizing` object in the profile bypasses the probe.
+  Without either option the sizing model uses built-in estimates.
 - **Capacity.** Match `capacity` in both JSON files. The example reserves
   4 GiB of private host staging per rank. The default `staging_gib` is 50.
   Budget up to eight additional KVCache blocks per GPU for writeback
@@ -211,8 +230,7 @@ and a fixed numeric `PYTHONHASHSEED`.
 
 ### Optional io_uring backend
 
-To keep your SSD mounted and store the KV cache in files, use the
-`io_uring-backend` branch. Follow the [io_uring guide](docs/io_uring.md)
+To store KV data in files on a mounted SSD, follow the [io_uring guide](docs/io_uring.md)
 to build in a separate directory, test file I/O without a model and start
 a small persistent service. You can skip the SPDK setup above for this path.
 

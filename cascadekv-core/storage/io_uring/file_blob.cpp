@@ -66,17 +66,17 @@ int directory(const std::string& path, bool create) {
   return open(path.c_str(), O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
 }
 
-// Reject a v2/v3 mix-up before a probe can publish a record to an old pool.
+// Check the layout marker before publishing measurements to an existing pool.
 // The snapshot still validates the model fingerprint independently.
 void check_format(int root, const Profile& cfg, bool fresh) {
   constexpr char name[] = "layout.v3";
-  bool v3 = cfg.format != Profile::Format::V2;
-  if (fresh && !v3) return;
+  const bool marked = cfg.format != Profile::Format::Default;
+  if (fresh && !marked) return;
   int flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
   Fd fd;
   fd.fd = openat(root, name, flags | (fresh ? O_EXCL | O_CREAT | O_WRONLY : O_RDONLY), 0600);
-  if (!v3 && fd.fd < 0 && errno == ENOENT) return;
-  if (!v3 || fd.fd < 0)
+  if (!marked && fd.fd < 0 && errno == ENOENT) return;
+  if (!marked || fd.fd < 0)
     throw std::runtime_error("incompatible pool format: check storage_layout");
   auto id = cfg.storage_identity();
   if (fresh) {
@@ -134,8 +134,8 @@ Pool::Pool(const Profile& cfg, const std::string& name, bool owner)
     check(flock(root, LOCK_EX | LOCK_NB), "pool already open");
     fresh = std::filesystem::is_empty(cfg.storage_path);
     if (!fresh) check_format(root, cfg, false);
-    // Only v3 allows recalibration on a previously initialized pool.
-    if ((fresh || cfg.format != Profile::Format::V2) && !cfg.calibration_input.empty()) {
+    // Marked layouts cache separate calibrations for different sessions.
+    if ((fresh || cfg.format != Profile::Format::Default) && !cfg.calibration_input.empty()) {
       std::fprintf(stderr,
           "CascadeKV: no matching offline measurements. Starting automatic "
           "calibration on CPU %d, visible GPU 0 (256 MiB temporary file).\n"

@@ -62,6 +62,7 @@ def measure(args):
             VLLM_NO_USAGE_STATS="1",
             VLLM_ALLOW_LONG_MAX_MODEL_LEN="1",
             LMCACHE_USE_EXPERIMENTAL="True",
+            LMCACHE_TRACK_USAGE="false",
             LMCACHE_CONFIG_FILE=str(profile / "lmcache.yaml"),
         )
         write(
@@ -73,6 +74,7 @@ def measure(args):
                 local_disk="file://" + cache,
                 max_local_disk_size=512,
                 use_layerwise=False,
+                enable_async_loading=False,
                 save_unfull_chunk=True,
                 extra_config={
                     "use_odirect": True,
@@ -95,6 +97,7 @@ def measure(args):
             "--tensor-parallel-size",
             "2",
             "--enforce-eager",
+            "--no-async-scheduling",
             "--trust-remote-code",
             "--cpu-offload-gb",
             "0",

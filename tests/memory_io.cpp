@@ -143,7 +143,7 @@ int ckv_write(ckv_io_t* c, uintptr_t block, uint64_t region, uint64_t offset,
               uint64_t pos, uint64_t n, uint64_t* id) {
   return c->submit(true, block, region, offset, pos, n, id);
 }
-int ckv_poll(ckv_io_t* c, ckv_result* out, uint32_t limit) {
+int ckv_poll(ckv_io_t* c, ckv_result* out, uint32_t limit, WritePressure) {
 #ifdef CKV_MALLOC_BDEV
   c->disk.poll_disk();
 #endif

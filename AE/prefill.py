@@ -25,7 +25,7 @@ from prefill_backends import (
     snapshot_core,
     storage,
 )
-from prefill_workloads import online_rows, sharegpt
+from prefill_workloads import VLLM_PROMPT_TOKENS, online_rows, sharegpt
 
 CASES = {"7-8": BASELINES, "9": STAGES}
 COUNTS = {"vllm": 90, "sharegpt": 17402 + 324}
@@ -84,7 +84,7 @@ def server(options, port):
     return command
 
 
-def measure(root, history, workload, config, env):
+def measure(root, history, workload, config, env, *, prompt_tokens=VLLM_PROMPT_TOKENS):
     node = env.get("AE_NUMA_NODE", "0")
     mask = int(env.get("AE_IO_MASK", "0x3"), 0)
     # Reserve the same CPU set for all backends.
@@ -99,7 +99,12 @@ def measure(root, history, workload, config, env):
     binding = ",".join(map(str, sorted(cpus - reserved)))
     prefix = ["numactl", f"--physcpubind={binding}", f"--membind={node}"]
     if workload == "vllm":
-        command = prefix + [sys.executable, str(AE / "prefill_workloads.py"), str(root)]
+        command = prefix + [
+            sys.executable,
+            str(AE / "prefill_workloads.py"),
+            str(root),
+            str(prompt_tokens),
+        ]
         with (root / "engine.log").open("w") as log:
             subprocess.run(
                 command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True
@@ -136,6 +141,11 @@ def summarize(rows, workload):
     keys = [(r["request_id"], r["sha256"]) for r in rows]
     values = [r["prefill_ms"] for r in rows]
     ttft = [r["ttft_ms"] for r in rows if "ttft_ms" in r]
+    tpot = [r["tpot_ms"] for r in rows if "tpot_ms" in r]
+    if tpot and (
+        len(tpot) != len(rows) or any(not math.isfinite(t) or t <= 0 for t in tpot)
+    ):
+        raise ValueError("invalid or incomplete TPOT results")
     if ttft and (
         len(ttft) != len(rows)
         or any(not math.isfinite(t) or t < ms for t, ms in zip(ttft, values))
@@ -152,26 +162,40 @@ def summarize(rows, workload):
         inputs=hashlib.sha256(json.dumps(keys).encode()).hexdigest(),
         prefill_ms=statistics.mean(values),
         ttft_ms=statistics.mean(ttft) if ttft else None,
+        tpot_ms=statistics.mean(tpot) if tpot else None,
     )
 
 
+def phase_tpot(rows, workload, mean):
+    result = {"all": mean}
+    if workload == "sharegpt":
+        for phase, tag in (("fill", "populate"), ("replay", "measure")):
+            result[phase] = statistics.mean(
+                r["tpot_ms"]
+                for r in rows
+                if r["request_id"].startswith(f"online-ae-{tag}-")
+            )
+    return result
+
+
 def report(parent, figure, model, workload):
-    means = {}
+    summaries = {}
     reference = None
-    ttft = {}
     for case in CASES[figure]:
         root = parent / case
         result = read(root / "requests.json")
-        if figure == "9":
-            # Older runs used the same directory names with async restores.
-            config = read(root / "engine.json")
+        config = read(root / "engine.json")
+        if case in NATIVE_CASES:
             extra = config["kv_transfer_config"]["kv_connector_extra_config"]
-            if (
-                config.get("async_scheduling") is not False
-                or extra.get("async_restore") is not False
-                or extra.get("stage") != case
-            ):
-                raise ValueError(f"expected a synchronous Figure 9 run for {case}")
+            stage = "full" if case == "cascadekv" else case
+            sync = extra.get("async_restore") is False and extra.get("stage") == stage
+        else:
+            # LMCache 0.4.3 defaults to synchronous loading in older runs.
+            sync = (
+                read(root / "lmcache.yaml").get("enable_async_loading", False) is False
+            )
+        if config.get("async_scheduling") is not False or not sync:
+            raise ValueError(f"expected a synchronous Figure {figure} run for {case}")
         if (result["model"], result["workload"], result["case"]) != (
             model,
             workload,
@@ -183,26 +207,28 @@ def report(parent, figure, model, workload):
         if reference is not None and reference != signature:
             raise ValueError(f"different model or input tokens for {case}")
         reference = signature
-        means[case] = summary["prefill_ms"]
-        if summary["ttft_ms"] is not None:
-            ttft[case] = summary["ttft_ms"]
+        summaries[case] = summary
     rows = []
     prev = None
-    for name, ms in means.items():
+    for name, summary in summaries.items():
+        ms = summary["prefill_ms"]
         row = dict(case=name, requests=COUNTS[workload], prefill_ms=round(ms, 4))
         if figure == "9":
-            row["vs_base_pct"] = round(100 * (1 - ms / means["base"]), 3)
+            row["vs_base_pct"] = round(
+                100 * (1 - ms / summaries["base"]["prefill_ms"]), 3
+            )
             row["vs_previous_pct"] = (
                 round(100 * (1 - ms / prev), 3) if prev is not None else ""
             )
         else:
             row["cascadekv_gain_pct"] = (
-                round(100 * (1 - means["cascadekv"] / ms), 3)
+                round(100 * (1 - summaries["cascadekv"]["prefill_ms"] / ms), 3)
                 if name != "cascadekv"
                 else ""
             )
-        if ttft:
-            row["ttft_ms"] = round(ttft[name], 4) if name in ttft else ""
+        for metric in ("ttft_ms", "tpot_ms"):
+            value = summary[metric]
+            row[metric] = round(value, 4) if value is not None else ""
         rows.append(row)
         prev = ms
     with (parent / "prefill.csv").open("w", newline="") as out:
@@ -303,6 +329,10 @@ def main(figure):
         ),
     )
     if figure == "7-8":
-        for data in bandwidth.measure(root, case, workload):
+        tpot = phase_tpot(rows, workload, summary["tpot_ms"])
+        for data in bandwidth.measure(root, case, workload, tpot_ms=tpot):
             print(json.dumps(data))
-    print(f"{case}  {summary['requests']} requests  {summary['prefill_ms']:.4f} ms")
+    print(
+        f"{case}  {summary['requests']} requests  prefill {summary['prefill_ms']:.4f} ms  "
+        f"TTFT {summary['ttft_ms']:.4f} ms  TPOT {summary['tpot_ms']:.4f} ms/token"
+    )

@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "../snapshot.h"
+#include "ckv/snapshot.h"
 #include "file_blob.h"
 #include <zlib.h>
 #include <fcntl.h>
 #include <sys/stat.h>
-#include <array>
+#include "ckv/slots.h"
+#include <charconv>
+#include <sched.h>
+#include <string_view>
 #include <cstring>
 #include <unordered_set>
 
@@ -35,6 +38,9 @@ uint32_t seal(Header h) {
 struct FileDevice final : SnapshotDevice {
   file::Pool pool;
   const Profile profile;
+  const int core;
+  const std::string identity, legacy, path;
+  std::vector<uint32_t> previous;
   const uint64_t stride, count, bank_bytes;
   Fd meta;
   std::vector<Fd> copies;
@@ -44,9 +50,15 @@ struct FileDevice final : SnapshotDevice {
   FileDevice(const Profile& cfg, const std::string& name)
       : pool(cfg, name, true),
         profile(cfg),
+        core(cfg.snapshot_core),
+        identity(cfg.storage_identity()),
+        legacy("uring-v2/" + file::geometry(cfg)),
+        path(cfg.storage_path),
         stride(cfg.disk_bytes()),
         count(cfg.extent_count()),
         bank_bytes(Snapshot::bank_size(cfg.capacity, cfg.disk_shards())) {
+    retire_threshold =
+        std::max(1u, (cfg.capacity - Slots::target(cfg.capacity)) / 2);
     if (pool.fresh)
       check(mkdirat(pool.root, "metadata", 0700), "mkdir metadata");
     meta.fd =
@@ -62,7 +74,7 @@ struct FileDevice final : SnapshotDevice {
               "allocate checkpoint");
         check(fdatasync(fd), "sync checkpoint");
       }
-      struct stat st {};
+      struct stat st{};
       check(fstat(fd, &st), path);
       if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid())
         throw std::runtime_error("invalid checkpoint file");
@@ -84,6 +96,38 @@ struct FileDevice final : SnapshotDevice {
     auto off = file::split_offset(profile, profile.physical(ref) - 1);
     check(TEMP_FAILURE_RETRY(fallocate(pool.stage, FALLOC_FL_KEEP_SIZE |
           FALLOC_FL_PUNCH_HOLE, off, file::split_span(profile))), "release shared read staging");
+  }
+  void start_checkpoint() override {
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    CPU_SET(core, &mask);
+    check(sched_setaffinity(0, sizeof(mask), &mask), "pin file checkpointer");
+  }
+  bool retire(std::vector<uint32_t>& batch) override {
+    // A/B recovery may use either generation. Wait for both to omit the slot.
+    batch.swap(previous);
+    return !previous.empty();
+  }
+
+  bool matches(std::string_view stored, std::string_view expected) const {
+    if (stored == expected) return true;
+    if (profile.format != Profile::Format::Default) return false;
+    // A v2 record differs only by version and a numeric chunk field before
+    // the absolute path. Match the entire binary model prefix and geometry.
+    if (expected.size() < identity.size()) return false;
+    auto prefix = expected.substr(0, expected.size() - identity.size());
+    if (expected.substr(prefix.size()) != identity ||
+        stored.substr(0, prefix.size()) != prefix)
+      return false;
+    stored.remove_prefix(prefix.size());
+    if (stored.substr(0, legacy.size()) != legacy) return false;
+    stored.remove_prefix(legacy.size());
+    uint64_t chunk = 0;
+    auto parsed =
+        std::from_chars(stored.data(), stored.data() + stored.size(), chunk);
+    return parsed.ec == std::errc{} && chunk && chunk <= stride &&
+           !(chunk % 4096) &&
+           stored.substr(parsed.ptr - stored.data()) == "/" + path;
   }
   uint64_t persistent_id(uint64_t id) const override {
     if (!profile.physical(id) || profile.physical(id) > count ||
@@ -119,11 +163,27 @@ struct FileDevice final : SnapshotDevice {
 };
 }  // namespace
 
-std::unique_ptr<SnapshotDevice> open_snapshot_device(const Profile& cfg,
+std::unique_ptr<SnapshotDevice> open_snapshot_device(Profile& cfg,
                                                      const std::string& name) {
-  if (cfg.recreate_blobstore)
-    throw std::invalid_argument("use an empty directory for a new file pool");
-  return std::make_unique<FileDevice>(cfg, name);
+  auto device = std::make_unique<FileDevice>(cfg, name);
+  if (!cfg.calibration_input.empty() &&
+      (device->pool.fresh || cfg.format != Profile::Format::Default)) {
+    cfg.load_pool_calibration();
+    if (!cfg.sizing.ssd_count)
+      throw std::runtime_error("missing published calibration");
+    std::fprintf(stderr, "CascadeKV calibrated new pool chunk_bytes=%lu\n", cfg.chunk_bytes());
+  } else if (cfg.calibrated_pool) {
+    std::fprintf(stderr, "CascadeKV reused pool calibration chunk_bytes=%lu\n", cfg.chunk_bytes());
+  } else if (cfg.sizing.ssd_count) {
+    std::fprintf(stderr, "CascadeKV using offline calibration, skipping probe, chunk_bytes=%lu\n",
+                 cfg.chunk_bytes());
+  } else {
+    std::fprintf(stderr, "CascadeKV %s, using fallback chunk_bytes=%lu\n",
+                 cfg.calibration_input.empty() ? "automatic calibration disabled" :
+                                                 "existing pool without calibration",
+                 cfg.chunk_bytes());
+  }
+  return device;
 }
 
 Snapshot::Snapshot(SnapshotDevice& d, uint32_t n, uint32_t copies,
@@ -150,8 +210,9 @@ std::vector<IndexRow> Snapshot::load(const std::string&) {
       if (h.signature != magic || !h.generation || h.generation % 2 != i ||
           h.header_crc != seal(h))
         continue;
-      if (h.identity_len != identity.size() ||
-          std::memcmp(h.identity, identity.data(), identity.size()))
+      if (h.identity_len > sizeof(h.identity) ||
+          !static_cast<FileDevice&>(device).matches(
+              {h.identity, h.identity_len}, identity))
         throw std::runtime_error(
             "mismatched model or io_uring storage geometry");
       if (h.count > capacity) continue;

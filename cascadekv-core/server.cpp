@@ -2,9 +2,9 @@
 // Single writer for a node-local pool. KVCache transfers stay in workers.
 #include "wire.h"
 #ifdef CKV_URING
-#include "uring/file_blob.h"
+#include "file_blob.h"
 #endif
-#include "snapshot.h"
+#include "ckv/snapshot.h"
 #include "ckv/flight.h"
 #include "ckv/profile.h"
 #include "ckv/slots.h"
@@ -227,11 +227,6 @@ class Directory {
   // until a newer committed image no longer names the slot.
   std::vector<bool> covered;
   std::vector<uint32_t> held;
-#ifdef CKV_URING
-  // A released mapping must disappear from both durable generations.
-  std::vector<uint32_t> previous_retirements;
-  bool pressure = false;
-#endif
   std::condition_variable_any wake;
   bool dirty = false, closing = false;
   std::thread checkpointer;
@@ -240,25 +235,15 @@ class Directory {
     if (!covered[id]) return false;
     covered[id] = false;
     held.push_back(id);
-#ifdef CKV_URING
-    if (held.size() >= std::max(1u, (cfg.capacity - Slots::target(cfg.capacity))/2)) {
-      pressure = true;
-      wake.notify_one();
-    }
-#endif
+    if (held.size() == device->retire_threshold) wake.notify_one();
     dirty = true;
     return true;
   }
   void checkpoint_loop() {
     using namespace std::chrono;
     try {
-#ifdef CKV_URING
-      cpu_set_t cpus;
-      CPU_ZERO(&cpus);
-      CPU_SET(cfg.snapshot_core,&cpus);
-      if (sched_setaffinity(0,sizeof(cpus),&cpus))
-        throw std::system_error(errno,std::generic_category(),"pin file checkpointer");
-#endif
+      device->start_checkpoint();
+      bool follow_up = false;
       const auto period = milliseconds(cfg.snapshot_interval_ms);
       auto next = steady_clock::now() + period;
       std::vector<IndexRow> rows;
@@ -266,18 +251,15 @@ class Directory {
         // Concurrent RPCs can update read pins, lease state and the LRU.
         // Only this thread touches checkpoint bookkeeping in shared mode.
         std::shared_lock lock(pool.mutex);
-#ifdef CKV_URING
-        wake.wait_until(lock, next, [&] { return closing || pressure; });
-        if (pressure) next = steady_clock::now();
-        pressure = false;
-#else
-        wake.wait_until(lock, next, [&] { return closing; });
-#endif
-        if (closing && !dirty) return;
+        wake.wait_until(lock, next, [&] {
+          return closing || follow_up ||
+                 (device->retire_threshold &&
+                  held.size() >= device->retire_threshold);
+        });
+        if (closing && !dirty && !follow_up) return;
         auto start = steady_clock::now();
-        next += period;
-        if (next <= start) next = start + period;
-        if (!dirty) continue;
+        next = start + period;
+        if (!dirty && !follow_up) continue;
         // Traverse contiguous slots and reuse the previous copy's key storage.
         rows.resize(keys.size());
         size_t n = 0;
@@ -299,6 +281,7 @@ class Directory {
         lock.unlock();
         auto copied = steady_clock::now();
         snapshot->save(rows);
+        follow_up = device->retire(retiring);
         auto end = steady_clock::now();
         std::fprintf(stderr,
                      "CascadeKV snapshot blocks=%zu retired=%zu capture_us=%ld "
@@ -306,18 +289,8 @@ class Directory {
                      rows.size(), retiring.size(),
                      duration_cast<microseconds>(copied - start).count(),
                      duration_cast<microseconds>(end - start).count());
-#ifdef CKV_URING
-        std::unique_lock write(pool.mutex);
-        retiring.swap(previous_retirements);
-        if (!previous_retirements.empty()) {
-          dirty = true;
-          // Advance one more generation even with an idle index.
-          pressure = true;
-        }
-#else
         if (retiring.empty()) continue;
         std::unique_lock write(pool.mutex);
-#endif
         for (auto id : retiring) {
           release_mapping(id);
           pool.release(id);
@@ -397,7 +370,6 @@ class Directory {
  public:
   explicit Directory(Profile p)
       : cfg(std::move(p)),
-        layout(cfg.identity()),
         mask(UINT64_MAX >> (64 - cfg.ranks)),
         writers(cfg.shards() == 1 ? 1 : mask),
         slots(cfg.capacity),
@@ -430,25 +402,7 @@ class Directory {
       throw std::runtime_error("pool id failed");
     auto name = "shared-" + std::to_string(epoch);
     device = open_snapshot_device(cfg, name);
-#ifdef CKV_URING
-    if (!cfg.calibration_input.empty() && cfg.load_pool_calibration()) {
-      cfg.calibration_input.clear();
-      layout = cfg.identity();
-      std::fprintf(stderr, "CascadeKV calibrated new pool chunk_bytes=%lu\n",
-                   cfg.chunk_bytes());
-    } else if (cfg.calibrated_pool) {
-      std::fprintf(stderr, "CascadeKV reused pool calibration chunk_bytes=%lu\n",
-                   cfg.chunk_bytes());
-    } else if (cfg.paper_chunk_bytes) {
-      std::fprintf(stderr, "CascadeKV using offline calibration, skipping probe, "
-                           "chunk_bytes=%lu\n", cfg.chunk_bytes());
-    } else {
-      std::fprintf(stderr, "CascadeKV %s, using fallback chunk_bytes=%lu\n",
-                   cfg.calibration_input.empty() ? "automatic calibration disabled" :
-                                                   "existing pool without calibration",
-                   cfg.chunk_bytes());
-    }
-#endif
+    layout = cfg.identity();
     auto shards = cfg.shards();
 #ifdef CKV_URING
     stage_slots = cfg.write_slots();
@@ -700,31 +654,7 @@ int serve(Profile config, const std::string& path) {
 }
 }  // namespace
 int main(int argc, char** argv) try {
-#ifdef CKV_URING
-  const bool probe = argc == 4 && std::string(argv[1]) == "--auto-calibrate";
-  if (argc != 3 && !probe)
-    throw std::invalid_argument(
-        "usage: ckv-meta [--auto-calibrate] io.json /absolute/path/to/socket");
-  const char* path = argv[argc - 2];
-  auto cfg = ckv::Profile::load(path);
-#ifdef CKV_HAS_CALIBRATOR
-  // Explicit --auto-calibrate also respects complete offline measurements.
-  if (!cfg.paper_chunk_bytes && (probe || cfg.auto_calibrate))
-    cfg.calibration_input = path;
-#else
-  if (probe)
-    throw std::invalid_argument("automatic calibration requires a CUDA io_uring build");
-#endif
-#else
-  const bool fresh =
-      argc == 4 && std::string(argv[1]) == "--recreate-blobstore";
-  if (argc != 3 && !fresh)
-    throw std::invalid_argument(
-        "usage: ckv-meta [--recreate-blobstore] io.json "
-        "/absolute/path/to/socket");
-  auto cfg = ckv::Profile::load(argv[argc - 2]);
-  cfg.recreate_blobstore = fresh;
-#endif
+  auto cfg = ckv::Profile::service(argc, argv);
   return serve(std::move(cfg), argv[argc - 1]);
 } catch (const std::exception& e) {
   fprintf(stderr, "ckv-meta: %s\n", e.what());

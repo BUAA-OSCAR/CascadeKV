@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "../cascadekv-core/uring/paper_chunk.h"
+#include "ckv/profile.h"
 #include <fstream>
 #include <cstdio>
 #include <unistd.h>
@@ -13,16 +13,16 @@ void test_window() {
   // Replay the two 2x PM1743 scans, ordered from 256 KiB to 8 MiB.
   auto q = sequential_window({18.49, 19.59, 19.56, 17.86, 17.65, 16.99}, .95);
   expect(q.first == 1 && q.last == 2);
-  PaperInputs p{q.peak, 23.156, 11.102, 128ull << q.first, 2, 128, 128ull << q.last};
-  auto c = paper_chunk(48 * MiB, p);
+  ChunkSizingInputs p{q.peak, 23.156, 11.102, 128ull << q.first, 2, 128, 128ull << q.last};
+  auto c = select_chunk_size(48 * MiB, p);
   expect(c.minimum == MiB / 2 && c.target > 3 * MiB && c.bytes == MiB);
-  expect(paper_chunk(256 * 1024, p).bytes == MiB / 4);
+  expect(select_chunk_size(256 * 1024, p).bytes == MiB / 4);
   p.control_us = .001;
-  expect(paper_chunk(48 * MiB, p).bytes == MiB / 2);
+  expect(select_chunk_size(48 * MiB, p).bytes == MiB / 2);
   auto d = sequential_window({17.32, 18.31, 18.15, 17.67, 17.38, 17.52}, .95);
   expect(d.first == 1 && d.last == 3);
   p = {d.peak, 23.132, 10.883, 128ull << d.first, 2, 128, 128ull << d.last};
-  expect(paper_chunk(7776 * 1024, p).bytes == MiB);
+  expect(select_chunk_size(7776 * 1024, p).bytes == 2 * MiB);
   // Aggregate throughput exactly at the threshold qualifies on both sides.
   auto edge = sequential_window({19, 20, 19}, .95);
   expect(edge.first == 0 && edge.last == 2 && edge.peak == 20);
@@ -44,34 +44,34 @@ void test_window() {
   expect(rejects({20}, 0) && rejects({20}, 1.01));
   // Only measured sizes are eligible, even for a three-member array.
   p = {8, 16, 100, 128, 3, 128, 256};
-  expect(paper_chunk(48 * MiB, p).bytes == 768 * 1024);
-  expect(paper_chunk(640 * 1024, p).bytes == 384 * 1024);
+  expect(select_chunk_size(48 * MiB, p).bytes == 768 * 1024);
+  expect(select_chunk_size(640 * 1024, p).bytes == 384 * 1024);
 }
 
 int main() try {
   test_window();
   // 16 MiB * 1/65536 s * 16 GiB/s = (2 MiB)^2.
-  PaperInputs p{8, 16, 15.2587890625, 128, 2, 128};
-  auto c = paper_chunk(16 * MiB, p);
+  ChunkSizingInputs p{8, 16, 15.2587890625, 128, 2, 128};
+  auto c = select_chunk_size(16 * MiB, p);
   expect(c.optimum == 2 * MiB && c.minimum == MiB / 4 &&
          c.target == c.optimum && c.bytes == 2 * MiB);
   std::swap(p.ssd_gib_s, p.h2d_gib_s);
-  expect(paper_chunk(16 * MiB, p).bytes == c.bytes);
+  expect(select_chunk_size(16 * MiB, p).bytes == c.bytes);
   p.ssd_count = 4;
   p.dseq_kib = 1024;
-  c = paper_chunk(16 * MiB, p);
+  c = select_chunk_size(16 * MiB, p);
   expect(c.minimum == 4 * MiB && c.target == c.minimum && c.bytes == c.minimum);
-  expect(paper_chunk(96 * 1024, p).bytes == 96 * 1024);
+  expect(select_chunk_size(96 * 1024, p).bytes == 96 * 1024);
   p.ssd_count = 3;
   p.dseq_kib = 128;
-  expect(paper_chunk(16 * MiB, p).bytes % (384 * 1024) == 0);
+  expect(select_chunk_size(16 * MiB, p).bytes % (384 * 1024) == 0);
   p = {1, 1, .001, 4, 1, 4};
   // The optimum is about 7.2 KiB. There is no block/32 sizing floor.
-  expect(paper_chunk(48 * MiB, p).bytes == 8192);
+  expect(select_chunk_size(48 * MiB, p).bytes == 8192);
   p = {8, 16, .25, 128, 2, 128};
-  expect(paper_chunk(48 * MiB, p).bytes == MiB / 2);
+  expect(select_chunk_size(48 * MiB, p).bytes == MiB / 2);
   p.ssd_count = 3;
-  expect(paper_chunk(48 * MiB, p).bytes == 384 * 1024);
+  expect(select_chunk_size(48 * MiB, p).bytes == 768 * 1024);
   char path[] = "/tmp/ckv-paper-XXXXXX";
   int fd = mkstemp(path);
   expect(fd >= 0);

@@ -438,31 +438,69 @@ int main(int argc, char** argv) try {
   REQUIRE(load("256").read_qd == 256);
   for (auto bad : {"0", "-1", "257", "true", "null", "1.5", R"("4")"})
     reject([&] { load(bad); });
+  // Include the boundary but do not bridge a dip between passing samples.
+  auto window = sequential_window({19, 20, 18, 19.8}, 0.95);
+  REQUIRE(window.first == 0 && window.last == 1 && window.peak == 20);
+  // Replay the two-drive calibration from io_uring-backend (8a0cf00).
+  ChunkSizingInputs inputs{19.59, 23.156, 11.102, 256, 2, 128, 512};
+  auto choice = select_chunk_size(48u << 20, inputs);
+  REQUIRE(choice.optimum > 3u << 20 && choice.bytes == 1u << 20);
+  REQUIRE(select_chunk_size(256u << 10, inputs).bytes == 256u << 10);
+  inputs.dseq_max_kib = 384;
+  reject([&] { select_chunk_size(48u << 20, inputs); });
   Profile p{};
   p.block_bytes = 24u << 20;
-  p.devices.resize(4);
-  REQUIRE(p.chunk_bytes() == 1u << 20);
-  p.read_qd = 8;
-  REQUIRE(p.chunk_bytes() == 1u << 20);
-  p.read_qd = 3;
-  REQUIRE(p.chunk_bytes() == 11 * stripe);
-  p.read_qd = 2;
+  p.sizing.ssd_count = 4;
+  for (unsigned qd = 1; qd <= 256; ++qd) {
+    p.read_qd = qd;
+    auto limit = p.calibration_limit();
+    REQUIRE(limit % 4096 == 0 && limit >= (1u << 20));
+    REQUIRE(limit * qd <= (256u << 20));
+    if (qd <= 32) REQUIRE(limit == (8u << 20));
+    REQUIRE(p.chunk_bytes() == 4u << 20);
+  }
+  p.read_qd = 4;
+  p.sizing.control_us = 80;
+  REQUIRE(p.chunk_bytes() == 8u << 20);
+  p.sizing.ssd_count = 1;
+  p.block_bytes = 48u << 20;
+  p.sizing.control_us = 0.5;
+  REQUIRE(p.chunk_bytes() == 1u << 20);  // Target exactly at the 1 MiB floor.
+  p.sizing.control_us = 1;  // D* is about 1.09 MiB, closer to 1 MiB than 2 MiB.
   REQUIRE(p.chunk_bytes() == 2u << 20);
-  p.read_qd = 1;
-  REQUIRE(p.chunk_bytes() == 4u << 20);
-  p.control_us = 80;
-  REQUIRE(p.chunk_bytes() == 55 * stripe);
-  p.control_us = 1;
-  p.devices.resize(1);
-  REQUIRE(p.chunk_bytes() == 1u << 20);  // 24 pieces
-  p.control_us = 0.5;
-  p.seq_kib = 128;
-  REQUIRE(p.chunk_bytes() == 6 * stripe);  // cap of 32 chunks
-  p.seq_kib = 1024;
+  p.sizing.dseq_kib = 128;
+  p.sizing.dseq_max_kib = 2048;
+  REQUIRE(p.chunk_bytes() == 2u << 20);
+  p.sizing.dseq_max_kib = 512;
+  REQUIRE(p.chunk_bytes() == 512u << 10);
+  p.sizing.dseq_kib = 1024;
+  p.sizing.dseq_max_kib = 0;
   p.block_bytes = 7776u << 10;
+  REQUIRE(p.calibration_limit() == p.block_bytes);
   REQUIRE(p.chunk_bytes() == 1u << 20);
-  p.seq_kib = 16384;
+  p.sizing.dseq_kib = 16384;
   REQUIRE(p.chunk_bytes() == p.block_bytes);
+
+  load("4");
+  std::ifstream json(profile);
+  std::string config;
+  std::getline(json, config);
+  config.pop_back();
+  config += R"(,"auto_calibrate":true})";
+  std::ofstream(profile) << config;
+  reject([&] { Profile::load(profile.c_str()); });
+  auto fresh = Profile::load(profile.c_str(), true);
+  REQUIRE(!fresh.calibration_file.empty());
+  fresh.sizing.dseq_kib = 128;
+  fresh.sizing.dseq_max_kib = 512;
+  save_calibration(fresh);
+  auto cached = Profile::load(profile.c_str());
+  REQUIRE(cached.calibration_file.empty());
+  REQUIRE(cached.chunk_bytes() == 512u << 10);
+  REQUIRE(cached.storage_identity() == fresh.storage_identity());
+  config.at(config.find(",\"auto_calibrate") - 1) = '2';  // change read_qd
+  std::ofstream(profile) << config;
+  reject([&] { Profile::load(profile.c_str(), true); });
   std::filesystem::remove_all(pattern);
 } catch (const std::exception& e) {
   std::cerr << e.what() << "\n";

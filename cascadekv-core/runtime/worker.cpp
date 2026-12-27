@@ -267,8 +267,7 @@ struct Worker::State {
       parts = 0;
     else {
       chunk = m.chunk_bytes;
-      if (!chunk || chunk % unit || chunk > bytes ||
-          (bytes - 1) / chunk >= ckv::max_pieces)
+      if (!chunk || chunk % unit || chunk > bytes)
         throw std::invalid_argument("invalid NVMe chunk size");
       parts = 1 + (bytes - 1) / chunk;
     }
@@ -472,12 +471,14 @@ struct Worker::State {
       std::unordered_map<uint64_t, Write> inflight;
       ckv_result out[CKV_IO_BURST];
       Clock::time_point deferred{}, admin{};
+      auto oldest = Clock::time_point::max();
       for (;;) {
         if (Clock::now() >= admin) {
           check(ckv_maintain(client), "NVMe admin");
           admin = Clock::now() + 500ms;
         }
         bool pending, drain, high_water;
+        Clock::time_point now;
         {
           std::unique_lock lock(mutex);
           retire_copy(lock);
@@ -495,7 +496,7 @@ struct Worker::State {
           high_water = (!slots.empty() && occupied * 4 >= slots.size() * 3) ||
                        (!ready_reads.empty() &&
                         occupied + ready_reads.front().slots > slots.size());
-          auto now = Clock::now();
+          now = Clock::now();
           if (!buffered.empty() &&
               (!aggregate || drain || high_water ||
                buffered.size() * bytes >= 128 * MiB || now - last >= 20ms ||
@@ -512,10 +513,16 @@ struct Worker::State {
         // consumes read completions and returns all other request ids here.
         const bool writing_ssd = !inflight.empty() || !ready.empty();
         const int idle = writing_ssd ? 0 : (pending ? 1 : 2);
-#ifdef CKV_URING
-        ckv_write_pressure(client, high_water, drain);
-#endif
-        int n = cascadekv_lane_drive(lane, out, idle);
+        // A submitted block can still be waiting for physical queue credits.
+        // Use its original staging time, including time spent in the batch.
+        const auto deadline = now - 100ms;
+        const bool aged = !ready.empty() && ready.front().staged <= deadline;
+        const auto pressure = drain        ? WritePressure::Drain
+                              : high_water ? WritePressure::HighWater
+                              : aged || oldest <= deadline
+                                  ? WritePressure::Aged
+                                  : WritePressure::Normal;
+        int n = cascadekv_lane_drive(lane, out, idle, pressure);
         if (n < 0) check(n, "poll NVMe");
         shared->read_done(completed_reads(lane));
         for (int i = 0; i < n; ++i) {
@@ -525,6 +532,11 @@ struct Worker::State {
             throw std::runtime_error("unknown NVMe completion");
           auto w = it->second;
           inflight.erase(it);
+          if (w.staged == oldest) {
+            oldest = Clock::time_point::max();
+            for (const auto& entry : inflight)
+              oldest = std::min(oldest, entry.second.staged);
+          }
           check(result.status, "write");
           if (result.completed_bytes != bytes)
             throw std::runtime_error("short NVMe write");
@@ -547,9 +559,7 @@ struct Worker::State {
         size_t depth = write_depth;
         if (aggregate && !drain && !ready.empty() &&
             cascadekv_lane_busy(lane)) {
-          depth = high_water || Clock::now() - ready.front().staged >= 100ms
-                      ? 1
-                      : 0;
+          depth = high_water || aged ? 1 : 0;
         }
         if (trace) {
           bool blocked = depth < write_depth && inflight.size() >= depth &&
@@ -572,6 +582,7 @@ struct Worker::State {
           if (rc == -ENOSPC || rc == -EAGAIN) break;
           check(rc, "submit write");
           inflight.emplace(id, w);
+          oldest = std::min(oldest, w.staged);
           ready.pop_front();
         }
       }
