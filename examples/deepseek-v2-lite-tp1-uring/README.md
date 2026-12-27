@@ -67,6 +67,12 @@ Edit the `input.json` file at the printed path.
 | `scratch_mount` | `/mnt/ssd` | SSD mount point. The launcher rejects `/`. |
 | `scratch_subdir` | `my-cache` | Existing writable directory relative to the mount. Omit this field if you can write directly to the mount root. |
 
+At startup each rank checks whether it can copy a batch directly into GPU
+pages. If the CUDA runtime reports that batch copies are unsupported, the
+rank automatically uses high-priority scatter. To compare
+with the scatter kernel, set `"mla_batch_dma": false` inside `io`. Both
+paths can read the same pool and use the same writeback logic.
+
 ### Choose GPU and CPU IDs
 
 Check GPU usage with `nvidia-smi`. Use the topology output from step 2

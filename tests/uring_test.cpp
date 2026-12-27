@@ -58,17 +58,23 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
     return std::string(std::istreambuf_iterator<char>(in), {});
   }();
   base.pop_back();
-  REQUIRE(!cfg.mla_restore_high_priority);
+  REQUIRE(cfg.mla_restore_high_priority);
+  REQUIRE(cfg.mla_batch_dma);
+  std::ofstream(config) << base << R"(,"mla_batch_dma":false})";
+  auto scatter = Profile::load(config.c_str());
+  REQUIRE(!scatter.mla_batch_dma);
+  REQUIRE(scatter.identity() != cfg.identity());
+  REQUIRE(scatter.storage_identity() == cfg.storage_identity());
   auto with_priority = [&](const char* value) {
     std::ofstream(config) << base << R"(,"mla_restore_high_priority":)"
                           << value << "}";
     return Profile::load(config.c_str());
   };
-  REQUIRE(with_priority("false").identity() == cfg.identity());
-  auto high = with_priority("true");
-  REQUIRE(high.mla_restore_high_priority);
-  REQUIRE(high.identity() != cfg.identity());
-  REQUIRE(high.storage_identity() == cfg.storage_identity());
+  REQUIRE(with_priority("true").identity() == cfg.identity());
+  auto normal = with_priority("false");
+  REQUIRE(!normal.mla_restore_high_priority);
+  REQUIRE(normal.identity() != cfg.identity());
+  REQUIRE(normal.storage_identity() == cfg.storage_identity());
   for (auto bad : {"0", "1", "null", R"("false")"}) {
     bool rejected = false;
     try {
@@ -97,8 +103,7 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
   REQUIRE(limited.kbudget_bytes == 96 * MiB);
   REQUIRE(limited.identity() != cfg.identity());
   REQUIRE(limited.storage_identity() == cfg.storage_identity());
-  std::ofstream(config) << base
-                        << R"(,"kbudget_mib":96,"mla_restore_high_priority":true})";
+  std::ofstream(config) << base << R"(,"kbudget_mib":96})";
   auto name = "test-" + std::to_string(getpid());
   auto piece = cfg.chunk_bytes(), stride = cfg.slot_bytes();
   REQUIRE(piece == expected_piece && stride == block);
@@ -125,6 +130,7 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
   REQUIRE(layout.slot_bytes == stride && layout.read_qd == 32);
   REQUIRE(layout.kbudget_bytes == 96 * MiB);
   REQUIRE(layout.mla_restore_high_priority);
+  REQUIRE(layout.mla_batch_dma);
   void* buf;
   uint64_t ref, id;
   REQUIRE(!ckv_alloc(c, 2 * stride, &buf, &ref));

@@ -361,7 +361,8 @@ Start with the example values.
 | --- | --- |
 | `read_qd` | Maximum outstanding data operations per worker, shared by reads and writes. Default 32, range 1–128. Two workers have separate limits. The kernel can split an operation before it reaches the drive. |
 | `read_priority` | Set to `true` to prioritize reads in software while allowing queued writes to progress. No hardware priority support is required. |
-| `mla_restore_high_priority` | Leave `false` unless testing DeepSeek MLA restores. Setting it to `true` requests higher CUDA priority for the two restore streams. Priority is a hint for pending kernels and does not guarantee faster copies. |
+| `mla_batch_dma` | Defaults to `true`. Each rank tests a small batch copy at startup. If supported, ready MLA chunks go directly from pinned host memory to GPU cache pages. Otherwise CascadeKV uses high-priority scatter by default. Set `false` to force scatter. The CUDA build requires Toolkit 13.0 or newer. |
+| `mla_restore_high_priority` | Defaults to `true`. Requests high priority for the two MLA restore streams. This can reduce scheduling delays for the scatter kernel. It does not guarantee higher DMA bandwidth. |
 | `snapshot_interval_ms` | How often the metadata service checks for changes to save. The examples use 5000 ms. |
 
 ### What survives a restart?

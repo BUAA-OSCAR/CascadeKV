@@ -115,6 +115,7 @@ void Profile::load_storage(Config cfg, const char*, bool) {
     if (!private_staging)
       throw std::invalid_argument("staging_gib must leave one private KV block per rank");
   }
+  if (cfg.has("mla_batch_dma")) mla_batch_dma = cfg.flag("mla_batch_dma");
   if (cfg.has("mla_restore_high_priority"))
     mla_restore_high_priority = cfg.flag("mla_restore_high_priority");
   if (cfg.has("kbudget_mib"))
@@ -235,6 +236,7 @@ std::string Profile::identity() const {
     id += "/shared-read/alternate-primary-v2/" + std::to_string(mla_slots);
   return id + "|" + std::to_string(read_qd) + "/" +
          std::to_string(priority) + "/" + std::to_string(kbudget_bytes) +
-         (mla_restore_high_priority ? "/mla-high" : "");
+         (mla_restore_high_priority ? "/mla-high" : "") +
+         (mla_batch_dma ? "" : "/mla-scatter");
 }
 }  // namespace ckv
