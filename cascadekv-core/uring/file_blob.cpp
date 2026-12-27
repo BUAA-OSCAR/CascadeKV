@@ -13,11 +13,6 @@
 #include <string_view>
 
 namespace ckv::file {
-uint64_t stage_bytes(const Profile& cfg) {
-  auto stride = cfg.slot_bytes();
-  return stage_count(cfg.capacity, cfg.block_bytes, cfg.shards()) * stride *
-         cfg.shards();
-}
 namespace {
 // Run the installed sibling in a short-lived process. The metadata
 // server never acquires a CUDA context. No shell or PATH lookup.
@@ -196,6 +191,7 @@ Pool::Pool(const Profile& cfg, const std::string& name, bool owner)
   // A stable, pool-specific name lets the next exclusive metadata owner
   // reclaim staging after a crash. The extra page fences stale clients.
   const auto length = stage_bytes(cfg);
+  const auto total = split_offset(cfg, cfg.shared_reads() ? cfg.capacity : 0);
   auto flags = O_RDWR | (owner ? O_CREAT : 0);
   stage.fd = shm_open(stage_name.c_str(), flags, 0600);
   check(stage.fd, "open shared staging");
@@ -207,20 +203,21 @@ Pool::Pool(const Profile& cfg, const std::string& name, bool owner)
     check(ftruncate(stage, 0), "reset orphan staging");
     int rc;
     do {
-      rc = posix_fallocate(stage, 0, length + 4096);
+      rc = posix_fallocate(stage, 0, split_offset(cfg, 0));
     } while (rc == EINTR);
     if (rc) {
       shm_unlink(stage_name.c_str());
       throw std::system_error(rc, std::generic_category(),
                               "reserve shared staging");
     }
+    check(ftruncate(stage, total), "size sparse read windows");
     if (pwrite(stage, name.c_str(), name.size() + 1, length) !=
         ssize_t(name.size() + 1))
       throw std::runtime_error("cannot publish stage owner");
     check(flock(data, LOCK_SH | LOCK_NB), "publish file pool");
     created_stage = true;
   } else {
-    validate(stage, stage_name, length + 4096);
+    validate(stage, stage_name, total);
     char token[129]{};
     if (pread(stage, token, sizeof(token), length) != ssize_t(sizeof(token)) ||
         std::string_view(token, name.size() + 1) !=

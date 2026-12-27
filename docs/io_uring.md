@@ -319,8 +319,36 @@ adjust `io.capacity` to fit your SSD. The launcher checks for
 factor for `deepseek-v2-lite-v3`) plus a
 4 GiB safety margin. The check does not allocate the extra 4 GiB.
 
-Allow for `staging_gib` of private host memory per rank and about 1 GiB
-of shared write staging, in addition to model and runtime memory.
+### Staging memory
+
+Set `staging_gib` in `io.json` (or `io.staging_gib` in the benchmark)
+once for the whole instance. This limit includes private host buffers,
+shared writes, shared reads, their completion flags and the 4 KiB pool
+identifier. Shared memory counts once even when both workers map it.
+Leave room for vLLM, the index and other process memory separately.
+
+The two-GPU examples use a 50 GiB limit. Sizes below are in GiB, rounded
+after allocating whole KV blocks. Totals include the pool identifier.
+
+| Model | Rank 0 private | Rank 1 private | Shared reads | Shared writes | Read flags | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5-14B, same TP | 24.49 | 24.49 | 0 | 0.98 | 0 | 49.97 |
+| DeepSeek-V2-Lite, MLA v3 | 5.00 | 0 | 43.37 | 0.95 | 0.68 | 49.99 |
+
+- The shared write pool holds up to 128 blocks or 1 GiB. Small budgets
+  limit it to half the space left after the pool identifier.
+- Qwen workers save their own KV heads. At the same TP they split the
+  remaining memory evenly. A single worker gets the whole remainder.
+- With two-GPU MLA, rank 0 reserves 10% of the total for writes when
+  shared write slots are busy. Rank 1 uses only shared buffers. The rest
+  fits as many shared read slots and flags as the cache capacity allows,
+  up to 65,536 slots. Both workers can also restore a cached write slot.
+
+Ensure `/dev/shm` can hold the shared portions. In older profiles with
+`staging_gib` only in `kv_connector_extra_config` or at the top level of
+a benchmark, each writer still gets the specified private allocation
+and shared pools are extra. To enforce a total limit, move the setting
+into the I/O profile and remove the old field.
 
 ### I/O scheduling
 
@@ -364,11 +392,12 @@ cannot convert previously saved data.
 | --- | --- | --- | --- |
 | Omitted (v2) | No | No | As in the original profile |
 | `native-v3` | Yes | No | As in the original profile |
+| `qwen2.5-14b-page-v4` | Yes | 1, 2, 4 or 8 | 50331648, 25165824, 12582912 or 6291456 respectively |
 | `qwen2.5-14b-v3` | Yes | 1 or 2 | 50331648 at TP=1, 25165824 at TP=2 |
 | `deepseek-v2-lite-v3` | Yes | 1 or 2 | 7962624 at both settings |
 
-The two model-specific formats are experimental. Use CUDA, BF16 weights
-and KV data, and `stage: full`. v3 keeps a `layout.v3` file alongside the
+The model-specific formats are experimental. Use CUDA, BF16 weights
+and KV data, and `stage: full`. Both v3 and v4 keep a `layout.v3` marker alongside the
 data and snapshots. Leave it in place.
 
 1. Stop all vLLM processes, then stop `ckv-meta`. Keep `capacity`, the
@@ -377,7 +406,7 @@ data and snapshots. Leave it in place.
    TP setting together. Use one I/O core per rank. Keep the snapshot
    core separate. Never run two TP configurations on the same live pool.
 3. Recalibrate with the updated profile or omit `chunk_sizing` to use
-   automatic calibration. v3 prefers explicit measurements, then saved
+   automatic calibration. v3 and v4 prefer explicit measurements, then saved
    measurements for the same TP, worker block size, probe CPU and queue
    depth. Repeat offline calibration if the GPU or storage hardware changes.
 4. Start the metadata service and vLLM with the updated profile and
@@ -385,9 +414,46 @@ data and snapshots. Leave it in place.
    run on the target TP before relying on cross-TP reuse. BF16 results
    can differ across parallelism settings.
 
-Qwen stores each 48 MiB block in global KV head order. At TP=2 each
+For a new Qwen2.5-14B pool, set `storage_layout` to
+`qwen2.5-14b-page-v4` to keep the GPU's page order. Set `block_bytes`
+to 50331648 divided by the current TP. Every 256-token block occupies
+48 MiB. The snapshot records the writer TP for each block, so the same
+pool can contain blocks saved with different TP values.
+
+- With the same TP, the worker copies pages directly into the GPU cache.
+- When TP decreases, each worker reads adjacent source shards and merges
+  their rows with CUDA 2D copies.
+- When TP increases, workers share a pinned host window and copy only
+  their own heads from each row. Each SSD range is read once per live
+  window. With an instance limit, the service reserves room for recovered
+  blocks that need splitting, up to half the space left after shared writes.
+  Each concurrent split uses about 48 MiB in `/dev/shm`. A lookup can join
+  an existing split. If a new window cannot fit, vLLM recomputes the suffix.
+  The last reader releases the window after GPU completion.
+
+Keep existing `qwen2.5-14b-v3` pools on their original setting.
+This format stores each 48 MiB block in global KV head order. At TP=2 each
 worker transfers four consecutive heads. The CUDA conversion uses two
 additional scratch buffers per GPU, each the size of one local block.
-DeepSeek stores one MLA block. Both ranks compute checksums after the
-GPU copy, and only rank 0 writes the data. If the checksums differ, the
-block is discarded. Each rank reads the saved block independently.
+
+With `deepseek-v2-lite-v3` at TP=2, only rank 0 copies KV data back to
+the host and writes it to disk. Both GPUs restore this copy, so use
+this layout only when they hold the same MLA data. Existing v3 pools keep their on-disk layout.
+
+On restore, ranks alternate chunks and switch the starting rank on
+adjacent disk blocks. Each chunk is read once into shared host memory.
+Both ranks can copy it to their GPUs as soon as it is ready. Waiting for
+a peer uses no SSD queue credit. After 100 ms a peer may take over an
+unstarted read. The slot is reusable after both GPU copies finish.
+
+These settings apply to two-GPU MLA.
+
+- Leave `mla_read_pool_mib` unset for automatic sizing. To choose a
+  shared read payload size, specify it in MiB. Rank 0 gets the space left
+  after shared writes, reads and flags. Allow at least one private block.
+  If no new read slot fits, vLLM can reuse the available prefix and
+  recompute the rest. Without an instance budget, the default is 10240 MiB
+  with temporary windows for overflow. Only that configuration accepts
+  zero for fully dynamic reads.
+- Remove `mla_balanced_reads` from older profiles. Alternating reads are
+  always enabled. An explicit `true` is accepted for compatibility.

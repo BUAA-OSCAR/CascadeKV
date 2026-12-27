@@ -33,11 +33,13 @@ def generate():
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model")
-    parser.add_argument("layout", choices=["deepseek-v2-lite-v3", "qwen2.5-14b-v3"])
+    parser.add_argument("layout", choices=["deepseek-v2-lite-v3", "qwen2.5-14b-v3", "qwen2.5-14b-page-v4"])
     parser.add_argument("--pool-parent", required=True, type=Path)
     parser.add_argument("--tp", type=int, nargs="+", default=[1, 2])
-    parser.add_argument("--cores", type=int, nargs=3, required=True)
+    parser.add_argument("--cores", type=int, nargs="+", required=True)
     args = parser.parse_args()
+    if len(args.cores) < max(args.tp) + 1:
+        parser.error("supply one core per rank plus one snapshot core")
     mla = args.layout.startswith("deepseek")
     meta = Path(os.environ["CKV_PREFIX"]) / "bin/ckv-meta"
     # An SSD may be mounted noexec. Keep JIT libraries and sockets off it.
@@ -81,11 +83,23 @@ def run():
                 owner.terminate()
                 assert owner.wait(timeout=15) == 0
             data = json.loads(output.read_text())
+            total_read = 0
             for rank in range(tp):
                 rows = Path(f"{trace}.{rank}.csv").read_text().splitlines()
                 read = sum(int(row.split(",")[1]) for row in rows if row.startswith("R,"))
                 print("RESTART", args.layout, i, tp, rank, read, data, flush=True)
-                assert read == (2 * io["block_bytes"] if i else 0)
+                total_read += read
+                if mla and i:
+                    joined = sum(int(r.split(",")[1]) for r in rows if r.startswith("J,"))
+                    gpu = sum(int(r.split(",")[1]) for r in rows if r.startswith("G,"))
+                    print("MLA_RESTORE", rank, "read", read, "joined", joined, "gpu", gpu, flush=True)
+                    assert read + joined == gpu == 2 * io["block_bytes"]
+                elif args.layout != "qwen2.5-14b-page-v4":
+                    assert read == (2 * io["block_bytes"] if i else 0)
+            if mla:
+                assert total_read == (2 * io["block_bytes"] if i else 0)
+            if args.layout == "qwen2.5-14b-page-v4":
+                assert total_read == (2 * (48 << 20) if i else 0)
             if data["cached"] is not None:
                 assert data["cached"] == (512 if i else 0)
             if first is None:

@@ -18,9 +18,6 @@ enum Method : uint32_t {
   Evictions,
   ReadDone,
   Flush,
-#ifdef CKV_URING
-  CommitReplica,
-#endif
 };
 constexpr char protocol[] = "extent-map-v4";
 constexpr size_t max_keys = 1024;

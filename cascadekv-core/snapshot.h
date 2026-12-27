@@ -19,6 +19,9 @@ struct IndexRow {
 // write must be durable before the caller can issue the next one.
 struct SnapshotDevice {
   virtual ~SnapshotDevice() = default;
+#ifdef CKV_URING
+  virtual void release_split(uint64_t) {}
+#endif
   // Durable images store real blob IDs. Dense handles only live for one boot.
   virtual uint64_t persistent_id(uint64_t ref) const = 0;
   virtual uint64_t runtime_id(uint64_t id) const = 0;

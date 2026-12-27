@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "worker.h"
-#ifdef CKV_URING
-#include <zlib.h>
-#endif
 #include "ckv/profile.h"
 #include "ckv/flight.h"
 
@@ -66,18 +63,39 @@ struct Worker::State {
   uint64_t chunk = 0, slot_bytes = 0;
   std::vector<Region> slots;
   std::unique_ptr<ckv::Metadata> shared;
-  bool replicated = false;
+  bool replicated = false, shared_mla = false;
 #ifdef CKV_URING
-  bool verify_mla = false;
-  // Check eight slices for replica divergence without sending KV over IPC.
-  void commit_mla(const Write& w, uint32_t stage) {
-    auto buf = w.op.stage ? window(w.op) : slots[w.stage];
-    auto src = reinterpret_cast<const Bytef*>(buf.host);
-    uint32_t sums[8];
-    for (int i = 0; i < 8; ++i)
-      sums[i] = crc32_z(0, src + i * (bytes / 8), bytes / 8);
-    shared->commit_replica({w.op.version, 0, w.op.slot, stage},
-                           {reinterpret_cast<const char*>(sums), sizeof(sums)});
+  bool page_layout = false;
+  struct SplitPin { void* addr; size_t users; };
+  std::unordered_map<uint64_t, SplitPin> split_pins;
+  // The metadata lease owns the shared pages. This process only owns its
+  // CUDA registration. Concurrent restores of a prefix share that pin.
+  Region borrow_split(uint64_t ref) {
+    auto it = split_pins.find(ref);
+    if (it == split_pins.end()) {
+      void* addr = nullptr;
+      check(device::select(g.device), "select read device");
+      check(ckv_split_map(client, ref, &addr), "map shared read");
+      auto status = device::pin(addr, page_layout ? bytes * g.ranks : bytes);
+      if (status) {
+        ckv_split_unmap(client, ref);
+        check(status, "pin shared read");
+      }
+      it = split_pins.emplace(ref, SplitPin{addr, 0}).first;
+    }
+    ++it->second.users;
+    if (shared_mla) return {uintptr_t(it->second.addr), 3, 0};
+    auto ratio = g.ranks / (ref >> 32);
+    return {uintptr_t(it->second.addr) + (g.rank / ratio) * ratio * bytes, 3, 0};
+  }
+  void return_split(uint64_t ref) {
+    auto& pin = split_pins.at(ref);
+    if (!--pin.users) {
+      check(device::select(g.device), "select read device");
+      check(device::unpin(pin.addr), "unpin shared read");
+      check(ckv_split_unmap(client, ref), "unmap shared read");
+      split_pins.erase(ref);
+    }
   }
 #endif
   void* shared_base = nullptr;
@@ -209,7 +227,13 @@ struct Worker::State {
     slot_bytes = bytes;
 #ifdef CKV_URING
     slot_bytes = m.slot_bytes;
-    if (m.global_heads || m.single_mla) {
+    const bool shared_only = m.mla_primary_only && g.rank != 0;
+    if (m.private_staging || shared_only) {
+      g.staging_bytes = shared->page_private() ? shared->page_private() : m.private_staging;
+      std::fprintf(stderr, "CascadeKV rank %d private_staging_bytes=%lu shared_read_bytes=%lu%c",
+                   g.rank, g.staging_bytes, m.shared_bytes, 10);
+    }
+    if (m.global_heads || m.single_mla || m.pages) {
 #ifdef CKV_ASCEND
       throw std::invalid_argument("portable profiles require CUDA");
 #else
@@ -217,18 +241,22 @@ struct Worker::State {
           (mla ? (g.layers != 27 || g.width != 1152) :
                  (g.layers != 48 || g.width * g.ranks != 2048)))
         throw std::invalid_argument("unsupported portable KV geometry or stage");
+      page_layout = layout.pages = m.pages;
       layout.global_heads = m.global_heads;
       layout.scratch |= m.global_heads;
-      verify_mla = m.single_mla && g.ranks > 1;
+      shared_mla = m.single_mla && g.ranks > 1;
+      replicated = m.mla_primary_only;
 #endif
     }
-    if (slot_bytes < bytes || g.staging_bytes < slot_bytes)
+    if (slot_bytes < bytes || (!shared_only && g.staging_bytes < slot_bytes))
       throw std::invalid_argument("staging cannot hold a KV block");
+#else
+    constexpr bool shared_only = false;
 #endif
     unit = m.io_unit_size;
     if (!unit || bytes % unit || bytes % 4096 || bytes != m.block_bytes ||
         m.capacity_bytes / bytes < uint64_t(g.capacity) ||
-        g.staging_bytes < bytes)
+        (!shared_only && g.staging_bytes < bytes))
       throw std::runtime_error(
           "NVMe profile mismatch, expected bytes=" + std::to_string(bytes) +
           ", actual=" + std::to_string(m.block_bytes) +
@@ -250,7 +278,11 @@ struct Worker::State {
                  g.rank, bytes, m.chunk_bytes, chunk, parts,
                  parts ? m.read_qd : 1u);
     // Scheduler and Full share the write path regardless of read chunking.
-    if (aggregate && g.width % 16 == 0 && (!mla || g.layers <= 64)) {
+    bool needs_save = aggregate && g.width % 16 == 0 && (!mla || g.layers <= 64);
+#ifdef CKV_URING
+    if (shared_only) needs_save = false;
+#endif
+    if (needs_save) {
 #ifndef CKV_ASCEND
       if (parts && g.async) destinations.resize(g.blocks);
 #endif
@@ -266,9 +298,11 @@ struct Worker::State {
     std::fprintf(stderr,
                  "CascadeKV rank %d async_restore=%d snapshot_slots=%zu\n",
                  g.rank, int(g.async), ring.size());
-    check(ckv_alloc(client, g.staging_bytes, &base, &ref), "allocate staging");
-    check(device::pin(base, g.staging_bytes), "pin staging");
-    pinned = true;
+    if (!shared_only) {
+      check(ckv_alloc(client, g.staging_bytes, &base, &ref), "allocate staging");
+      check(device::pin(base, g.staging_bytes), "pin staging");
+      pinned = true;
+    }
     if (m.write_bytes) {
       check(device::pin(m.write_base, m.write_bytes),
             "pin shared write staging");
@@ -359,6 +393,9 @@ struct Worker::State {
       if (p) device::release(p);
     for (auto stream : streams)
       if (stream) device::destroy_stream(stream);
+#ifdef CKV_URING
+    for (auto& pin : split_pins) device::unpin(pin.second.addr);
+#endif
     if (write_base) device::unpin(write_base);
     if (shared_base) device::unpin(shared_base);
     if (pinned) device::unpin(base);
@@ -455,7 +492,7 @@ struct Worker::State {
             space.notify_all();
           }
           drain = force || closing;
-          high_water = occupied * 4 >= slots.size() * 3 ||
+          high_water = (!slots.empty() && occupied * 4 >= slots.size() * 3) ||
                        (!ready_reads.empty() &&
                         occupied + ready_reads.front().slots > slots.size());
           auto now = Clock::now();
@@ -496,12 +533,7 @@ struct Worker::State {
                    stamp(Clock::now()));
           // Only Scheduler and Full keep published copies after writeback.
           const auto stage = aggregate ? uint32_t(w.op.stage) : 0u;
-#ifdef CKV_URING
-          if (verify_mla)
-            commit_mla(w, stage);
-          else
-#endif
-            shared->commit({w.op.version, 0, w.op.slot, stage});
+          shared->commit({w.op.version, 0, w.op.slot, stage});
           std::lock_guard lock(mutex);
           if (w.stage >= 0) {
             cascadekv_lane_slot(lane, w.stage);
@@ -532,21 +564,6 @@ struct Worker::State {
         }
         while (!ready.empty() && inflight.size() < depth) {
           auto& w = ready.front();
-#ifdef CKV_URING
-          if (verify_mla && g.rank != 0) {
-            // D2H has completed. Only rank zero submits data to the SSD.
-            commit_mla(w, uint32_t(w.op.stage));
-            std::lock_guard lock(mutex);
-            if (w.stage >= 0) {
-              cascadekv_lane_slot(lane, w.stage);
-              --occupied;
-            }
-            ready.pop_front();
-            --writing;
-            space.notify_all();
-            continue;
-          }
-#endif
           auto buf = w.op.stage ? window(w.op) : slots[w.stage];
           uint64_t id;
           if (trace) w.submitted = Clock::now();
@@ -567,11 +584,17 @@ struct Worker::State {
     }
   }
 
+  size_t read_slots(const Op* ops, size_t count) const {
+    // Even an overflow MLA read borrows a shared mapping.
+    return shared_mla ? 0 : private_slots(ops, count);
+  }
   void restore(const std::vector<Op>& reads, int reader, uint64_t sequence) {
     for (size_t i = 0; i < reads.size();) {
-      // A grouped restore has already reserved its entire private footprint.
-      size_t count =
-          concurrency ? reads.size() : std::min(reads.size() - i, slots.size());
+      // Both MLA ranks use only shared read windows. Never size a read
+      // batch by the number of private write slots (zero on rank 1).
+      const size_t count = (concurrency || shared_mla)
+                               ? reads.size() - i
+                               : std::min(reads.size() - i, slots.size());
       std::vector<Input> inputs(count);
       std::vector<int64_t> map(count * kBlock);
       auto* ops = reads.data() + i;
@@ -584,24 +607,37 @@ struct Worker::State {
       {
         std::unique_lock lock(mutex);
         healthy();
-        if (!concurrency) wait_for(lock, private_slots(ops, count));
+        if (!concurrency) wait_for(lock, read_slots(ops, count));
         for (size_t k = 0; k < count; ++k) {
           auto& op = ops[k];
           if (!op.lease) throw std::runtime_error("missing read lease");
           inputs[k] = {op.stage ? 0 : storage_id(op), bytes, k * kBlock, kBlock,
                        op.skip};
           inputs[k].chunk_bytes = chunk;
-          if (!op.stage) inputs[k].disk_pin = {op.version, op.lease, op.slot};
-          if (op.stage) {
-            inputs[k].window = window(op);
+          if (op.stage) inputs[k].window = window(op);
+#ifdef CKV_URING
+          // A pooled read stays leased until both H2D copies retire.
+          if (op.flight) {
+            auto offset = ckv::Profile::mla_slot(op.flight) * bytes;
+            if (!shared_mla || op.stage || offset + bytes > shared_bytes)
+              throw std::runtime_error("invalid pooled MLA read");
+            inputs[k].window = {uintptr_t(shared_base) + offset, op.flight, offset};
+          } else if (!op.stage && (shared_mla || (page_layout &&
+                     (inputs[k].block_id >> 32) < unsigned(g.ranks)))) {
+            // Qwen page splits and overflow MLA reads use sparse windows.
+            inputs[k].window = borrow_split(inputs[k].block_id);
+          } else if (!op.stage) {
+            inputs[k].disk_pin = {op.version, op.lease, op.slot};
           }
+#else
+          if (!op.stage) inputs[k].disk_pin = {op.version, op.lease, op.slot};
           if (op.flight) {
             auto offset = ckv::window_index(op.flight) * bytes;
             if (!replicated || offset + bytes > shared_bytes)
               throw std::runtime_error("invalid shared MLA read");
-            inputs[k].window = {uintptr_t(shared_base) + offset, op.flight,
-                                offset};
+            inputs[k].window = {uintptr_t(shared_base) + offset, op.flight, offset};
           }
+#endif
         }
         req = cascadekv_lane_restore(parts, lane, queue, inputs.data(), count,
                                      map.data(), map.size());
@@ -627,6 +663,16 @@ struct Worker::State {
       for (size_t k = 0; k < count; ++k)
         if (ops[k].stage || ops[k].flight)
           tickets.push_back({ops[k].version, ops[k].lease, ops[k].slot});
+#ifdef CKV_URING
+      if (page_layout || shared_mla) {
+        std::lock_guard lock(mutex);
+        for (size_t k = 0; k < count; ++k) {
+          if (inputs[k].window.ref != 3) continue;
+          return_split(inputs[k].block_id);
+          tickets.push_back({ops[k].version, ops[k].lease, ops[k].slot});
+        }
+      }
+#endif
       shared->buffer_done(tickets);
       // Emit paired SSD and GPU intervals once per completed restore.
       // Host hits and fused followers did not issue a physical read.
@@ -637,6 +683,10 @@ struct Worker::State {
       for (size_t k = 0; k < rows.size(); ++k) {
         const auto& row = rows[k];
         auto length = std::min(chunk, bytes - (k % pieces) * chunk);
+#ifdef CKV_URING
+        if (page_layout && inputs[k / pieces].window.ref == 3)
+          length *= g.ranks / (inputs[k / pieces].block_id >> 32);
+#endif
         if (bandwidth && inputs[k / pieces].block_id && !row.joined)
           samples.push_back({static_cast<int64_t>(length), row.start, row.burst,
                              row.gpu.start, row.gpu.completed});
@@ -853,7 +903,7 @@ void Worker::submit(std::vector<Op> reads,
   for (const auto& [rid, n] : groups) {
     if (!n || n > reads.size() - offset)
       throw std::invalid_argument("invalid request group");
-    charges.push_back(private_slots(reads.data() + offset, n));
+    charges.push_back(s->read_slots(reads.data() + offset, n));
     if (charges.back() > s->slots.size())
       throw std::invalid_argument("insufficient staging: request needs " +
                                   std::to_string(charges.back()) +

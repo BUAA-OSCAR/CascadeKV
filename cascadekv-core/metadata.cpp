@@ -165,6 +165,14 @@ Metadata::Metadata(const std::string& socket_path, const std::string& profile,
                                  std::to_string(piece), protocol}) +
                                cfg.identity());
     pool_ = "shared-" + std::to_string(join.at(0).generation);
+#ifdef CKV_URING
+    if (cfg.pages() && cfg.staging_total) {
+      page_private_ = join[0].lease;
+      if (!page_private_ || page_private_ > cfg.private_staging ||
+          page_private_ % cfg.block_bytes)
+        throw std::runtime_error("invalid page staging budget");
+    }
+#endif
     if (rank >= 0) {
       publication_ = std::make_unique<SharedTable>(join[0].stage, cfg.shards(),
                                                    cfg.capacity, fd_, cfg.disk_shards());
@@ -211,11 +219,6 @@ std::vector<Ticket> Metadata::reserve(const std::vector<std::string>& keys) {
 uint64_t Metadata::evictions() {
   return call(Evictions, {}).at(0).generation;
 }
-#ifdef CKV_URING
-void Metadata::commit_replica(Ticket t, const std::string& digest) {
-  call(CommitReplica, encode({t}) + digest);
-}
-#endif
 void Metadata::commit(Ticket t) {
   call(Commit, encode({t}));
 }

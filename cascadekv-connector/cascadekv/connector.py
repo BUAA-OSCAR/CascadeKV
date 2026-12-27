@@ -3,6 +3,7 @@
 
 from dataclasses import dataclass
 from hashlib import sha256
+import json
 from os import getenv, getuid
 
 from vllm.distributed import get_tensor_model_parallel_rank
@@ -58,14 +59,23 @@ class CascadeKVConnector(DeviceAdapter, KVConnectorBase_V1):
             native.portable_layout(self._profile)
             if hasattr(native, "portable_layout") else ""
         )
+        if hasattr(native, "portable_layout") and "staging_gib" in self._options:
+            with open(self._profile, encoding="utf-8") as profile:
+                if "staging_gib" in json.load(profile):
+                    raise ValueError(
+                        "Set staging_gib only in io.json for an instance budget. "
+                        "Remove the per-rank staging_gib from kv_connector_extra_config."
+                    )
         if self._portable:
             config = model.hf_text_config
-            if (native.DEVICE != "cuda" or self._ranks not in (1, 2)
+            pages = self._portable == "qwen2.5-14b-page-v4"
+            allowed_tp = (1, 2, 4, 8) if pages else (1, 2)
+            if (native.DEVICE != "cuda" or self._ranks not in allowed_tp
                     or self._options.get("stage", "full") != "full"
                     or str(model.dtype) != "torch.bfloat16"
                     or vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16")):
-                raise ValueError("Portable KV requires CUDA, full, BF16 and TP=1 or 2")
-            if self._portable == "qwen2.5-14b-v3":
+                raise ValueError(f"Portable KV requires CUDA, full, BF16 and TP in {allowed_tp}")
+            if pages or self._portable == "qwen2.5-14b-v3":
                 valid = (not self._mla and config.model_type == "qwen2"
                          and config.num_hidden_layers == 48
                          and config.num_key_value_heads == 8

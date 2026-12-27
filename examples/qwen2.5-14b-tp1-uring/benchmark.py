@@ -46,9 +46,15 @@ def configure(cfg, out, pool, socket, model="qwen2.5"):
                CUDA_VISIBLE_DEVICES=",".join(devices), VLLM_ALLOW_LONG_MAX_MODEL_LEN="1")
     env.pop("CASCADEKV_IO_TRACE", None)
     connector = read(EXAMPLES[model] / "connector.json")
+    if "staging_gib" in cfg:
+        if "staging_gib" in io:
+            raise ValueError("Set io.staging_gib for the instance or staging_gib per rank, not both")
+        connector["kv_connector_extra_config"]["staging_gib"] = cfg["staging_gib"]
+    elif "staging_gib" not in io:
+        raise ValueError("Set io.staging_gib to the instance budget in GiB")
     connector["kv_connector_extra_config"].update(
         io_config=str(out / "io.json"), metadata_socket=str(socket),
-        capacity=io["capacity"], staging_gib=cfg["staging_gib"],
+        capacity=io["capacity"],
         cache_namespace=f"ae-{model}", stage="full", async_restore=True)
     engine = prefill.options(model, "cascadekv", connector, env)
     engine.update(cfg["engine"])

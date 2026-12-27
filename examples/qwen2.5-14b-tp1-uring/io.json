@@ -1,5 +1,6 @@
 {
   "backend": "io_uring",
+  "staging_gib": 1,
   "storage_path": "/mnt/pm1743/ckv-uring-qwen",
   "ranks": 1,
   "cores": [48],

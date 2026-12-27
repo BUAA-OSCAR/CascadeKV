@@ -3,9 +3,10 @@
   "scratch_mount": "/mnt/lmcache-raid0",
   "numa_node": 1,
   "prompt_tokens": 100000,
-  "staging_gib": 25,
   "io": {
+    "staging_gib": 50,
     "backend": "io_uring",
+    "storage_layout": "deepseek-v2-lite-v3",
     "ranks": 2,
     "cores": [
       48,

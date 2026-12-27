@@ -174,13 +174,62 @@ Profile Profile::load(const char* path) {
   p.ranks = integer("ranks", 1, 64);
   if (json_object_object_get(root.get(), "storage_layout")) {
     std::string mode = json_object_get_string(get("storage_layout", json_type_string));
-    if (mode == "native-v3") p.format = Format::Native;
+    if (mode == "qwen2.5-14b-page-v4") p.format = Format::Pages;
+    else if (mode == "native-v3") p.format = Format::Native;
     else if (mode == "qwen2.5-14b-v3") p.format = Format::Qwen;
     else if (mode == "deepseek-v2-lite-v3") p.format = Format::Mla;
     else throw std::invalid_argument("unsupported storage_layout");
+    if (p.pages() && (!Profile::page_tp(p.ranks) || p.disk_bytes() != (48ull << 20)))
+      throw std::invalid_argument("Qwen page layout requires TP=1/2/4/8 and 48 MiB per logical block");
     if ((p.global_heads() || p.single_mla()) &&
         (p.ranks > 2 || p.disk_bytes() != (p.global_heads() ? 48ull << 20 : 7962624ull)))
       throw std::invalid_argument("portable layout requires TP 1 or 2 and exact per-rank block_bytes");
+  }
+  if (json_object_object_get(root.get(), "staging_gib"))
+    p.staging_total = uint64_t(integer("staging_gib", 1, 1024)) << 30;
+  if (p.block_bytes % 4096)
+    throw std::invalid_argument("block_bytes must be a multiple of 4096");
+  if (p.slot_bytes() * p.ranks > (1ull << 30) ||
+      p.extent_count() > UINT64_MAX / p.slot_bytes())
+    throw std::invalid_argument("invalid io_uring geometry");
+  // This page identifies the shared memory owner. Count it exactly once.
+  const auto fixed = file::stage_bytes(p) + 4096;
+  if (p.staging_total && (!p.write_slots() || fixed >= p.staging_total))
+    throw std::invalid_argument("staging_gib too small for shared and private staging");
+  if (p.primary_only()) {
+    if (json_object_object_get(root.get(), "mla_balanced_reads") &&
+        !json_object_get_boolean(get("mla_balanced_reads", json_type_boolean)))
+      throw std::invalid_argument("MLA reads always alternate ranks; remove mla_balanced_reads=false");
+    const bool custom = json_object_object_get(root.get(), "mla_read_pool_mib");
+    const uint64_t requested = uint64_t(integer("mla_read_pool_mib", 0, 497664, 10240)) << 20;
+    const auto limit = std::min(p.capacity, 65536u);
+    if (!p.staging_total || custom) {
+      const auto slots = std::min<uint64_t>(p.capacity, requested / p.block_bytes);
+      if ((requested && !slots) || slots > 65536)
+        throw std::invalid_argument("MLA pool requires 1 to 65536 slots; adjust mla_read_pool_mib");
+      p.mla_slots = uint32_t(slots);
+      if (p.staging_total) {
+        if (!slots || requested > p.staging_total - fixed ||
+            file::mla_span(p) + p.block_bytes > p.staging_total - fixed)
+          throw std::invalid_argument("mla_read_pool_mib must leave space for flags and rank 0 writes");
+        p.private_staging = (p.staging_total - fixed - file::mla_span(p)) /
+                            p.block_bytes * p.block_bytes;
+      }
+    } else {
+      // Only the primary needs private write fallback. Round down before
+      // filling the remaining space with shared data and aligned fences.
+      p.private_staging = std::max<uint64_t>(1, p.staging_total / 10 / p.block_bytes)
+                          * p.block_bytes;
+      const auto remaining = p.staging_total - fixed - p.private_staging;
+      const auto per_slot = p.block_bytes + p.block_bytes / 4096 * sizeof(ReadFence);
+      p.mla_slots = std::min<uint64_t>(limit, remaining / per_slot);
+      if (!p.mla_slots || file::mla_span(p) > remaining)
+        throw std::invalid_argument("staging_gib too small for shared MLA reads");
+    }
+  } else if (p.staging_total) {
+    p.private_staging = (p.staging_total - fixed) / p.ranks / p.block_bytes * p.block_bytes;
+    if (!p.private_staging)
+      throw std::invalid_argument("staging_gib must leave one private KV block per rank");
   }
   p.snapshot_core = integer("snapshot_core", 0, 1023);
   p.snapshot_interval_ms = integer("snapshot_interval_ms", 1, INT32_MAX, 5000);
@@ -199,8 +248,6 @@ Profile Profile::load(const char* path) {
   if (json_object_get_boolean(
           json_object_object_get(root.get(), "replicated_mla")))
     throw std::invalid_argument("replicated MLA requires SPDK");
-  if (p.block_bytes % 4096)
-    throw std::invalid_argument("block_bytes must be a multiple of 4096");
   json_object* automatic = nullptr;
   if (json_object_object_get_ex(root.get(), "auto_calibrate", &automatic)) {
     if (!json_object_is_type(automatic, json_type_boolean))
@@ -219,10 +266,6 @@ Profile Profile::load(const char* path) {
       throw std::invalid_argument("invalid CPU");
     p.cores.push_back(id);
   }
-  if (p.slot_bytes() > (1ull << 30) ||
-      p.slot_bytes() * p.ranks > (1ull << 30) ||
-      p.extent_count() > UINT64_MAX / p.slot_bytes())
-    throw std::invalid_argument("invalid io_uring geometry");
   // Complete offline measurements override the cached choice only on v3.
   if (p.format == Format::V2) {
     if (!p.load_pool_calibration())
@@ -236,11 +279,21 @@ Profile Profile::load(const char* path) {
   return p;
 }
 
+uint32_t Profile::write_slots() const {
+  auto n = stage_count(capacity, block_bytes, shards());
+  // Small example pools must retain room for restores and fallback writes.
+  if (staging_total)
+    n = std::min<uint64_t>(n, (staging_total - 4096) / 2 / (slot_bytes() * shards()));
+  return n;
+}
 uint64_t Profile::chunk_bytes() const {
   if (paper_chunk_bytes) return paper_chunk_bytes;
   return std::min(block_bytes, default_chunk_bytes);
 }
 std::string Profile::storage_identity() const {
+  if (pages())
+    return "uring-v4/qwen2.5-14b-bf16-pages/" + std::to_string(capacity) + "/" +
+           std::to_string(disk_bytes()) + "/" + storage_path;
   if (format != Format::V2) {
     std::string layout = global_heads() ? "qwen2.5-14b-bf16-heads" :
                          single_mla() ? "deepseek-v2-lite-bf16-mla" :
@@ -256,6 +309,12 @@ std::string Profile::identity() const {
   auto id = storage_identity();
   if (format != Format::V2)
     id += "|session/" + std::to_string(ranks) + "/" + std::to_string(chunk_bytes());
+  if (staging_total)
+    id += "/staging-v2/" + std::to_string(staging_total) + "/" +
+          std::to_string(private_staging);
+  // Older workers release disk pins before H2D. Do not mix these protocols.
+  if (single_mla() && shared_reads())
+    id += "/shared-read/alternate-primary-v2/" + std::to_string(mla_slots);
   return id + "|" + std::to_string(read_qd) + "/" +
          std::to_string(priority) + "/" + std::to_string(kbudget_bytes) +
          (mla_restore_high_priority ? "/mla-high" : "");

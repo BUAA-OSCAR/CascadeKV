@@ -26,14 +26,21 @@ additional CPU for the metadata service.
 | --- | ---: | ---: |
 | Template | [benchmark.json](benchmark.json) | [benchmark-tp2.json](benchmark-tp2.json) |
 | Input tokens per request | 32,768 | 100,000 |
-| Host staging memory per rank | 22 GiB | 25 GiB |
-| SSD cache capacity per rank (`io.capacity`, blocks) | 138,084 | 69,042 |
+| Staging budget across all ranks (`io.staging_gib`) | 22 GiB | 50 GiB |
+| SSD cache capacity (`io.capacity`, blocks) | 138,084 | 69,042 |
 | Size of one 256-token KV block per rank | 7.59 MiB | 7.59 MiB |
 | Maximum outstanding I/Os per rank | 32 | 32 |
 
-`io.capacity` sets how many KV blocks each worker can store on SSD.
-The supplied profiles use about 1 TiB in total. Reduce `io.capacity` to
-fit a smaller SSD. This may cause more evictions and fewer cache hits.
+The one-GPU template uses about 1 TiB of SSD space. The two-GPU template
+uses `deepseek-v2-lite-v3` and stores one copy of each block, about
+512 GiB in total. Reduce `io.capacity` to fit a smaller SSD.
+
+At TP=2, the 50 GiB budget includes 43.37 GiB of shared reads,
+0.68 GiB of completion flags, 0.95 GiB of shared writes and about
+5 GiB of private write space on rank 0. Rank 1 needs no private pool.
+Only rank 0 saves KV data. Both ranks alternate SSD reads and copy each
+chunk to their own GPU. Leave `io.mla_read_pool_mib` unset for automatic sizing.
+See [staging memory](../../docs/io_uring.md#staging-memory) for details.
 
 Before starting, the launcher checks for enough free space to hold the
 configured cache plus a 4 GiB safety margin. It does not allocate a
@@ -128,9 +135,11 @@ Expect 90 completed requests. In `summary.json`, `prefill_ms` measures
 time from first scheduling to the first token. `ttft_ms` also includes
 time waiting in the queue.
 
-In `bandwidth.json`, check `read_bytes` first. For the same bytes,
+In `bandwidth.json`, `read_bytes` counts each SSD read once, even when
+both GPUs consume it. For the same bytes,
 `ssd_gib_s` counts time with an SSD read in flight. `e2e_gib_s` also
-includes time spent transferring those reads to the GPU. Overlapping
+includes the GPU transfer on the issuing rank. The peer copy is
+visible in the optional I/O trace and can finish later. Overlapping
 intervals count once. Both rates exclude idle time between restores.
 
 The command in step 4 saves results in `$work/run-1`. Check `meta.log` for

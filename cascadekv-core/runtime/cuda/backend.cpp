@@ -4,6 +4,7 @@
 #include "cuda/mla.h"
 #ifdef CKV_URING
 #include "cuda/head_layout.h"
+#include "cuda/page_layout.h"
 #endif
 #include <cstdlib>
 #include <cstring>
@@ -28,9 +29,12 @@ Queue* Layout::open(const Geometry& g, const uint64_t* stream_ids,
       g.async && (g.stage == Stage::Scheduler || g.stage == Stage::Full) ? 1
                                                                          : 4;
 #ifdef CKV_URING
-  if (global_heads) {
+  if (global_heads || pages) {
     Transfer op{};
-    op.global_heads = true;
+    op.global_heads = global_heads;
+    op.page_tp = pages ? g.ranks : 0;
+    op.rank = g.rank;
+    op.batched = pages;
     op.pool = reinterpret_cast<void*>(g.pools[0]);
     op.page_tokens = g.page;
     op.layers = g.layers;
@@ -96,6 +100,14 @@ int Transfer::submit(TransferBlock* b, const TransferRange* ranges, int count,
     auto copy =
         batched ? cascadekv_cross_layer_dma_batch : cascadekv_cross_layer_dma;
     for (int i = 0; i < count; ++i) {
+#ifdef CKV_URING
+      if (page_tp && b[i].writer_tp && int(b[i].writer_tp) != page_tp) {
+        int rc = restore_pages(pool, b[i], ranges[i], page_tokens, page_tp,
+                               rank, capacity, device, stream);
+        if (rc) return rc;
+        continue;
+      }
+#endif
       if (ranges[i].bytes < 2ull * layers * width * b[i].tokens) {
         int rc = cascadekv_cross_layer_dma_range(
             pool, const_cast<void*>(b[i].host), b[i].slots, layers, b[i].tokens,

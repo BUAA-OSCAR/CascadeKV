@@ -7,7 +7,6 @@
     "metadata_socket": "/absolute/path/to/metadata.sock",
     "cache_namespace": "qwen2.5-14b-bf16-uring-v1",
     "capacity": 28,
-    "staging_gib": 1,
     "stage": "full",
     "async_restore": true
   }

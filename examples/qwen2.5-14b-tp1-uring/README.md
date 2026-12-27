@@ -26,10 +26,14 @@ additional CPU for the metadata service.
 | --- | ---: | ---: |
 | Template | [benchmark.json](benchmark.json) | [benchmark-tp2.json](benchmark-tp2.json) |
 | Input tokens per request | 32,768 | 100,000 |
-| Host staging memory per rank | 22 GiB | 25 GiB |
+| Staging budget across all ranks (`io.staging_gib`) | 22 GiB | 50 GiB |
 | SSD cache capacity per rank (`io.capacity`, blocks) | 21,845 | 21,845 |
 | Size of one 256-token KV block per rank | 48 MiB | 24 MiB |
 | Maximum outstanding I/Os per rank | 32 | 32 |
+
+The 50 GiB budget includes about 0.98 GiB for shared writes.
+Each rank gets about 24.49 GiB for its own KV heads. Allocations
+round down to whole blocks. See [staging memory](../../docs/io_uring.md#staging-memory).
 
 `io.capacity` sets how many KV blocks each worker can store on SSD.
 The supplied profiles use about 1 TiB in total. Reduce `io.capacity` to

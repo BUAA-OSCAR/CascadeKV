@@ -36,7 +36,8 @@ PYBIND11_MODULE(_cascadekv, m) {
 #ifdef CKV_URING
   m.def("portable_layout", [](const std::string& path) {
     auto cfg = ckv::Profile::load(path.c_str());
-    return cfg.global_heads() ? "qwen2.5-14b-v3" :
+    return cfg.pages() ? "qwen2.5-14b-page-v4" :
+           cfg.global_heads() ? "qwen2.5-14b-v3" :
            cfg.single_mla() ? "deepseek-v2-lite-v3" : "";
   });
 #endif

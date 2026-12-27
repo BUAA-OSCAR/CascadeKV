@@ -34,6 +34,7 @@ uint32_t seal(Header h) {
 
 struct FileDevice final : SnapshotDevice {
   file::Pool pool;
+  const Profile profile;
   const uint64_t stride, count, bank_bytes;
   Fd meta;
   std::vector<Fd> copies;
@@ -42,6 +43,7 @@ struct FileDevice final : SnapshotDevice {
   std::vector<uint64_t> durable;
   FileDevice(const Profile& cfg, const std::string& name)
       : pool(cfg, name, true),
+        profile(cfg),
         stride(cfg.disk_bytes()),
         count(cfg.extent_count()),
         bank_bytes(Snapshot::bank_size(cfg.capacity, cfg.disk_shards())) {
@@ -76,8 +78,17 @@ struct FileDevice final : SnapshotDevice {
       check(fsync(pool.root), "sync pool directory");
     }
   }
+  void release_split(uint64_t ref) override {
+    // No new lease can start until the metadata owner returns. Punching
+    // also clears the ready words before the next acquire of this extent.
+    auto off = file::split_offset(profile, profile.physical(ref) - 1);
+    check(TEMP_FAILURE_RETRY(fallocate(pool.stage, FALLOC_FL_KEEP_SIZE |
+          FALLOC_FL_PUNCH_HOLE, off, file::split_span(profile))), "release shared read staging");
+  }
   uint64_t persistent_id(uint64_t id) const override {
-    if (!id || id > count) throw std::runtime_error("invalid file extent");
+    if (!profile.physical(id) || profile.physical(id) > count ||
+        (profile.pages() && !Profile::page_tp(id >> 32)))
+      throw std::runtime_error("invalid file extent or writer TP");
     return id;
   }
   uint64_t runtime_id(uint64_t id) const override { return persistent_id(id); }
@@ -173,7 +184,7 @@ std::vector<IndexRow> Snapshot::load(const std::string&) {
       for (auto& id : rows.back().extents) {
         std::memcpy(&id, src, sizeof(id));
         device.runtime_id(id);
-        if (!refs.emplace(id).second)
+        if (!refs.emplace(static_cast<FileDevice&>(device).profile.physical(id)).second)
           throw std::runtime_error("duplicate extent");
         src += sizeof(id);
       }
@@ -213,13 +224,14 @@ void Snapshot::save(const std::vector<IndexRow>& rows) {
     std::memcpy(dst, &r, sizeof(r));
     dst += sizeof(r);
     for (auto ref : row.extents) {
-      auto id = device.persistent_id(ref);
+      auto tagged = device.persistent_id(ref);
+      auto id = d.profile.physical(tagged);
       if (next[id - 1])
         throw std::runtime_error("duplicate extent in snapshot");
       next[id - 1] = row.version;
       if (d.durable.empty() || d.durable[id - 1] != row.version)
         sync[file::locate(id, d.stride).file] = true;
-      std::memcpy(dst, &id, sizeof(id));
+      std::memcpy(dst, &tagged, sizeof(tagged));
       dst += sizeof(id);
     }
   }

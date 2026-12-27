@@ -51,6 +51,9 @@ class Metadata {
            const std::string& engine, const std::string& fingerprint, int rank,
            int ranks, int capacity, bool pipeline = true);
   ~Metadata();
+#ifdef CKV_URING
+  uint64_t page_private() const { return page_private_; }
+#endif
   const std::string& pool() const { return pool_; }
   std::vector<Ticket> acquire(const std::vector<std::string>& keys);
   std::vector<Ticket> reserve(const std::vector<std::string>& keys);
@@ -58,9 +61,6 @@ class Metadata {
   uint64_t extent(uint32_t slot, uint64_t generation) const;
   uint64_t evictions();
   void commit(Ticket t);
-#ifdef CKV_URING
-  void commit_replica(Ticket t, const std::string& digest);
-#endif
   // One-way on the worker's own completion socket. Only flush waits for
   // preceding notifications to have been applied to the directory.
   void read_done(const std::vector<Ticket>& tickets);
@@ -73,6 +73,9 @@ class Metadata {
  private:
   std::vector<Ticket> call(uint32_t op, const std::string& payload);
   std::string pool_;
+#ifdef CKV_URING
+  uint64_t page_private_ = 0;
+#endif
   int rank_;
   std::unique_ptr<SharedTable> publication_;
   int fd_ = -1, completions_ = -1;

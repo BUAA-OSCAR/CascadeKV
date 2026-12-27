@@ -18,7 +18,7 @@ struct Layout {
   bool mla = false;
   uint64_t bytes = 0;
   bool scratch = false;
-  bool global_heads = false;
+  bool global_heads = false, pages = false;
   void init(const Geometry& g);
   Queue* open(const Geometry&, const uint64_t* streams,
               const uint64_t* scratch_ids) const;
@@ -33,6 +33,7 @@ struct Transfer {
   int device;
   bool batched, trace;
   bool global_heads = false;
+  int page_tp = 0, rank = 0;
   uint64_t token_bytes() const { return layers * width * (pool ? 2 : 1); }
   int submit(TransferBlock*, const TransferRange*, int, Stream, void*,
              Event*) const;

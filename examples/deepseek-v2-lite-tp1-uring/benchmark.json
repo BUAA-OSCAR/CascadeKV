@@ -4,8 +4,8 @@
   "gpu": 0,
   "numa_node": 1,
   "prompt_tokens": 32768,
-  "staging_gib": 22,
   "io": {
+    "staging_gib": 22,
     "backend": "io_uring",
     "ranks": 1,
     "cores": [

@@ -226,6 +226,44 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
   }
   REQUIRE(mixed && !fs::exists(path / "layout.v3"));
   REQUIRE(!fs::exists(path / v3.calibration_name()));
+  auto pages = v3;
+  pages.format = Profile::Format::Pages;
+  pages.block_bytes = 48 * MiB;
+  for (uint32_t tp : {1u, 2u, 4u, 8u}) {
+    auto session = pages;
+    session.ranks = tp;
+    session.block_bytes /= tp;
+    REQUIRE(session.storage_identity() == pages.storage_identity());
+    REQUIRE(session.storage_identity() != v3.storage_identity());
+    REQUIRE(session.disk_shards() == 1 && session.shards() == tp);
+    REQUIRE(session.disk_bytes() == 48 * MiB);
+    REQUIRE(session.physical(session.tagged(5)) == 5);
+    REQUIRE(session.tagged(5) >> 32 == tp);
+    REQUIRE(Profile::page_tp(tp));
+  }
+  {
+    Scratch page_tmp;
+    pages.storage_path = (page_tmp.path / "pages").string();
+    pages.capacity = 2;
+    pages.calibration_input.clear();
+    pages.auto_calibrate = false;
+    auto page_device = open_snapshot_device(pages, name + "-pages");
+    const auto page_key = pages.storage_identity();
+    Snapshot s(*page_device, 2, 1, page_key);
+    auto invalid = [&](const std::vector<IndexRow>& rows) {
+      try {
+        s.save(rows);
+      } catch (const std::runtime_error&) {
+        return true;
+      }
+      return false;
+    };
+    REQUIRE(invalid({{0, 1, "bad-tp", {(3ull << 32) | 1}}}));
+    REQUIRE(invalid({{0, 1, "no-tp", {1}}}));
+    REQUIRE(invalid({{0, 1, "a", {(1ull << 32) | 1}},
+                     {1, 2, "alias", {(8ull << 32) | 1}}}));
+  }
+  REQUIRE(!Profile::page_tp(0) && !Profile::page_tp(3) && !Profile::page_tp(16));
   for (auto format : {Profile::Format::Qwen, Profile::Format::Mla}) {
     v3.format = format;
     v3.block_bytes = v3.global_heads() ? 48 * MiB : 7962624;
@@ -238,7 +276,8 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
     REQUIRE(two.storage_identity() == v3.storage_identity());
     REQUIRE(two.identity() != v3.identity());
     REQUIRE(two.disk_bytes() == v3.disk_bytes());
-    REQUIRE(two.extent_count() == capacity && two.shards() == 2);
+    REQUIRE(two.extent_count() == capacity);
+    REQUIRE(two.shards() == (two.single_mla() ? 1u : 2u));
     REQUIRE(two.calibration_name() != v3.calibration_name());
     two.ranks = 1;
     two.block_bytes = v3.block_bytes;
@@ -278,7 +317,71 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
       "recovery\n",
       block, piece, stride);
 }
+void staging_budget() {
+  Scratch tmp;
+  auto path = tmp.path / "budget.json";
+  auto profile = [&](bool mla, std::string fields) {
+    std::ofstream out(path);
+    out << R"({"backend":"io_uring","storage_path":)" << (tmp.path / "pool")
+        << R"(,"capacity":8192,"ranks":2,"cores":[0,1],"snapshot_core":2,)"
+        << R"("read_priority":true,"auto_calibrate":false,)"
+        << (mla ? R"("storage_layout":"deepseek-v2-lite-v3","block_bytes":7962624)"
+                : R"("block_bytes":25165824)")
+        << fields << "}";
+    out.close();
+    return Profile::load(path.c_str());
+  };
+  auto original = profile(true, "");
+  REQUIRE(!original.private_staging && original.mla_slots == 1348);
+  REQUIRE(original.primary_only() && original.shards() == 1);
+  REQUIRE(profile(true, R"(,"mla_balanced_reads":true)").identity() == original.identity());
+  auto check_total = [](const Profile& p) {
+    auto used = file::split_offset(p, 0);
+    for (uint32_t r = 0; r < p.ranks; ++r) used += p.private_for(r);
+    REQUIRE(used <= p.staging_total);
+    return used;
+  };
+  auto q = profile(false, R"(,"staging_gib":50)");
+  REQUIRE(!q.mla_slots && q.write_slots() == 21);
+  REQUIRE(q.private_for(0) == 1045 * 24 * MiB && q.private_for(1) == q.private_for(0));
+  REQUIRE(q.staging_total - check_total(q) < 2 * q.block_bytes);
+  q.format = Profile::Format::Pages;
+  for (uint64_t n : {0u, 1u, 8192u}) {
+    auto plan = file::split_plan(q, n);
+    REQUIRE(plan.windows <= n && plan.private_bytes > 0);
+    REQUIRE(file::split_offset(q, plan.windows) + q.ranks * plan.private_bytes <= q.staging_total);
+    if (!n) REQUIRE(!plan.windows && plan.private_bytes == q.private_staging);
+    else REQUIRE(plan.windows && plan.private_bytes < q.private_staging);
+  }
+  auto d = profile(true, R"(,"staging_gib":50)");
+  REQUIRE(d.mla_slots == 5848 && d.write_slots() == 128);
+  REQUIRE(d.private_for(0) == 674 * d.block_bytes && d.private_for(1) == 0);
+  REQUIRE(original.storage_identity() == d.storage_identity());
+  REQUIRE(original.identity() != d.identity());
+  check_total(d);
+  auto larger = d;
+  ++larger.mla_slots;
+  REQUIRE(file::split_offset(larger, 0) + d.private_staging > d.staging_total);
+  auto custom = profile(true, R"(,"staging_gib":20,"mla_read_pool_mib":10240)");
+  REQUIRE(custom.mla_slots == original.mla_slots && custom.private_for(1) == 0);
+  REQUIRE(custom.staging_total - check_total(custom) < custom.block_bytes);
+  for (bool mla : {true, false}) {
+    auto tiny = profile(mla, R"(,"staging_gib":1)");
+    REQUIRE(tiny.write_slots() && tiny.private_for(0) && (!mla || tiny.mla_slots));
+    check_total(tiny);
+  }
+  for (auto bad : {R"(,"mla_balanced_reads":false)",
+                   R"(,"staging_gib":0)", R"(,"staging_gib":true)",
+                   R"(,"staging_gib":1,"mla_read_pool_mib":1024)",
+                   R"(,"staging_gib":1,"mla_read_pool_mib":1016)"}) {
+    bool rejected = false;
+    try { profile(true, bad); } catch (const std::invalid_argument&) { rejected = true; }
+    REQUIRE(rejected);
+  }
+}
+
 int main() try {
+  staging_budget();
   run(48 * MiB, MiB, 21);
   run(47 * MiB, 2 * MiB, 22, 4);
   run(7776 * 1024, MiB, 135);
