@@ -52,7 +52,6 @@ The [connector](cascadekv-connector/) passes vLLM requests to the
 | [examples/](examples/) | `connector.json` configures vLLM integration. `io.json` describes devices, CPU placement and storage geometry. |
 | [tests/](tests/) | Host tests, Python connector checks and a destructive [NVMe hardware test](tests/nvme_roundtrip.cpp). |
 | [CMakeLists.txt](CMakeLists.txt) and [pyproject.toml](pyproject.toml) | Native build targets, Python packaging and the vLLM version. |
-| [AE/](AE/) | Experiment drivers, baseline patches and result checks. |
 
 ## Quickstart
 
@@ -64,11 +63,10 @@ and [DeepSeek-V2-Lite](examples/deepseek-v2-lite-tp1-uring/README.md).
 Serve **Qwen2.5-14B in BF16 on two GPUs** with vLLM 0.18.0. This example
 uses one metadata service, one engine and two tensor-parallel (TP) workers.
 Use Linux with Bash, Python 3.10+, a C++17 compiler, CMake 3.22+ and
-CUDA Toolkit 13. Clone the `fast-ae` branch and run the remaining commands
-from the repository root.
+CUDA Toolkit 13. Run the remaining commands from the repository root.
 
 ```bash
-git clone --branch fast-ae git@github.com:BUAA-OSCAR/CascadeKV.git
+git clone https://github.com/BUAA-OSCAR/CascadeKV.git
 cd CascadeKV
 ```
 
@@ -243,12 +241,12 @@ ctest --test-dir build --output-on-failure
 ```
 
 After installing the package with vLLM, run the Python checks. The connector
-tests use `build/ckv-meta-test` with a simulated snapshot device. The prefill
-tests validate the experiment drivers offline.
+tests use `build/ckv-meta-test` with a simulated snapshot device. The benchmark
+tests check prompt generation, request timings and bandwidth accounting.
 
 ```bash
 python tests/test_connector.py
-python tests/test_prefill.py
+python tests/test_uring_benchmark.py
 ```
 
 ## Citation

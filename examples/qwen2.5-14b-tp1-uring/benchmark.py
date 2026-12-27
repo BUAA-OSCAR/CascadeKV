@@ -1,18 +1,18 @@
-"""Figure 8 vLLM replay using a private, disposable file pool."""
+"""vLLM replay using a private, disposable file pool."""
 
 import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "AE"))
-import bandwidth
-import prefill
-from common import process, read, wait_for, write
+from replay import bandwidth, read, summarize, write
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -37,19 +37,15 @@ def configure(cfg, out, pool, socket, model="qwen2.5"):
         or io["snapshot_core"] in io["cores"]
     ):
         raise ValueError("expected one distinct GPU and I/O core per rank")
-    # AE sizes are per rank at TP=2. MLA keeps the full latent on each rank.
-    name, kib = prefill.MODELS[model]
-    expected = kib * 1024
-    if model == "qwen2.5" and tp == 1:
-        expected *= 2
+    # Qwen shards its cache across ranks. MLA stores the full latent per rank.
+    if model == "qwen2.5":
+        name, expected = "Qwen2.5-14B", (48 << 20) // tp
+    else:
+        name, expected = "deepseek-V2-Lite-16b", 7776 << 10
     if io["block_bytes"] != expected:
         raise ValueError(f"{name} BF16 needs {expected} bytes per rank per 256 tokens")
     env = dict(
         os.environ,
-        MODEL_ROOT=cfg["model_root"],
-        AE_NUMA_NODE=str(cfg["numa_node"]),
-        AE_IO_MASK=hex(sum(1 << i for i in io["cores"])),
-        AE_SNAPSHOT_CORE=str(io["snapshot_core"]),
         AE_BANDWIDTH_DIR=str(out),
         CUDA_DEVICE_ORDER="PCI_BUS_ID",
         CUDA_VISIBLE_DEVICES=",".join(devices),
@@ -64,7 +60,20 @@ def configure(cfg, out, pool, socket, model="qwen2.5"):
         staging_gib=cfg["staging_gib"],
         cache_namespace=f"ae-{model}",
     )
-    engine = prefill.options(model, "cascadekv", connector, env)
+    engine = dict(
+        model=str(Path(cfg["model_root"]).resolve() / name),
+        dtype="bfloat16",
+        tensor_parallel_size=2,
+        enforce_eager=True,
+        trust_remote_code=True,
+        gpu_memory_utilization=0.90,
+        max_num_seqs=64,
+        max_model_len=100256,
+        enable_prefix_caching=True,
+        async_scheduling=False,
+        hf_overrides={},
+        kv_transfer_config=connector,
+    )
     engine.update(cfg["engine"])
     if engine["dtype"] != "bfloat16":
         raise ValueError("These examples require BF16")
@@ -73,6 +82,65 @@ def configure(cfg, out, pool, socket, model="qwen2.5"):
     if not 0 < cfg["prompt_tokens"] <= engine["max_model_len"] - 16:
         raise ValueError("leave room for 16 generated tokens")
     return io, engine, env
+
+
+@contextmanager
+def process(command, logfile, env, shutdown_timeout=30):
+    with logfile.open("w") as log:
+        child = subprocess.Popen(
+            command,
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            yield child
+        finally:
+            if child.poll() is None:
+                os.killpg(child.pid, signal.SIGTERM)
+                try:
+                    child.wait(shutdown_timeout)
+                except subprocess.TimeoutExpired:
+                    os.killpg(child.pid, signal.SIGKILL)
+                    child.wait()
+
+
+def wait_for(server, healthy, timeout):
+    until = time.monotonic() + timeout
+    while time.monotonic() < until:
+        if server.poll() is not None:
+            raise RuntimeError(
+                f"service exited on startup, check its log ({server.args[0]})"
+            )
+        if healthy():
+            return
+        time.sleep(1)
+    raise TimeoutError(f"service did not become ready ({server.args[0]})")
+
+
+def measure(out, cfg, env):
+    node = str(cfg["numa_node"])
+    cpu_root = Path(f"/sys/devices/system/node/node{node}")
+    cpus = {int(p.name[3:]) for p in cpu_root.glob("cpu[0-9]*")} & os.sched_getaffinity(
+        0
+    )
+    reserved = {*cfg["io"]["cores"], cfg["io"]["snapshot_core"]}
+    if not reserved < cpus:
+        raise ValueError("Check numa_node, cores and snapshot_core")
+    binding = ",".join(map(str, sorted(cpus - reserved)))
+    cmd = [
+        "numactl",
+        f"--physcpubind={binding}",
+        f"--membind={node}",
+        sys.executable,
+        str(HERE / "replay.py"),
+        str(out),
+        str(cfg["prompt_tokens"]),
+    ]
+    with (out / "engine.log").open("w") as log:
+        subprocess.run(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+    return read(out / "offline.json")
 
 
 def main():
@@ -165,24 +233,14 @@ def main():
             [meta, out / "io.json", socket], out / "meta.log", env, shutdown_timeout=120
         ) as child:
             wait_for(child, socket.is_socket, 600)
-            rows = prefill.measure(
-                out,
-                out / "history",
-                "vllm",
-                engine,
-                env,
-                prompt_tokens=cfg["prompt_tokens"],
-            )
+            rows = measure(out, cfg, env)
         if child.returncode:
             raise RuntimeError("metadata shutdown failed, see meta.log")
     write(out / "requests.json", rows)
-    summary = prefill.summarize(rows, "vllm")
+    summary = summarize(rows)
     write(out / "summary.json", summary)
-    (result,) = bandwidth.measure(
-        out, "cascadekv", "vllm", tpot_ms={"all": summary["tpot_ms"]}
-    )
-    if not result["read_bytes"]:
-        raise RuntimeError("no SSD read samples, check engine.log")
+    result = bandwidth(out, io["ranks"], summary["tpot_ms"])
+    write(out / "bandwidth.json", [result])
     print(json.dumps(dict(summary=summary, bandwidth=result), indent=2))
 
 

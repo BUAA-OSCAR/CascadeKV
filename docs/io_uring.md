@@ -19,11 +19,10 @@ A regular service keeps its pool on disk after inference stops.
 
 ## Build
 
-If you already have the `fast-ae` branch checked out, skip the
-clone. Run the remaining commands in Bash from the repository root.
+If you already have a checkout of `main`, skip the clone. Run the remaining commands in Bash from the repository root.
 
 ```bash
-git clone --branch fast-ae https://github.com/BUAA-OSCAR/CascadeKV.git
+git clone https://github.com/BUAA-OSCAR/CascadeKV.git
 cd CascadeKV
 ```
 

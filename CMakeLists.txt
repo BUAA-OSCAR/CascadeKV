@@ -22,11 +22,10 @@ set(CKV_RUNTIME "${CKV_CORE}/runtime")
 set(CKV_TESTS "${CMAKE_CURRENT_SOURCE_DIR}/tests")
 set(CKV_STORAGE_BACKEND "spdk" CACHE STRING "Storage backend")
 set_property(CACHE CKV_STORAGE_BACKEND PROPERTY STRINGS spdk io_uring)
-option(CASCADEKV_BENCHMARKS "Build storage benchmarks" OFF)
 if(NOT CKV_STORAGE_BACKEND MATCHES "^(spdk|io_uring)$")
   message(FATAL_ERROR "Choose spdk or io_uring for CKV_STORAGE_BACKEND")
 endif()
-if(CASCADEKV_TEST_STORAGE AND (NOT BUILD_TESTING OR SKBUILD OR CASCADEKV_BENCHMARKS
+if(CASCADEKV_TEST_STORAGE AND (NOT BUILD_TESTING OR SKBUILD
     OR NOT CKV_STORAGE_BACKEND STREQUAL "spdk"))
   message(FATAL_ERROR "Volatile storage is available only in a local SPDK test build")
 endif()

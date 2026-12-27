@@ -76,16 +76,3 @@ if(BUILD_TESTING)
     set_tests_properties(worker PROPERTIES TIMEOUT 15)
   endif()
 endif()
-
-if(CASCADEKV_BENCHMARKS)
-  add_executable(ckv-evict ${PROJECT_SOURCE_DIR}/AE/Figure11/native.cpp)
-  target_link_libraries(ckv-evict PRIVATE ckv_io)
-  if(NOT CASCADEKV_ASCEND)
-    pkg_check_modules(BDEV REQUIRED IMPORTED_TARGET spdk_event spdk_event_bdev spdk_bdev_nvme spdk_bdev_raid)
-    add_executable(chunk_pipeline ${PROJECT_SOURCE_DIR}/AE/Figure10/chunk_pipeline.c)
-    # Bdev modules register via shared library constructors.
-    target_link_options(chunk_pipeline PRIVATE "LINKER:--no-as-needed")
-    target_link_libraries(chunk_pipeline PRIVATE CUDA::cudart PkgConfig::BDEV
-      PkgConfig::SPDK_IO ${SPDK_LIBS_STATIC_LDFLAGS})
-  endif()
-endif()
