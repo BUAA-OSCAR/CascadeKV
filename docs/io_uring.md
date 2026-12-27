@@ -208,12 +208,18 @@ Stop the workers before gracefully terminating the service.
 
 ### Storage layout
 
-The same io_uring build works on ext4 and XFS. Set `storage_path` to a
-dedicated pool directory on the target mount. For Figure 8 benchmarks,
+The same io_uring build works on ext4, XFS and F2FS. Set `storage_path`
+to a dedicated pool directory on the target mount. For Figure 8 benchmarks,
 set `scratch_mount` and optionally `scratch_subdir`. No filesystem selector
-is needed. Both filesystems were tested with 4 KiB blocks on Linux 6.8
+is needed. All three filesystems were tested with 4 KiB blocks on Linux 6.8
 over a two-SSD MD RAID0. Automatic calibration also checks the underlying
 [device layout](#offline-calibration-recommended).
+
+On F2FS, the DeepSeek-V2-Lite TP=1 benchmark ran with adaptive allocation,
+background garbage collection and discard enabled. The same setup passed
+the file I/O and recovery tests and reused the saved calibration after a
+restart. Calibrate a fresh pool on the target mount because the selected
+chunk size can vary across filesystems.
 
 Check that the target accepts 4 KiB-aligned direct I/O, including the final
 partial chunk. The pool checks direct I/O alignment with `STATX_DIOALIGN`
