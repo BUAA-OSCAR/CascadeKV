@@ -44,7 +44,8 @@ struct Profile : StorageOptions {
   bool calibrated_pool = false;
   std::string validate_probe(int fd) const;
   void load_pool_calibration();
-  bool mla_restore_high_priority = false;
+  bool mla_restore_high_priority = true;
+  bool mla_batch_dma = true;
   uint64_t kbudget_bytes = 0;  // Per rank, zero disables byte admission.
   // Both staging and file slots use the exact 4 KiB-aligned payload size.
   uint64_t slot_bytes() const { return block_bytes; }

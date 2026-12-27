@@ -45,11 +45,20 @@ extern "C" cudaError_t cudaStreamDestroy(cudaStream_t) {
 extern "C" cudaError_t cudaStreamSynchronize(cudaStream_t) {
   return cudaSuccess;
 }
+namespace fake_cuda {
+inline thread_local cudaError_t batch_error = cudaSuccess;
+}
+extern "C" cudaError_t cudaGetLastError() {
+  auto rc = fake_cuda::batch_error;
+  fake_cuda::batch_error = cudaSuccess;
+  return rc;
+}
 extern "C" cudaError_t cudaMemcpyBatchAsync(void* const* dsts,
                                             const void* const* srcs,
                                             const size_t* sizes, size_t count,
                                             cudaMemcpyAttributes*, size_t*,
                                             size_t, cudaStream_t) {
+  if (fake_cuda::batch_error != cudaSuccess) return fake_cuda::batch_error;
   for (size_t i = 0; i < count; ++i) std::memcpy(dsts[i], srcs[i], sizes[i]);
   return cudaSuccess;
 }

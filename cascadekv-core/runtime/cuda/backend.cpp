@@ -20,6 +20,40 @@ void Layout::init(const Geometry& g) {
   scratch = mla;
 }
 
+#ifdef CKV_URING
+// Decide once before opening the queue. Never replay an in-flight restore.
+int Layout::probe_mla_dma(const void* pinned, Stream stream) {
+  scratch = true;
+#if CUDART_VERSION >= 13000
+  if (!pinned || !stream) return cudaErrorInvalidValue;
+  void* tmp = nullptr;
+  auto rc = cudaMalloc(&tmp, 32);
+  if (rc != cudaSuccess) return rc;
+  // Exercise two disjoint H2D copies without touching any live KV pages.
+  void* dst[] = {static_cast<char*>(tmp) + 16, tmp};
+  const void* src[] = {pinned, static_cast<const char*>(pinned) + 16};
+  size_t sizes[] = {16, 16}, index = 0;
+  cudaMemcpyAttributes attr{};
+  attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+  rc = cudaMemcpyBatchAsync(dst, src, sizes, 2, &attr, &index, 1, stream);
+  const bool unsupported = rc == cudaErrorNotSupported ||
+                           rc == cudaErrorCallRequiresNewerDriver;
+  if (unsupported) {
+    // Clear this expected runtime error before the first scatter launch.
+    auto last = cudaGetLastError();
+    rc = last == rc ? cudaSuccess : last;
+  } else if (rc == cudaSuccess) {
+    rc = cudaStreamSynchronize(stream);
+  }
+  auto released = cudaFree(tmp);
+  if (rc != cudaSuccess) return rc;
+  if (released != cudaSuccess) return released;
+  scratch = unsupported;
+#endif
+  return cudaSuccess;
+}
+#endif
+
 Queue* Layout::open(const Geometry& g, const uint64_t* stream_ids,
                     const uint64_t* scratch_ids) const {
   // During async prefill, let vLLM's small block-table copies run between
@@ -28,6 +62,19 @@ Queue* Layout::open(const Geometry& g, const uint64_t* stream_ids,
       g.async && (g.stage == Stage::Scheduler || g.stage == Stage::Full) ? 1
                                                                          : 4;
 #ifdef CKV_URING
+  if (mla && !scratch) {
+    if (g.layers > 64 || g.width > 65536) return nullptr;
+    Transfer op{};
+    std::copy(g.pools.begin(), g.pools.end(), op.ptrs);
+    op.layers = g.layers;
+    op.width = g.width;
+    op.capacity = int64_t(g.blocks) * g.page;
+    op.device = g.device;
+    op.mla_batch_dma = true;
+    const char* trace = std::getenv("CASCADEKV_DEVICE_TRACE");
+    op.trace = trace && std::strcmp(trace, "1") == 0;
+    return start_queue(op, g.device, 4, 4, stream_ids, nullptr);
+  }
   if (pages) {
     Transfer op{};
     op.page_tp = g.ranks;
@@ -113,7 +160,8 @@ int Transfer::submit(TransferBlock* b, const TransferRange* ranges, int count,
   auto launch = [&](int i, int n) {
     return RestoreMlaTimed(ptrs, b + i, n, layers, width, capacity, device,
                            stream, scratch, scratch_bytes,
-                           marks ? marks + i * 3 : nullptr, ranges + i);
+                           marks ? marks + i * 3 : nullptr, ranges + i,
+                           mla_batch_dma);
   };
   int rc = launch(0, count);
   if (rc == -1) {

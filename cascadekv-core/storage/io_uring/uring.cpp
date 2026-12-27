@@ -335,6 +335,7 @@ extern "C" int ckv_get_layout(ckv_io_t* c, ckv_layout* out) {
           c->stride,
           c->cfg.kbudget_bytes,
           c->cfg.mla_restore_high_priority,
+          c->cfg.mla_batch_dma,
           c->cfg.single_mla(), c->cfg.pages(),
           c->cfg.private_for(c->rank), c->cfg.primary_only()};
   return 0;

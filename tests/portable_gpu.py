@@ -17,11 +17,13 @@ def run(build, layout):
         path = root / "io.json"
         mla = layout == "mla"
 
-        def session(tp, phase, key, calibrated=False):
+        def session(tp, phase, key, calibrated=False, scatter=False):
             config = dict(backend="io_uring", storage_path=str(pool), capacity=4, ranks=tp,
                           block_bytes=7962624 if mla else (48 << 20) // tp,
                           cores=cores[:tp], snapshot_core=cores[tp],
                           auto_calibrate=False, read_priority=True)
+            if scatter:
+                config["mla_batch_dma"] = False
             if mla and tp == 2:
                 config["mla_read_pool_mib"] = 8  # force reuse of one slot
             if phase in ("bounded", "async", "multi") or (layout == "page" and tp == 2):
@@ -83,6 +85,8 @@ def run(build, layout):
         session(1, "read", "c")
         session(2, "multi", "b")
         session(2, "async", "b")
+        # Read the same pool using the original scatter fallback.
+        session(1, "read", "b", scatter=True)
         session(1, "read", "a")
 
 
