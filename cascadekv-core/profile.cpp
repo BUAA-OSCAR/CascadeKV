@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ckv/profile.h"
-#include "storage/config.h"
+#include "storage/calibration.h"
 #include <set>
 
 namespace ckv {
@@ -46,7 +46,10 @@ ChunkSizingInputs Config::sizing(uint64_t members, uint64_t stripe_kib) const {
 Profile Profile::load(const char* path, bool fresh) {
   Json json(json_object_from_file(path), json_object_put);
   if (!json) throw std::invalid_argument("cannot open storage profile");
-  Config cfg{json.get()};
+  return from_config({json.get()}, path, fresh);
+}
+
+Profile Profile::from_config(Config cfg, const char* path, bool fresh) {
   Profile p{};
   p.ranks = cfg.number("ranks", 64);
   p.capacity = cfg.number("capacity", INT32_MAX);
@@ -58,6 +61,8 @@ Profile Profile::load(const char* path, bool fresh) {
   p.replicated = cfg.has("replicated_mla") && cfg.flag("replicated_mla");
   if (cfg.has("index_path"))
     throw std::invalid_argument("index_path is unsupported");
+  if (cfg.has("create_blobstore"))
+    throw std::invalid_argument("create_blobstore is a one-time CLI option");
   if (cfg.has("recreate_blobstore") && cfg.flag("recreate_blobstore"))
     throw std::invalid_argument(
         "recreate_blobstore is unsafe in a persistent profile");
@@ -87,9 +92,7 @@ uint64_t Profile::chunk_bytes() const {
 }
 
 uint64_t Profile::calibration_limit() const {
-  // The per-read budget also bounds the stride of the prewrite loop.
-  const uint64_t budget = (256u << 20) / read_qd;
-  return std::min<uint64_t>({8u << 20, block_bytes, budget - budget % 4096});
+  return calibration::transfer_limit(block_bytes, read_qd);
 }
 
 }  // namespace ckv

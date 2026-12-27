@@ -2,6 +2,8 @@
 #pragma once
 #include "ckv/profile.h"
 #include <memory>
+#include <stdexcept>
+#include <cstring>
 
 struct spdk_thread;
 
@@ -11,6 +13,24 @@ struct BlobAddress {
   uint64_t id;
   uint64_t logical;
 };
+
+// Check only the first 4 KiB of the configured range. SPDK validates the
+// type and CRC on load. A failed load must never fall back to creation.
+template <class Read>
+bool initialize_pool(const Profile& cfg, uint64_t pages, void* buffer,
+                     size_t bytes, Read read) {
+  if (!pages || !buffer || bytes < 4096)
+    throw std::invalid_argument("invalid Blobstore verification range");
+  if (cfg.recreate_blobstore) return true;  // Explicit destructive AE override.
+  read(0, 1);
+  const bool exists = std::memcmp(buffer, "SPDKBLOB", 8) == 0;
+  if (cfg.create_blobstore && exists)
+    throw std::runtime_error("refusing to overwrite an existing SPDK Blobstore");
+  if (!cfg.create_blobstore && !exists)
+    throw std::runtime_error(
+        "no SPDK Blobstore found; --create-blobstore can overwrite existing data");
+  return cfg.create_blobstore;
+}
 
 struct BlobDisk {
   virtual void submit(bool write, uint64_t offset, void* data, size_t bytes,

@@ -148,12 +148,26 @@ int main() try {
   std::array<char, 8192> index{};
   index.fill(23);
   {
+    auto refuse = [&] {
+      auto before = disk.media;
+      bool rejected = false;
+      try { BlobPool::open(cfg, disk, original.data()); }
+      catch (const std::runtime_error&) { rejected = true; }
+      check(rejected && before == disk.media);
+    };
+    refuse();  // Default open must not format even an all-zero device.
+    cfg.create_blobstore = true;
+    std::memcpy(disk.media.data(), "SPDKBLOB", 8);
+    refuse();  // Even a signature alone protects the existing pool.
+    std::memcpy(disk.media.data(), "non-spdk", 8);
+    disk.media.back() = 1;  // Explicit creation accepts unrelated bytes.
     auto pool = BlobPool::open(cfg, disk, original.data());
     pool->checkpoint(true, 0, index.data(), index.size());
     auto& last = original.back();
     std::memset(disk.media.data() + last.logical + cfg.block_bytes - 4096, 42,
                 4096);
   }
+  cfg.create_blobstore = false;
   Reader(disk).verify(original.back(), cfg.block_bytes);
   {
     disk.reads = 0;

@@ -55,13 +55,14 @@ def main():
     if args.infer:
         infer(str(args.model.resolve()), args.infer)
         return
-    sample = Path(__file__).resolve().parents[1] / "examples/qwen2.5-14b-tp1-uring"
+    sample = Path(__file__).resolve().parents[1] / "examples/qwen2.5-14b-uring"
     with tempfile.TemporaryDirectory(prefix="ckv-smoke-", dir=args.scratch) as temp:
         root = Path(temp).resolve()
         sock, profile, connector = root / "meta.sock", root / "io.json", root / "connector.json"
         cfg = json.loads((sample / "io.json").read_text())
         cfg["auto_calibrate"] = False  # Fixed 1 MiB trace assertions.
         cfg["storage_path"] = str(root / "pool")
+        cfg["model_config"] = str(args.model.resolve() / "config.json")
         profile.write_text(json.dumps(cfg))
         opts = json.loads((sample / "connector.json").read_text())
         opts["kv_connector_extra_config"].update(io_config=str(profile), metadata_socket=str(sock))

@@ -68,26 +68,29 @@ class CascadeKVConnector(DeviceAdapter, KVConnectorBase_V1):
                     )
         if self._portable:
             config = model.hf_text_config
-            pages = self._portable == "qwen2.5-14b-page-v4"
+            pages = self._portable == "page"
             allowed_tp = (1, 2, 4, 8) if pages else (1, 2)
             if (native.DEVICE != "cuda" or self._ranks not in allowed_tp
                     or self._options.get("stage", "full") != "full"
                     or str(model.dtype) != "torch.bfloat16"
                     or vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16")):
                 raise ValueError(f"Portable KV requires CUDA, full, BF16 and TP in {allowed_tp}")
-            if pages or self._portable == "qwen2.5-14b-v3":
-                valid = (not self._mla and config.model_type == "qwen2"
-                         and config.num_hidden_layers == 48
-                         and config.num_key_value_heads == 8
-                         and config.hidden_size == 5120
-                         and config.num_attention_heads == 40)
+            # Use the live attention structure, independent of model naming.
+            if pages:
+                heads = config.num_attention_heads
+                dim = getattr(config, "head_dim", None)
+                valid = (not self._mla and config.num_hidden_layers == 48
+                         and config.num_key_value_heads == 8 and heads > 0
+                         and heads % self._ranks == 0
+                         and (dim == 128 if dim is not None
+                              else config.hidden_size == heads * 128))
             else:
-                valid = (self._mla and config.model_type == "deepseek_v2"
+                valid = (self._portable == "mla" and self._mla
                          and config.num_hidden_layers == 27
                          and config.kv_lora_rank == 512
                          and config.qk_rope_head_dim == 64)
             if not valid:
-                raise ValueError("Model does not match portable storage_layout")
+                raise ValueError("Model KV structure does not match the io_uring profile")
         layout = (
             namespace,
             seed,

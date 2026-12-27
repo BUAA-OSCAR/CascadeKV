@@ -69,31 +69,29 @@ int directory(const std::string& path, bool create) {
 // Check the layout marker before publishing measurements to an existing pool.
 // The snapshot still validates the model fingerprint independently.
 void check_format(int root, const Profile& cfg, bool fresh) {
-  constexpr char name[] = "layout.v3";
-  const bool marked = cfg.format != Profile::Format::Default;
-  if (fresh && !marked) return;
+  constexpr char name[] = "layout";
   int flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
   Fd fd;
   fd.fd = openat(root, name, flags | (fresh ? O_EXCL | O_CREAT | O_WRONLY : O_RDONLY), 0600);
-  if (!marked && fd.fd < 0 && errno == ENOENT) return;
-  if (!marked || fd.fd < 0)
-    throw std::runtime_error("incompatible pool format: check storage_layout");
+  if (!fresh && fd.fd < 0 && errno == ENOENT)
+    throw std::runtime_error("missing pool layout marker; use a new empty storage_path");
+  check(fd, "open pool layout marker");
   auto id = cfg.storage_identity();
   if (fresh) {
     if (TEMP_FAILURE_RETRY(write(fd, id.data(), id.size())) != ssize_t(id.size()))
-      throw std::runtime_error("cannot write layout.v3");
-    check(fdatasync(fd), "sync layout.v3");
+      throw std::runtime_error("cannot write layout");
+    check(fdatasync(fd), "sync layout");
     check(fsync(root), "sync layout directory");
     return;
   }
   struct stat st{};
-  check(fstat(fd, &st), "stat layout.v3");
+  check(fstat(fd, &st), "stat layout");
   std::string saved(id.size(), '\0');
   if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
       st.st_size != off_t(id.size()) ||
       TEMP_FAILURE_RETRY(read(fd, saved.data(), saved.size())) != st.st_size ||
       saved != id)
-    throw std::runtime_error("incompatible storage_layout or geometry");
+    throw std::runtime_error("incompatible KV geometry or pool layout");
 }
 
 void allocate(int fd, uint64_t bytes) {
@@ -134,8 +132,8 @@ Pool::Pool(const Profile& cfg, const std::string& name, bool owner)
     check(flock(root, LOCK_EX | LOCK_NB), "pool already open");
     fresh = std::filesystem::is_empty(cfg.storage_path);
     if (!fresh) check_format(root, cfg, false);
-    // Marked layouts cache separate calibrations for different sessions.
-    if ((fresh || cfg.format != Profile::Format::Default) && !cfg.calibration_input.empty()) {
+    // Pools cache separate calibrations for different sessions.
+    if (!cfg.calibration_input.empty()) {
       std::fprintf(stderr,
           "CascadeKV: no matching offline measurements. Starting automatic "
           "calibration on CPU %d, visible GPU 0 (256 MiB temporary file).\n"

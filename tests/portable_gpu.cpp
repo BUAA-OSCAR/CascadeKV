@@ -66,7 +66,7 @@ int main(int argc, char** argv) try {
   const auto total = group.size() * bytes;
   // Independent byte oracle for NHD and layer-major MLA, with permuted
   // physical pages. Every plane, token and global head has its own pattern.
-  bool parallel = (cfg.pages() || (mla && phase != "partial")) && std::getenv("CKV_TEST_MULTI_GPU");
+  bool parallel = phase != "partial" && std::getenv("CKV_TEST_MULTI_GPU");
   auto exercise = [&](int step) -> uint64_t {
     uint64_t physical = 0;
     int rank = step;
@@ -121,7 +121,6 @@ int main(int argc, char** argv) try {
         physical += w.read_bytes();
         if (mla && tp == 2)
           std::fprintf(stderr, "MLA rank=%d physical=%lu%c", rank, physical, 10);
-        if (!cfg.pages() && !mla) CHECK(w.read_bytes() == bytes);
         CHECK(cudaMemcpy(result.data(), gpu, total, cudaMemcpyDeviceToHost) == cudaSuccess);
         CHECK(host == result);
       } else {
@@ -168,7 +167,7 @@ int main(int argc, char** argv) try {
       if (phase == "partial") break;
     }
   }
-  if (read && (cfg.pages() || mla)) {
+  if (read) {
     CHECK(physical == (staged ? 0 : mla ? total : (48ull << 20)));
     std::printf("verified one logical read: %lu bytes\n", physical);
   }

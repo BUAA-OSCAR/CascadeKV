@@ -36,7 +36,7 @@ if(BUILD_TESTING)
     target_compile_definitions(uring_worker_test PRIVATE CKV_MOCK_GPU)
     target_link_libraries(uring_worker_test PRIVATE cascadekv CUDA::cudart)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    foreach(mode IN ITEMS default calibrated native-v3)
+    foreach(mode IN ITEMS fallback calibrated retune)
       add_test(NAME uring_worker_${mode} COMMAND ${Python3_EXECUTABLE}
         ${CKV_TESTS}/uring_worker.py $<TARGET_FILE:ckv-meta>
         $<TARGET_FILE:uring_worker_test> ${mode})

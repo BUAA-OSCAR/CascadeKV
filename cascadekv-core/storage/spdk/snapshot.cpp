@@ -1,41 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ckv/snapshot.h"
-#include <spdk/crc32.h>
+#include "snapshot_format.h"
 #include <cstring>
 #include <stdexcept>
 #include <unordered_set>
 
 namespace ckv {
-namespace {
-constexpr uint64_t magic = 0x31424F4C424B4343ULL;
-struct Header {
-  uint64_t signature, generation;
-  uint32_t count, identity_len, payload_crc, header_crc;
-  char identity[Snapshot::page - 32];
-};
-static_assert(sizeof(Header) == Snapshot::page);
-struct Record {
-  uint64_t version;
-  uint32_t slot, length;
-  char key[120];
-};
-static_assert(sizeof(Record) == Snapshot::row_size);
-uint32_t crc(const void* p, size_t n) {
-  return n ? ~spdk_crc32c_update(p, n, UINT32_MAX) : 0;
-}
-void seal(Header& h, const std::string& identity) {
-  h.identity_len = identity.size();
-  std::memset(h.identity, 0, sizeof(h.identity));
-  std::memcpy(h.identity, identity.data(), identity.size());
-  h.header_crc = 0;
-  h.header_crc = crc(&h, sizeof(h));
-}
-bool valid(Header h) {
-  auto expected = h.header_crc;
-  h.header_crc = 0;
-  return h.signature == magic && h.generation && crc(&h, sizeof(h)) == expected;
-}
-}  // namespace
+using namespace spdk_snapshot;
 
 Snapshot::Snapshot(SnapshotDevice& d, uint32_t n, uint32_t copies,
                    std::string id)
@@ -72,14 +43,9 @@ std::vector<IndexRow> Snapshot::load(const std::string& legacy) {
     return {};
   }
   auto h = *best;
-  if (h.count > capacity) throw std::runtime_error("invalid snapshot count");
-  std::vector<char> bytes(padded(h.count));
-  if (!bytes.empty())
-    device.transfer(false, bank(h.generation), bytes.data(), bytes.size());
-  // A previous generation can name an LBA that has already been reused.
-  // Never fall back to it on a damaged committed payload.
-  if (crc(bytes.data(), bytes.size()) != h.payload_crc)
-    throw std::runtime_error("SPDK snapshot checksum mismatch");
+  auto bytes = payload(h, capacity, shards, [&](auto off, auto* dst, auto n) {
+    device.transfer(false, off, dst, n);
+  });
   std::vector<IndexRow> rows;
   rows.reserve(h.count);
   std::vector<bool> taken(capacity);

@@ -20,6 +20,42 @@ ChunkSizingInputs measurements(Config cfg) {
   return params.sizing(params.number("ssd_count", 65536),
                        params.number("stripe_kib", 1 << 20));
 }
+// ckv-meta starts before vLLM. Check the model when available, otherwise
+// accept only the unique block geometries supported by the CUDA paths.
+// The connector and worker independently check the live KV tensors.
+Profile::Format kv_format(Config cfg, uint32_t tp, uint64_t bytes) {
+  constexpr uint64_t page_bytes = 256ull * 48 * 2 * 8 * 128 * 2;
+  constexpr uint64_t mla_bytes = 256ull * 27 * (512 + 64) * 2;
+  bool page = Profile::page_tp(tp) && bytes * tp == page_bytes;
+  bool mla = (tp == 1 || tp == 2) && bytes == mla_bytes;
+  if (cfg.has("model_config")) {
+    const std::filesystem::path path(cfg.text("model_config"));
+    if (!path.is_absolute())
+      throw std::invalid_argument("model_config must be an absolute path to config.json");
+    Json root(json_object_from_file(path.c_str()), json_object_put);
+    if (!root || !json_object_is_type(root.get(), json_type_object))
+      throw std::invalid_argument("cannot read model_config: " + path.string());
+    Config model{root.get()};
+    if (model.has("text_config")) model = {model.field("text_config", json_type_object)};
+    auto layers = model.number("num_hidden_layers", 65536);
+    if (model.has("kv_lora_rank")) {
+      page = false;
+      mla = mla && layers == 27 && model.number("kv_lora_rank", 65536) == 512 &&
+            model.number("qk_rope_head_dim", 65536) == 64;
+    } else {
+      mla = false;
+      auto heads = model.number("num_attention_heads", 65536);
+      const bool width = model.has("head_dim")
+          ? model.number("head_dim", 65536) == 128
+          : model.number("hidden_size", 1 << 24) == 128 * heads;
+      page = page && layers == 48 && width && heads % tp == 0 &&
+             model.number("num_key_value_heads", 65536) == 8;
+    }
+  }
+  if (page == mla)
+    throw std::invalid_argument("unsupported or mismatched KV structure, ranks or block_bytes");
+  return mla ? Profile::Format::Mla : Profile::Format::Pages;
+}
 }  // namespace
 
 // Cache measurements only. Chunk boundaries are a runtime scheduling choice.
@@ -58,19 +94,9 @@ void Profile::load_storage(Config cfg, const char*, bool) {
       std::filesystem::path(storage_path).lexically_normal() == "/")
     throw std::invalid_argument("expected an absolute, dedicated storage_path");
   if (replicated) throw std::invalid_argument("replicated MLA requires SPDK");
-  if (cfg.has("storage_layout")) {
-    std::string mode = cfg.text("storage_layout");
-    if (mode == "qwen2.5-14b-page-v4") format = Format::Pages;
-    else if (mode == "native-v3") format = Format::Native;
-    else if (mode == "qwen2.5-14b-v3") format = Format::Qwen;
-    else if (mode == "deepseek-v2-lite-v3") format = Format::Mla;
-    else throw std::invalid_argument("unsupported storage_layout");
-    if (pages() && (!Profile::page_tp(ranks) || disk_bytes() != (48ull << 20)))
-      throw std::invalid_argument("Qwen page layout requires TP=1/2/4/8 and 48 MiB per logical block");
-    if ((global_heads() || single_mla()) &&
-        (ranks > 2 || disk_bytes() != (global_heads() ? 48ull << 20 : 7962624ull)))
-      throw std::invalid_argument("portable layout requires TP 1 or 2 and exact per-rank block_bytes");
-  }
+  if (cfg.has("storage_layout"))
+    throw std::invalid_argument("remove storage_layout; io_uring selects the layout from KV geometry");
+  format = kv_format(cfg, ranks, block_bytes);
   if (cfg.has("staging_gib"))
     staging_total = uint64_t(cfg.number("staging_gib", 1024)) << 30;
   if (block_bytes * ranks > (1ull << 30) ||
@@ -143,10 +169,9 @@ void Profile::load_storage(Config cfg, const char*, bool) {
 }
 
 std::string Profile::calibration_name() const {
-  if (format == Format::Default) return "calibration.json";
   // Bound the filename even for 64 workers. Only the owner CPU probes.
   std::string placement = std::to_string(cores.at(0)) + "-";
-  return "calibration-v3-" + placement + std::to_string(ranks) + "-" +
+  return "calibration-" + placement + std::to_string(ranks) + "-" +
          std::to_string(block_bytes) + "-" + std::to_string(read_qd) + ".json";
 }
 
@@ -170,15 +195,9 @@ void Profile::load_pool_calibration() {
       uint64_t(params.number("block_bytes", 1ll << 30)) != block_bytes ||
       params.number("ranks", 64) != ranks)
     throw std::runtime_error("pool calibration geometry mismatch");
-  if (params.has("read_qd") && params.number("read_qd", max_qd) != read_qd)
-    std::fprintf(stderr,
-                 "CascadeKV: cached calibration used a different read_qd. "
-                 "Supply a new chunk_sizing profile to retune.\n");
-  if (format != Format::Default &&
-      (params.number("probe_core", 1023, 0) != cores.at(0) ||
-       params.number("read_qd", max_qd) != read_qd))
+  if (params.number("probe_core", 1023, 0) != cores.at(0) ||
+      params.number("read_qd", max_qd) != read_qd)
     throw std::runtime_error("pool calibration placement mismatch");
-  // Older records include chunk_bytes. Recompute it from the measurements.
   sizing = measurements(params);
   calibrated_pool = true;
 }
@@ -200,10 +219,6 @@ Profile Profile::service(int argc, char** argv) {
   return cfg;
 }
 
-std::string file::geometry(const Profile& cfg) {
-  return std::to_string(cfg.ranks) + "/" + std::to_string(cfg.capacity) + "/" +
-         std::to_string(cfg.block_bytes) + "/";
-}
 uint32_t Profile::write_slots() const {
   auto n = stage_count(capacity, block_bytes, shards());
   // Small example pools must retain room for restores and fallback writes.
@@ -212,17 +227,9 @@ uint32_t Profile::write_slots() const {
   return n;
 }
 std::string Profile::storage_identity() const {
-  if (pages())
-    return "uring-v4/qwen2.5-14b-bf16-pages/" + std::to_string(capacity) + "/" +
-           std::to_string(disk_bytes()) + "/" + storage_path;
-  if (format != Format::Default) {
-    std::string layout = global_heads() ? "qwen2.5-14b-bf16-heads" :
-                         single_mla() ? "deepseek-v2-lite-bf16-mla" :
-                         "native-" + std::to_string(ranks);
-    return "uring-v3/" + layout + "/" + std::to_string(capacity) + "/" +
-           std::to_string(disk_bytes()) + "/" + storage_path;
-  }
-  return "uring-v3/" + file::geometry(*this) + storage_path;
+  const char* layout = pages() ? "page-bf16-48x8x128" : "mla-bf16-27x576";
+  return std::string("uring/") + layout + "/" + std::to_string(capacity) +
+         "/" + std::to_string(disk_bytes()) + "/" + storage_path;
 }
 std::string Profile::identity() const {
   auto id = storage_identity();

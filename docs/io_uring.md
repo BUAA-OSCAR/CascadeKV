@@ -11,11 +11,15 @@ Start with [Build](#build), then choose one of these paths.
 | --- | --- | --- |
 | Check that file I/O and recovery work | [Host tests](#verify), no model or GPU needed at runtime | At least 2 GiB |
 | Check that a second request can reuse a saved prompt after a restart | [Run a local vLLM service](#persistent-pools), one GPU | A few GiB for cache files |
-| Measure latency and restore bandwidth | [Qwen2.5-14B](../examples/qwen2.5-14b-tp1-uring/README.md) or [DeepSeek-V2-Lite-16B](../examples/deepseek-v2-lite-tp1-uring/README.md), one or two GPUs | Set by the benchmark profile. See [storage layout](#storage-layout). |
+| Measure latency and restore bandwidth | [Qwen2.5-14B](../examples/qwen2.5-14b-uring/README.md) or [DeepSeek-V2-Lite-16B](../examples/deepseek-v2-lite-uring/README.md), one or two GPUs | Set by the benchmark profile. See [storage layout](#storage-layout). |
 
 A **pool** is a directory containing cached data and its index. The
 benchmark launcher removes its temporary pool when the run finishes.
 A regular service keeps its pool on disk after inference stops.
+
+**Upgrading from an earlier version?** Use an empty pool directory and
+remove `storage_layout` from the profile. Check the [supported KV shapes](#changing-chunk-size-or-tp)
+and look for `layout=page` or `layout=mla` in the service log.
 
 ## Build
 
@@ -115,7 +119,7 @@ service and a damaged index. They use host memory in place of a GPU.
 
 With an idle GPU you can also test real transfers. The second command
 requires local Qwen2.5-14B weights and the CPU IDs in the sample
-[io.json](../examples/qwen2.5-14b-tp1-uring/io.json). It checks that a
+[io.json](../examples/qwen2.5-14b-uring/io.json). It checks that a
 repeated prompt restores 512 tokens from storage and generates the same token.
 
 ```bash
@@ -142,11 +146,11 @@ are cached. The vLLM worker moves the data between the SSD and GPU.
 ### 1. Prepare two configuration files
 
 In terminal 1, copy the small Qwen profile. For DeepSeek, change `ex` to
-`examples/deepseek-v2-lite-tp1-uring` before copying. Save the printed
+`examples/deepseek-v2-lite-uring` before copying. Save the printed
 configuration directory for terminal 2 and future restarts.
 
 ```bash
-ex=examples/qwen2.5-14b-tp1-uring
+ex=examples/qwen2.5-14b-uring
 conf=$(mktemp -d "$b/service-XXXXXX")
 cp "$ex/io.json" "$ex/connector.json" "$conf/"
 echo "$conf"
@@ -315,11 +319,10 @@ preallocation and directory sync. We tested ext4, XFS, F2FS and Btrfs.
 Calibration supports a single SSD or an equal-size Linux MD RAID0.
 
 CascadeKV stores the cache in files of about 1 GiB each. Set `capacity`
-to the number of KV blocks to store per rank. In a benchmark profile,
-adjust `io.capacity` to fit your SSD. The launcher checks for
-`capacity × block_bytes × ranks` bytes of cache space (omit the rank
-factor for `deepseek-v2-lite-v3`) plus a
-4 GiB safety margin. The check does not allocate the extra 4 GiB.
+to the number of logical 256-token blocks to keep. For Qwen, allow
+`capacity × block_bytes × ranks` bytes. For DeepSeek MLA, allow
+`capacity × block_bytes` bytes because the ranks share one copy.
+The benchmark checks for another 4 GiB of free space as a safety margin.
 
 ### Staging memory
 
@@ -335,7 +338,7 @@ after allocating whole KV blocks. Totals include the pool identifier.
 | Model | Rank 0 private | Rank 1 private | Shared reads | Shared writes | Read flags | Total |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Qwen2.5-14B, same TP | 24.49 | 24.49 | 0 | 0.98 | 0 | 49.97 |
-| DeepSeek-V2-Lite, MLA v3 | 5.00 | 0 | 43.37 | 0.95 | 0.68 | 49.99 |
+| DeepSeek-V2-Lite, MLA | 5.00 | 0 | 43.37 | 0.95 | 0.68 | 49.99 |
 
 - The shared write pool holds up to 128 blocks or 1 GiB. Small budgets
   limit it to half the space left after the pool identifier.
@@ -385,27 +388,24 @@ See [the restart check](#4-stop-and-reopen-the-pool) to verify recovery.
 
 ### Changing chunk size or TP
 
-Choose `storage_layout` in `io.json` **before creating a pool**. The
-default keeps existing pools compatible. To try a different format, use
-an empty directory and warm the cache again. Changing the setting alone
-cannot convert previously saved data.
+CascadeKV selects the layout automatically. Remove `storage_layout` from
+your profile. **Start with an empty directory when upgrading.** The
+service refuses older pools and leaves their files in place. Keep the
+new `layout` file with the data and snapshots.
 
-| `storage_layout` | Can change chunk size on restart | Can change TP on restart | `block_bytes` per rank |
+The benchmark passes the absolute path to the model's `config.json`
+as `model_config`. For a standalone service you can set the same field
+in `io.json`. Without it, the service matches `ranks` and `block_bytes`
+against the two supported KV shapes below. The connector checks the
+live model and tensor dimensions before use. Use CUDA, BF16 weights
+and KV data, and `stage: full`.
+
+| Model and KV structure | Automatic layout | Supported TP | `block_bytes` per rank |
 | --- | --- | --- | --- |
-| Omitted (default) | Yes | No | As in the original profile |
-| `native-v3` | Yes | No | As in the original profile |
-| `qwen2.5-14b-page-v4` | Yes | 1, 2, 4 or 8 | 50331648, 25165824, 12582912 or 6291456 respectively |
-| `qwen2.5-14b-v3` | Yes | 1 or 2 | 50331648 at TP=1, 25165824 at TP=2 |
-| `deepseek-v2-lite-v3` | Yes | 1 or 2 | 7962624 at both settings |
+| Qwen2.5-14B, 48 layers, 8 KV heads of width 128 | Page-major | 1, 2, 4, 8 | 50331648 divided by TP |
+| DeepSeek-V2-Lite, 27 layers, 512 latent and 64 rotary dimensions | Shared MLA | 1, 2 | 7962624 |
 
-The default reads earlier v2 checkpoints when the model, path, rank count,
-capacity and block size match. Its next checkpoint uses the upstream v3
-identifier, so older binaries may no longer open the pool. To change only
-the chunk size, supply new measurements and keep the same layout.
-
-The model-specific formats are experimental. Use CUDA, BF16 weights
-and KV data, and `stage: full`. All explicitly selected layouts keep a `layout.v3` marker alongside the
-data and snapshots. Leave it in place.
+You can change the chunk size or TP when reopening a compatible pool.
 
 1. Stop all vLLM processes, then stop `ckv-meta`. Keep `capacity`, the
    model settings, hash seed, namespace and pool path unchanged.
@@ -413,7 +413,7 @@ data and snapshots. Leave it in place.
    TP setting together. Use one I/O core per rank. Keep the snapshot
    core separate. Never run two TP configurations on the same live pool.
 3. Recalibrate with the updated profile or omit `chunk_sizing` to use
-   automatic calibration. v3 and v4 prefer explicit measurements, then saved
+   automatic calibration. CascadeKV prefers supplied measurements, then saved
    measurements for the same TP, worker block size, probe CPU and queue
    depth. Repeat offline calibration if the GPU or storage hardware changes.
 4. Start the metadata service and vLLM with the updated profile and
@@ -421,9 +421,7 @@ data and snapshots. Leave it in place.
    run on the target TP before relying on cross-TP reuse. BF16 results
    can differ across parallelism settings.
 
-For a new Qwen2.5-14B pool, set `storage_layout` to
-`qwen2.5-14b-page-v4` to keep the GPU's page order. Set `block_bytes`
-to 50331648 divided by the current TP. Every 256-token block occupies
+Qwen2.5-14B keeps the GPU's page order. Every 256-token block occupies
 48 MiB. The snapshot records the writer TP for each block, so the same
 pool can contain blocks saved with different TP values.
 
@@ -438,14 +436,8 @@ pool can contain blocks saved with different TP values.
   an existing split. If a new window cannot fit, vLLM recomputes the suffix.
   The last reader releases the window after GPU completion.
 
-Keep existing `qwen2.5-14b-v3` pools on their original setting.
-This format stores each 48 MiB block in global KV head order. At TP=2 each
-worker transfers four consecutive heads. The CUDA conversion uses two
-additional scratch buffers per GPU, each the size of one local block.
-
-With `deepseek-v2-lite-v3` at TP=2, only rank 0 copies KV data back to
-the host and writes it to disk. Both GPUs restore this copy, so use
-this layout only when they hold the same MLA data. Existing v3 pools keep their on-disk layout.
+With DeepSeek-V2-Lite at TP=2, both GPUs hold the same MLA data.
+Only rank 0 copies it back to the host and writes it to disk.
 
 On restore, ranks alternate chunks and switch the starting rank on
 adjacent disk blocks. Each chunk is read once into shared host memory.

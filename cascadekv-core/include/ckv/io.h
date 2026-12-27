@@ -25,7 +25,7 @@ struct ckv_layout {
   uint64_t slot_bytes = 0;
   uint64_t kbudget_bytes = 0;
   bool mla_restore_high_priority = false;
-  bool global_heads = false, single_mla = false, pages = false;
+  bool single_mla = false, pages = false;
   uint64_t private_staging = 0;
   bool mla_primary_only = false;
 #endif

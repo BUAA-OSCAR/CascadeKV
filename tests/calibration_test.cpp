@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: Apache-2.0
+// No CUDA, SPDK environment, disks or NVMe access required.
+#include "blob.h"
+#include "../cascadekv-core/storage/calibration.h"
+#include <array>
+#include <fstream>
+#include <unistd.h>
+
+namespace {
+using namespace ckv;
+using namespace ckv::calibration;
+void check(bool ok) {
+  if (!ok) throw std::runtime_error("calibration check failed");
+}
+template <class F>
+void reject(F action) {
+  try { action(); }
+  catch (const std::exception&) { return; }
+  throw std::runtime_error("expected rejection");
+}
+void lifecycle() {
+  char path[] = "/tmp/ckv-probe-XXXXXX";
+  int fd = mkstemp(path);
+  check(fd >= 0);
+  close(fd);
+  std::ofstream(path) << R"({"devices":["ffff:ff:1f.7"],"cores":[0],"snapshot_core":1,"ranks":1,"capacity":4,"shm_id":1,"block_bytes":8388608,"offset_mib":1,"allow_raw_nvme":true,"read_priority":true,"auto_calibrate":true})";
+  char name[] = "ckv-meta", socket[] = "/tmp/meta.sock";
+  char create[] = "--create-blobstore", reset[] = "--recreate-blobstore";
+  char automatic[] = "--auto-calibrate";
+  char* args[] = {name, create, path, socket};
+  auto fresh = Profile::service(4, args);
+  args[1] = reset;
+  auto ae = Profile::service(4, args);
+  args[1] = automatic;
+  auto probe = Profile::service(4, args);
+  char* normal[] = {name, path, socket};
+  auto load = Profile::service(3, normal);
+  unlink(path);
+  check(!probe.calibration_file.empty() && !probe.create_blobstore && !probe.recreate_blobstore);
+  check(!load.calibration_file.empty() && !load.create_blobstore && !load.recreate_blobstore);
+  check(fresh.create_blobstore && !fresh.recreate_blobstore);
+  check(!ae.create_blobstore && ae.recreate_blobstore);
+  check(fresh.storage_identity() == load.storage_identity());
+
+  std::array<char, 4096 * 5> media{};
+  std::array<char, 4096> buf{};
+  size_t reads = 0;
+  auto init = [&](const Profile& cfg) {
+    reads = 0;
+    return initialize_pool(cfg, 5, buf.data(), buf.size(), [&](auto pos, auto n) {
+      check(pos == 0 && n == 1);
+      ++reads;
+      std::memcpy(buf.data(), media.data() + pos * 4096, n * 4096);
+    });
+  };
+  reject([&] { init(load); });
+  reject([&] { init(probe); });
+  check(init(fresh) && reads == 1);
+  media.back() = 1;
+  check(init(fresh) && reads == 1);
+  std::memcpy(media.data(), "non-spdk", 8);
+  check(init(fresh) && reads == 1);
+  reject([&] { init(load); });
+  std::memcpy(media.data(), "SPDKBLOB", 8);
+  check(!init(load) && reads == 1);
+  reject([&] { init(fresh); });
+  check(reads == 1);
+  check(init(ae) && !reads);
+  reject([&] {
+    initialize_pool(fresh, 5, buf.data(), buf.size(), [](auto, auto) {
+      throw std::runtime_error("simulated superblock read failure");
+    });
+  });
+}
+void sweep() {
+  Options opt;
+  opt.rounds = 2;
+  Plan p(128 << 10, 2, 48 * MiB, 32, opt);
+  check(p.reference == 256 * 1024 && p.staging() == 256 * MiB);
+  reject([&] { Plan bad(128 << 10, 2, 128 << 10, 32, opt); });
+  std::vector<size_t> order;
+  auto result = measure(p, {23, 100}, [&](size_t size, double duration) {
+    if (duration == .032) order.push_back(size);
+    else check(size == p.reference);
+    return Sample{size == MiB ? 20.0 : size == MiB / 2 ? 19.5 : 17.0, 200};
+  });
+  auto expected = p.sizes;
+  expected.insert(expected.end(), p.sizes.rbegin(), p.sizes.rend());
+  check(order == expected && result.ssd_gib_s == 20);
+  check(result.dseq_kib == 256 && result.dseq_max_kib == 512);
+  Json obj(json_object_new_object(), json_object_put);
+  fields(obj.get(), result);
+  auto parsed = Config{obj.get()}.sizing(2, 128);
+  check(select_chunk_size(48 * MiB, parsed).bytes == MiB);
+}
+}  // namespace
+int main() {
+  lifecycle();
+  sweep();
+}

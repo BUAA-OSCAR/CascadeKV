@@ -7,7 +7,7 @@ namespace ckv {
 struct Config;
 struct Profile : StorageOptions {
 #ifdef CKV_URING
-  enum class Format { Default, Native, Qwen, Mla, Pages };
+  enum class Format { Pages, Mla };
   bool pages() const { return format == Format::Pages; }
   // Low 32 bits are the one-based file extent. The high word is the
   // writer TP, persisted with the extent in the checksummed snapshot.
@@ -20,10 +20,9 @@ struct Profile : StorageOptions {
   uint64_t tagged(uint64_t id) const {
     return pages() ? (uint64_t(ranks) << 32) | id : id;
   }
-  Format format = Format::Default;
-  bool global_heads() const { return format == Format::Qwen; }
+  Format format = Format::Pages;
   bool single_mla() const { return format == Format::Mla; }
-  uint64_t disk_bytes() const { return (global_heads() || pages()) ? block_bytes * ranks : block_bytes; }
+  uint64_t disk_bytes() const { return pages() ? block_bytes * ranks : block_bytes; }
   // Host staging budget across the TP group, including write slots and fences.
   // Zero keeps the connector's existing per-worker allocation.
   uint64_t staging_total = 0;
@@ -37,7 +36,7 @@ struct Profile : StorageOptions {
   // The high bits distinguish successive leases of one slot.
   static uint32_t mla_slot(uint64_t flight) { return flight & 0xffffu; }
   uint64_t mla_bytes() const { return uint64_t(mla_slots) * block_bytes; }
-  bool shared_reads() const { return ranks > 1 && (pages() || single_mla()); }
+  bool shared_reads() const { return ranks > 1; }
   bool shared_read(uint64_t ref) const {
     return shared_reads() && (single_mla() || (page_tp(ref >> 32) && (ref >> 32) < ranks));
   }
@@ -66,9 +65,10 @@ struct Profile : StorageOptions {
   // Staging and writer masks still describe the active session.
   uint32_t disk_shards() const {
 #ifdef CKV_URING
-    if (global_heads() || pages() || single_mla()) return 1;
-#endif
+    return 1;
+#else
     return shards();
+#endif
   }
   uint64_t extent_count() const { return uint64_t(capacity) * disk_shards(); }
   uint64_t calibration_limit() const;
@@ -76,6 +76,7 @@ struct Profile : StorageOptions {
   std::string identity() const;
   std::string storage_identity() const;
   static Profile load(const char* path, bool fresh = false);
+  static Profile from_config(Config cfg, const char* path, bool fresh);
   static Profile service(int argc, char** argv);
 
  private:

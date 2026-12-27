@@ -9,7 +9,7 @@ import tempfile
 import time
 
 
-def run(meta, worker, mode="default"):
+def run(meta, worker, mode="fallback"):
     cores = sorted(os.sched_getaffinity(0))
     if len(cores) < 2:
         raise RuntimeError("two CPU IDs are required")
@@ -29,25 +29,19 @@ def run(meta, worker, mode="default"):
             io["chunk_sizing"] = dict(ssd_gib_s=8,
                                       h2d_gib_s=16, control_us=0.25,
                                       dseq_kib=128, ssd_count=2, stripe_kib=128)
-        elif mode in ("default", "native-v3"):
+        elif mode in ("fallback", "retune"):
             io["auto_calibrate"] = False
-            if mode == "native-v3":
-                io["storage_layout"] = mode
         elif mode != "auto":
             raise ValueError(mode)
         config.write_text(json.dumps(io))
         saved = None
         for phase in ("init", "write", "recover", "evict", "verify"):
-            if phase == "write" and mode == "default":
-                # A pre-existing fallback pool must never trigger a new probe.
-                del io["auto_calibrate"]
-                config.write_text(json.dumps(io))
             # Reopen the same snapshots under different runtime limits.
             if phase in ("recover", "verify"):
                 io = json.loads(config.read_text())
                 if mode in ("paper", "calibrated"):
                     io["chunk_sizing"]["control_us"] = 1 if phase == "recover" else 0.25
-                if mode == "native-v3":
+                if mode == "retune":
                     io["chunk_sizing"] = dict(ssd_gib_s=8, h2d_gib_s=16,
                         control_us=0.25, dseq_kib=128, ssd_count=2, stripe_kib=128)
                 # Cross-layer restores must ignore the MLA stream setting.
@@ -71,7 +65,7 @@ def run(meta, worker, mode="default"):
                 if not sock.exists():
                     raise RuntimeError("metadata did not start")
                 assert config.read_bytes() == before
-                profile = root / "files" / "calibration.json"
+                profile = root / "files" / f"calibration-{owner}-1-{48 << 20}-32.json"
                 if mode != "auto":
                     assert not profile.exists()
                 else:

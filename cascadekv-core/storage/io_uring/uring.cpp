@@ -139,7 +139,7 @@ struct ckv_io {
         len *= ratio;
       }
       fence = reinterpret_cast<uint32_t*>(mem.base + cfg.disk_bytes()) + pos / 4096;
-    } else if (cfg.global_heads() || cfg.pages()) {
+    } else if (cfg.pages()) {
       where.offset += rank * stride;
     }
     auto* q = free.back();
@@ -335,7 +335,7 @@ extern "C" int ckv_get_layout(ckv_io_t* c, ckv_layout* out) {
           c->stride,
           c->cfg.kbudget_bytes,
           c->cfg.mla_restore_high_priority,
-          c->cfg.global_heads(), c->cfg.single_mla(), c->cfg.pages(),
+          c->cfg.single_mla(), c->cfg.pages(),
           c->cfg.private_for(c->rank), c->cfg.primary_only()};
   return 0;
 }

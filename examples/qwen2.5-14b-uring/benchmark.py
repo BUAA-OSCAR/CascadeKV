@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 EXAMPLES = {
     "qwen2.5": HERE,
-    "deepseek": HERE.parent / "deepseek-v2-lite-tp1-uring",
+    "deepseek": HERE.parent / "deepseek-v2-lite-uring",
 }
 
 
@@ -77,6 +77,7 @@ def configure(cfg, out, pool, socket, model="qwen2.5"):
         raise ValueError("expected matching TP and no parameter offload")
     if not 0 < cfg["prompt_tokens"] <= engine["max_model_len"] - 16:
         raise ValueError("leave room for 16 generated tokens")
+    io["model_config"] = str((Path(engine["model"]) / "config.json").resolve())
     return io, engine, env
 
 
@@ -129,12 +130,14 @@ def main():
     io, engine, resolved = configure(
         cfg, parent, scratch, Path("/tmp/meta.sock"), args.model
     )
-    copies = 1 if io.get("storage_layout") == "deepseek-v2-lite-v3" else io["ranks"]
+    if not meta.is_file() or not Path(io["model_config"]).is_file():
+        raise RuntimeError("check CKV_PREFIX and model_root")
+    model_cfg = read(Path(io["model_config"]))
+    text_cfg = model_cfg.get("text_config", model_cfg)
+    copies = 1 if text_cfg.get("kv_lora_rank") else io["ranks"]
     need = io["capacity"] * io["block_bytes"] * copies + (4 << 30)
     if shutil.disk_usage(mount).free < need:
         raise RuntimeError("insufficient free space for the preallocated pool")
-    if not meta.is_file() or not (Path(engine["model"]) / "config.json").is_file():
-        raise RuntimeError("check CKV_PREFIX and model_root")
     busy = subprocess.check_output(
         [
             "nvidia-smi",

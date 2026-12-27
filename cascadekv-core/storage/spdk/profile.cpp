@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ckv/profile.h"
-#include "../config.h"
+#include "../calibration.h"
 
 #include <json-c/json.h>
 #include <algorithm>
@@ -32,11 +32,22 @@ static std::string calibration_key(const Profile& p) {
 Profile Profile::service(int argc, char** argv) {
   const bool fresh =
       argc == 4 && std::string(argv[1]) == "--recreate-blobstore";
-  if (argc != 3 && !fresh)
+  const bool probe = argc == 4 && std::string(argv[1]) == "--auto-calibrate";
+  const bool create = argc == 4 && std::string(argv[1]) == "--create-blobstore";
+  if (argc != 3 && !fresh && !probe && !create)
     throw std::invalid_argument(
-        "usage: ckv-meta [--recreate-blobstore] io.json "
+        "usage: ckv-meta [--create-blobstore | --auto-calibrate | --recreate-blobstore] io.json "
         "/absolute/path/to/socket");
-  return load(argv[argc - 2], fresh);
+  if (!probe) {
+    auto profile = load(argv[argc - 2], fresh);
+    profile.create_blobstore = create;
+    return profile;
+  }
+  Json json(json_object_from_file(argv[2]), json_object_put);
+  if (!json || !json_object_is_type(json.get(), json_type_object))
+    throw std::invalid_argument("cannot open storage profile");
+  json_object_object_add(json.get(), "auto_calibrate", json_object_new_boolean(true));
+  return from_config({json.get()}, argv[2], false);
 }
 
 void Profile::load_storage(Config cfg, const char* path, bool fresh) {
@@ -61,11 +72,18 @@ void Profile::load_storage(Config cfg, const char* path, bool fresh) {
           (UINT64_MAX - (offset_bytes * devices.size())) / block_bytes / ranks)
     throw std::invalid_argument("invalid NVMe geometry");
   sizing.ssd_count = devices.size();
+  // Offline measurement ignores both the input estimates and sidecar.
+  if (!path) return;
+#ifdef CKV_HAS_CALIBRATOR
+  constexpr bool default_probe = true;
+#else
+  constexpr bool default_probe = false;
+#endif
+  const bool automatic = cfg.has("auto_calibrate") ? cfg.flag("auto_calibrate") : default_probe;
   if (cfg.has("chunk_sizing")) {
     sizing = Config{cfg.field("chunk_sizing", json_type_object)}.sizing(
         devices.size(), stripe / 1024);
-  } else if (cfg.has("auto_calibrate") && cfg.flag("auto_calibrate") &&
-             block_bytes >= stripe * devices.size()) {
+  } else if (block_bytes >= stripe * devices.size()) {
     auto file = std::string(path) + ".calibration.json";
     if (std::filesystem::exists(file)) {
       Json saved(json_object_from_file(file.c_str()), json_object_put);
@@ -74,10 +92,8 @@ void Profile::load_storage(Config cfg, const char* path, bool fresh) {
           !params.has("dseq_max_kib"))
         throw std::invalid_argument("incompatible SPDK calibration: " + file);
       sizing = params.sizing(devices.size(), stripe / 1024);
-    } else if (fresh) {
+    } else if (automatic && calibration_limit() >= stripe * devices.size()) {
       calibration_file = file;
-    } else {
-      throw std::invalid_argument("missing SPDK calibration: " + file);
     }
   }
 }
@@ -88,15 +104,9 @@ void save_calibration(const Profile& p) {
   auto c = select_chunk_size(p.block_bytes, s);
   std::unique_ptr<json_object, decltype(&json_object_put)> obj(
       json_object_new_object(), json_object_put);
-  auto add = [&](const char* k, json_object* v) {
-    json_object_object_add(obj.get(), k, v);
-  };
-  add("profile", json_object_new_string(calibration_key(p).c_str()));
-  add("control_us", json_object_new_double(s.control_us));
-  add("ssd_gib_s", json_object_new_double(s.ssd_gib_s));
-  add("h2d_gib_s", json_object_new_double(s.h2d_gib_s));
-  add("dseq_kib", json_object_new_int64(s.dseq_kib));
-  add("dseq_max_kib", json_object_new_int64(s.dseq_max_kib));
+  json_object_object_add(obj.get(), "profile",
+                         json_object_new_string(calibration_key(p).c_str()));
+  calibration::fields(obj.get(), s);
   std::string tmp = calibration_file + ".XXXXXX";
   int fd = mkstemp(tmp.data());
   if (fd < 0) throw std::runtime_error("cannot create calibration file");

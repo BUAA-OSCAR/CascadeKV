@@ -282,12 +282,10 @@ class Pool final : public BlobPool {
     auto started = std::chrono::steady_clock::now();
     Context context(thread);
     found.reserve(cfg.extent_count() + 1);
-    require(!dev.sync(false, 0, scratch.get(), 1),
-            "cannot read Blobstore superblock");
-    const auto* raw = static_cast<const unsigned char*>(scratch.get());
-    const bool fresh =
-        cfg.recreate_blobstore ||
-        std::all_of(raw, raw + page, [](auto c) { return c == 0; });
+    const bool fresh = initialize_pool(cfg, dev.blockcnt, scratch.get(), buffer_bytes,
+        [&](uint64_t pos, uint32_t n) {
+          require(!dev.sync(false, pos, scratch.get(), n), "Blobstore superblock read failed");
+        });
     spdk_bs_opts opts{};
     spdk_bs_opts_init(&opts, sizeof(opts));
     opts.cluster_sz = cfg.block_bytes;

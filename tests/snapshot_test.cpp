@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ckv/snapshot.h"
+#include "snapshot_format.h"
 
 #include <cstring>
 #include <stdexcept>
@@ -83,10 +84,18 @@ int main() {
   config();
   const std::string key("a\0z", 3);
   Disk disk;
+  auto probe = [&](Disk& target) {
+    return spdk_snapshot::probe_ids(capacity, 2, 32,
+        [&](auto off, auto* dst, auto n) { target.transfer(false, off, dst, n); });
+  };
+  check(probe(disk).empty());
   Snapshot db(disk, capacity, 2, "model");
   check(db.load().empty());
+  check(probe(disk).empty());
   db.save({{3, 7, key, {17, 6}}});
   auto original = disk.data;
+  check(probe(disk) == std::vector<uint64_t>({(1ull << 32) + 17, (1ull << 32) + 6}));
+  check(original == disk.data);
   reject([&] { Snapshot(disk, capacity, 2, "other").load(); });
   check(original == disk.data);
   for (int step : {0, 1}) {
@@ -126,9 +135,12 @@ int main() {
     check(Snapshot(broken, capacity, 2, "model").load().empty());
   }
   db.save(next);
+  check(probe(disk).size() == 32);
   disk.data[2 * Snapshot::page + Snapshot::bank_size(capacity, 2)] ^= 1;
   reject([&] { Snapshot(disk, capacity, 2, "model").load(); });
+  reject([&] { probe(disk); });
   disk.data[0] ^= 1;
   disk.data[Snapshot::page] ^= 1;
+  reject([&] { probe(disk); });
   reject([&] { Snapshot(disk, capacity, 2, "model").load(); });
 }

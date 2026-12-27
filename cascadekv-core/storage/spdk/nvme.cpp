@@ -8,6 +8,7 @@
 #include "claims.h"
 #include "ckv/snapshot.h"
 #include "blob.h"
+#include "../calibration.h"
 #include <sys/mman.h>
 #include <linux/mman.h>
 #include <sys/stat.h>
@@ -21,11 +22,13 @@
 #include <cstring>
 #include <list>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 
 namespace ckv {
-void calibrate(Profile& p, ckv_io_t* io);
+void calibrate(Profile&, ckv_io_t*, BlobPool&, const BlobAddress*,
+               const calibration::Plan&);
 }
 
 namespace {
@@ -156,9 +159,19 @@ struct ckv_io final : ckv::BlobDisk {
     int i = self.index(id);
     if (i >= 0) self.drives[i].ctrl = ctrl;
   }
-  void init(const ckv::Profile& profile, int worker, const char* pool) {
+  void init(const ckv::Profile& profile, int worker, const char* pool,
+            const ckv::calibration::Options* offline = nullptr) {
     cfg = profile;
     const bool metadata = worker < 0;
+    std::optional<ckv::calibration::Plan> plan;
+    if (metadata && (offline || !cfg.calibration_file.empty())) {
+#ifdef CKV_CUDA_CALIBRATION
+      plan.emplace(ckv::stripe, cfg.devices.size(), cfg.block_bytes, cfg.read_qd,
+                   offline ? *offline : ckv::calibration::Options{});
+#else
+      throw std::runtime_error("automatic calibration requires CUDA");
+#endif
+    }
     if (!pool || std::strncmp(pool, "shared-", 7))
       throw std::invalid_argument("NVMe access requires ckv-meta");
     rank = worker;
@@ -199,7 +212,7 @@ struct ckv_io final : ckv::BlobDisk {
     auto shards = cfg.replicated ? 1u : cfg.ranks;
     write_bytes = ckv::stage_count(cfg.capacity, cfg.block_bytes, shards) *
                   cfg.block_bytes * shards;
-    if (write_bytes) write_base = map_zone(writes, write_bytes);
+    if (!offline && write_bytes) write_base = map_zone(writes, write_bytes);
     auto needed = ckv::BlobPool::size(cfg);
     for (auto& d : drives) {
       if (!d.ctrl || !(d.ns = spdk_nvme_ctrlr_get_ns(d.ctrl, 1)) ||
@@ -238,16 +251,28 @@ struct ckv_io final : ckv::BlobDisk {
         map_zone(address_zone, cfg.extent_count() * sizeof(*addresses)));
     if (spdk_process_is_primary()) {
       blobs = ckv::BlobPool::open(cfg, *this, addresses);
-      if (!cfg.calibration_file.empty()) {
 #ifdef CKV_CUDA_CALIBRATION
-        ckv::calibrate(cfg, this);
-#else
-        throw std::runtime_error("automatic calibration requires CUDA");
-#endif
+      if (plan) {
+        std::fprintf(stderr, "CascadeKV starting %s SPDK calibration on GPU %d\n",
+                     offline ? "offline" : "automatic", offline ? offline->gpu : 0);
+        try {
+          ckv::calibrate(cfg, this, *blobs, addresses, *plan);
+          if (!offline) ckv::save_calibration(cfg);
+        } catch (...) {
+          // Calibration IDs are integers, not Blobstore callback pointers.
+          // Abort in-flight DMA before checkpoint cleanup can poll this queue.
+          if (!active.empty()) {
+            failed = true;
+            release_qpairs();
+            active.clear();
+          }
+          throw;
+        }
       }
+#endif
       read_bytes.store(0);
     }
-    if (cfg.replicated) init_shared();
+    if (!offline && cfg.replicated) init_shared();
     fprintf(stderr, "CascadeKV NVMe %s rank %d, %zu SSDs, %s\n",
             spdk_process_is_primary() ? "primary" : "secondary", rank,
             drives.size(), cfg.priority ? "WRR 8:1" : "RR");
@@ -331,7 +356,7 @@ struct ckv_io final : ckv::BlobDisk {
       return -EINVAL;
     if (failed) return -EIO;
     if (active.size() >= CKV_MAX_INFLIGHT) return -EAGAIN;
-    // The primary (rank -1) writes fresh scratch blobs during calibration.
+    // Only a confirmed empty pool permits primary scratch writes.
     if (cfg.replicated && write && rank > 0) return -EPERM;
     const auto start = addresses[block - 1].logical;
     active.push_back({++seq, start + pos, bytes, bytes,
@@ -432,6 +457,15 @@ struct ckv_io final : ckv::BlobDisk {
 };
 
 namespace ckv {
+#ifdef CKV_CUDA_CALIBRATION
+void offline_probe(Profile& cfg, const calibration::Options& opts) {
+  // No shared engine, worker staging or service socket during this run.
+  ckv_io io;
+  auto id = "shared-offline-" + std::to_string(getpid());
+  io.init(cfg, -1, id.c_str(), &opts);
+  cfg.sizing = io.cfg.sizing;
+}
+#endif
 namespace {
 // ckv-meta owns the SPDK primary for the lifetime of the pool.
 // Only recovery and the single checkpoint thread use this private qpair.
@@ -439,8 +473,9 @@ class NvmeSnapshot final : public SnapshotDevice {
   ckv_io io;
 
  public:
-  NvmeSnapshot(const Profile& cfg, const std::string& pool) {
+  NvmeSnapshot(Profile& cfg, const std::string& pool) {
     io.init(cfg, -1, pool.c_str());
+    cfg.sizing = io.cfg.sizing;
   }
   uint64_t persistent_id(uint64_t ref) const override {
     if (!ref || ref > io.cfg.extent_count())

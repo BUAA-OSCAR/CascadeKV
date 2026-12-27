@@ -13,7 +13,8 @@ struct StorageOptions {
   std::vector<std::string> devices;
   uint32_t shm_id = 0;
   uint64_t offset_bytes = 0;
-  bool recreate_blobstore = false;
+  bool create_blobstore = false;    // Refuse an existing Blobstore signature.
+  bool recreate_blobstore = false;  // Destructive AE compatibility flag.
   std::string calibration_file;
   ChunkSizingInputs sizing{22, 24, 20, 1024, 1, 128};
 };

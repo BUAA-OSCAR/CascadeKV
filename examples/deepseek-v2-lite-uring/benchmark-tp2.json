@@ -6,7 +6,6 @@
   "io": {
     "staging_gib": 50,
     "backend": "io_uring",
-    "storage_layout": "deepseek-v2-lite-v3",
     "ranks": 2,
     "cores": [
       48,

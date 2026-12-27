@@ -86,11 +86,15 @@ int main() try {
   for (auto qd : {1, 32, 128}) {
     auto full = uncalibrated(48 * MiB, qd, "");
     expect(full.chunk_bytes() == MiB && full.block_bytes / full.chunk_bytes() == 48);
-    expect(uncalibrated(24 * MiB, qd, R"(,"chunk_sizing":{})").chunk_bytes() == MiB);
+    expect(uncalibrated(48 * MiB, qd, R"(,"chunk_sizing":{})").chunk_bytes() == MiB);
     auto mla = uncalibrated(7776 * 1024, qd, "");
     expect(mla.chunk_bytes() == MiB && mla.block_bytes % MiB == 608 * 1024);
-    expect(uncalibrated(MiB / 2, qd, "").chunk_bytes() == MiB / 2);
-    expect(uncalibrated(1024 * MiB, qd, "").chunk_bytes() == MiB);
+    for (auto unsupported : {MiB / 2, 1024 * MiB}) {
+      bool rejected = false;
+      try { uncalibrated(unsupported, qd, ""); }
+      catch (const std::invalid_argument&) { rejected = true; }
+      expect(rejected);
+    }
   }
   auto bare = uncalibrated(48 * MiB, 32, R"(,"chunk_sizing":{"method":"paper"})");
   expect(bare.chunk_bytes() == MiB);

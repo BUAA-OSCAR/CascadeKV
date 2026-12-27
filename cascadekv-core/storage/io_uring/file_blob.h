@@ -67,7 +67,6 @@ inline SplitPlan split_plan(const Profile& cfg, uint64_t candidates) {
   const auto remaining = room - n * split_span(cfg);
   return {n, remaining / cfg.ranks / cfg.block_bytes * cfg.block_bytes};
 }
-std::string geometry(const Profile&);
 struct Pool {
   Fd root, data;
   std::vector<Fd> files;

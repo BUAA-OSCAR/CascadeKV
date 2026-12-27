@@ -11,21 +11,20 @@ import time
 
 def run(build, layout):
     cores = sorted(os.sched_getaffinity(0))
-    with tempfile.TemporaryDirectory(prefix="ckv-v3-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="ckv-portable-") as tmp:
         root = Path(tmp)
         pool = root / "pool"
         path = root / "io.json"
-        mla = layout.startswith("deepseek")
+        mla = layout == "mla"
 
         def session(tp, phase, key, calibrated=False):
-            config = dict(backend="io_uring", storage_layout=layout,
-                          storage_path=str(pool), capacity=4, ranks=tp,
+            config = dict(backend="io_uring", storage_path=str(pool), capacity=4, ranks=tp,
                           block_bytes=7962624 if mla else (48 << 20) // tp,
                           cores=cores[:tp], snapshot_core=cores[tp],
                           auto_calibrate=False, read_priority=True)
             if mla and tp == 2:
                 config["mla_read_pool_mib"] = 8  # force reuse of one slot
-            if phase in ("bounded", "async", "multi") or (layout.endswith("page-v4") and tp == 2):
+            if phase in ("bounded", "async", "multi") or (layout == "page" and tp == 2):
                 config["staging_gib"] = 1
             if phase in ("async", "multi"):
                 del config["mla_read_pool_mib"]  # exercise automatic shared pool sizing
@@ -47,7 +46,7 @@ def run(build, layout):
                 if mla and tp == 2 and phase == "write":
                     # Reuse rank 0's published slot before a restart.
                     subprocess.run([*command[:-2], "staged", key], check=True, timeout=60)
-                if (layout == "qwen2.5-14b-page-v4" and (phase, key, tp) == ("read", "1", 2)
+                if (layout == "page" and (phase, key, tp) == ("read", "1", 2)
                         or mla and (phase, key, tp) == ("read", "a", 2)):
                     # With no owner restart, the next lookup must claim new
                     # fences and read the block again after both GPUs retire.
@@ -59,7 +58,7 @@ def run(build, layout):
                 assert owner.wait(timeout=10) == 0
 
         print(layout, flush=True)
-        if layout == "qwen2.5-14b-page-v4":
+        if layout == "page":
             # Store four writer layouts in the same pool. Each run restarts
             # ckv-meta, so restoring a stage hit cannot mask bad SSD bytes.
             sizes = [int(t) for t in os.getenv("CKV_TEST_TPS", "1,2,4,8").split(",")]
@@ -72,25 +71,21 @@ def run(build, layout):
             return
         session(1, "write", "a")
         session(1, "read", "a", True)
-        if layout == "native-v3":
-            return
         session(2, "read", "a", True)
         session(2, "skip", "a")
         session(2, "write", "b", True)
         session(1, "read", "b")
-        if mla:
-            session(2, "read", "b")
-            session(2, "overflow", "b")
-            session(2, "bounded", "b")
+        session(2, "read", "b")
+        session(2, "overflow", "b")
+        session(2, "bounded", "b")
         session(2, "partial", "c")
         # Only the primary is required to complete an MLA write.
-        session(1, "read" if mla else "miss", "c")
-        if mla:
-            session(2, "multi", "b")
-            session(2, "async", "b")
+        session(1, "read", "c")
+        session(2, "multi", "b")
+        session(2, "async", "b")
         session(1, "read", "a")
 
 
 if __name__ == "__main__":
-    for mode in ("qwen2.5-14b-page-v4", "native-v3", "qwen2.5-14b-v3", "deepseek-v2-lite-v3"):
+    for mode in ("page", "mla"):
         run(Path(sys.argv[1]).resolve(), mode)

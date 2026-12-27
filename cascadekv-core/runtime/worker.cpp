@@ -233,7 +233,7 @@ struct Worker::State {
       std::fprintf(stderr, "CascadeKV rank %d private_staging_bytes=%lu shared_read_bytes=%lu%c",
                    g.rank, g.staging_bytes, m.shared_bytes, 10);
     }
-    if (m.global_heads || m.single_mla || m.pages) {
+    if (m.single_mla || m.pages) {
 #ifdef CKV_ASCEND
       throw std::invalid_argument("portable profiles require CUDA");
 #else
@@ -242,8 +242,6 @@ struct Worker::State {
                  (g.layers != 48 || g.width * g.ranks != 2048)))
         throw std::invalid_argument("unsupported portable KV geometry or stage");
       page_layout = layout.pages = m.pages;
-      layout.global_heads = m.global_heads;
-      layout.scratch |= m.global_heads;
       shared_mla = m.single_mla && g.ranks > 1;
       replicated = m.mla_primary_only;
 #endif

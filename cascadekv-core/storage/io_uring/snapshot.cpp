@@ -5,7 +5,6 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include "ckv/slots.h"
-#include <charconv>
 #include <sched.h>
 #include <string_view>
 #include <cstring>
@@ -39,7 +38,6 @@ struct FileDevice final : SnapshotDevice {
   file::Pool pool;
   const Profile profile;
   const int core;
-  const std::string identity, legacy, path;
   std::vector<uint32_t> previous;
   const uint64_t stride, count, bank_bytes;
   Fd meta;
@@ -51,9 +49,6 @@ struct FileDevice final : SnapshotDevice {
       : pool(cfg, name, true),
         profile(cfg),
         core(cfg.snapshot_core),
-        identity(cfg.storage_identity()),
-        legacy("uring-v2/" + file::geometry(cfg)),
-        path(cfg.storage_path),
         stride(cfg.disk_bytes()),
         count(cfg.extent_count()),
         bank_bytes(Snapshot::bank_size(cfg.capacity, cfg.disk_shards())) {
@@ -109,26 +104,6 @@ struct FileDevice final : SnapshotDevice {
     return !previous.empty();
   }
 
-  bool matches(std::string_view stored, std::string_view expected) const {
-    if (stored == expected) return true;
-    if (profile.format != Profile::Format::Default) return false;
-    // A v2 record differs only by version and a numeric chunk field before
-    // the absolute path. Match the entire binary model prefix and geometry.
-    if (expected.size() < identity.size()) return false;
-    auto prefix = expected.substr(0, expected.size() - identity.size());
-    if (expected.substr(prefix.size()) != identity ||
-        stored.substr(0, prefix.size()) != prefix)
-      return false;
-    stored.remove_prefix(prefix.size());
-    if (stored.substr(0, legacy.size()) != legacy) return false;
-    stored.remove_prefix(legacy.size());
-    uint64_t chunk = 0;
-    auto parsed =
-        std::from_chars(stored.data(), stored.data() + stored.size(), chunk);
-    return parsed.ec == std::errc{} && chunk && chunk <= stride &&
-           !(chunk % 4096) &&
-           stored.substr(parsed.ptr - stored.data()) == "/" + path;
-  }
   uint64_t persistent_id(uint64_t id) const override {
     if (!profile.physical(id) || profile.physical(id) > count ||
         (profile.pages() && !Profile::page_tp(id >> 32)))
@@ -166,21 +141,20 @@ struct FileDevice final : SnapshotDevice {
 std::unique_ptr<SnapshotDevice> open_snapshot_device(Profile& cfg,
                                                      const std::string& name) {
   auto device = std::make_unique<FileDevice>(cfg, name);
-  if (!cfg.calibration_input.empty() &&
-      (device->pool.fresh || cfg.format != Profile::Format::Default)) {
+  std::fprintf(stderr, "CascadeKV io_uring layout=%s ranks=%u block_bytes=%lu disk_bytes=%lu\n",
+               cfg.pages() ? "page" : "mla", cfg.ranks, cfg.block_bytes, cfg.disk_bytes());
+  if (!cfg.calibration_input.empty()) {
     cfg.load_pool_calibration();
     if (!cfg.sizing.ssd_count)
       throw std::runtime_error("missing published calibration");
-    std::fprintf(stderr, "CascadeKV calibrated new pool chunk_bytes=%lu\n", cfg.chunk_bytes());
+    std::fprintf(stderr, "CascadeKV calibrated pool chunk_bytes=%lu\n", cfg.chunk_bytes());
   } else if (cfg.calibrated_pool) {
     std::fprintf(stderr, "CascadeKV reused pool calibration chunk_bytes=%lu\n", cfg.chunk_bytes());
   } else if (cfg.sizing.ssd_count) {
     std::fprintf(stderr, "CascadeKV using offline calibration, skipping probe, chunk_bytes=%lu\n",
                  cfg.chunk_bytes());
   } else {
-    std::fprintf(stderr, "CascadeKV %s, using fallback chunk_bytes=%lu\n",
-                 cfg.calibration_input.empty() ? "automatic calibration disabled" :
-                                                 "existing pool without calibration",
+    std::fprintf(stderr, "CascadeKV automatic calibration disabled, using fallback chunk_bytes=%lu\n",
                  cfg.chunk_bytes());
   }
   return device;
@@ -211,8 +185,7 @@ std::vector<IndexRow> Snapshot::load(const std::string&) {
           h.header_crc != seal(h))
         continue;
       if (h.identity_len > sizeof(h.identity) ||
-          !static_cast<FileDevice&>(device).matches(
-              {h.identity, h.identity_len}, identity))
+          std::string_view(h.identity, h.identity_len) != identity)
         throw std::runtime_error(
             "mismatched model or io_uring storage geometry");
       if (h.count > capacity) continue;

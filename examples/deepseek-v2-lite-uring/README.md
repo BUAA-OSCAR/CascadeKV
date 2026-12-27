@@ -1,4 +1,4 @@
-# Run Qwen2.5-14B with io_uring
+# Run DeepSeek-V2-Lite-16B with io_uring
 
 Use this example to measure how quickly vLLM reuses cached prompt data
 from an SSD. It runs 30 prompts three times, generating 16 tokens per
@@ -10,7 +10,7 @@ asynchronously while vLLM can work on other requests.
 1. [Build and verify the io_uring backend](../../docs/io_uring.md#build).
    Use the same Bash session from the repository root.
 2. Use vLLM 0.18.0 and install `numactl` for CPU and memory binding.
-3. Have a local copy of Qwen2.5-14B, including the weights,
+3. Have a local copy of DeepSeek-V2-Lite-16B, including the weights,
    tokenizer and `config.json`.
 4. Choose a writable directory on a dedicated SSD mount. The benchmark
    removes its temporary cache on exit. A regular service keeps its cache
@@ -27,17 +27,21 @@ additional CPU for the metadata service.
 | Template | [benchmark.json](benchmark.json) | [benchmark-tp2.json](benchmark-tp2.json) |
 | Input tokens per request | 32,768 | 100,000 |
 | Staging budget across all ranks (`io.staging_gib`) | 22 GiB | 50 GiB |
-| SSD cache capacity per rank (`io.capacity`, blocks) | 21,845 | 21,845 |
-| Size of one 256-token KV block per rank | 48 MiB | 24 MiB |
+| SSD cache capacity (`io.capacity`, blocks) | 138,084 | 69,042 |
+| Size of one 256-token KV block per rank | 7.59 MiB | 7.59 MiB |
 | Maximum outstanding I/Os per rank | 32 | 32 |
 
-The 50 GiB budget includes about 0.98 GiB for shared writes.
-Each rank gets about 24.49 GiB for its own KV heads. Allocations
-round down to whole blocks. See [staging memory](../../docs/io_uring.md#staging-memory).
+The launcher reads the model configuration and selects the shared MLA
+layout automatically. Both templates store one copy of each block.
+The one-GPU template uses about 1 TiB of SSD space and the two-GPU
+template uses about 512 GiB. Reduce `io.capacity` to fit a smaller SSD.
 
-`io.capacity` sets how many KV blocks each worker can store on SSD.
-The supplied profiles use about 1 TiB in total. Reduce `io.capacity` to
-fit a smaller SSD. This may cause more evictions and fewer cache hits.
+At TP=2, the 50 GiB budget includes 43.37 GiB of shared reads,
+0.68 GiB of completion flags, 0.95 GiB of shared writes and about
+5 GiB of private write space on rank 0. Rank 1 needs no private pool.
+Only rank 0 saves KV data. Both ranks alternate SSD reads and copy each
+chunk to their own GPU. Leave `io.mla_read_pool_mib` unset for automatic sizing.
+See [staging memory](../../docs/io_uring.md#staging-memory) for details.
 
 Before starting, the launcher checks for enough free space to hold the
 configured cache plus a 4 GiB safety margin. It does not allocate a
@@ -46,9 +50,9 @@ separate 4 GiB file or add those bytes to the cache.
 ## 2. Copy and edit the template
 
 ```bash
-ex=examples/qwen2.5-14b-tp1-uring
+ex=examples/deepseek-v2-lite-uring
 export CKV_PREFIX="$PWD/build/uring/install"
-work=$(mktemp -d "$PWD/build/qwen-XXXXXX")
+work=$(mktemp -d "$PWD/build/deepseek-XXXXXX")
 profile=benchmark.json  # Use benchmark-tp2.json for two GPUs.
 cp "$ex/$profile" "$work/input.json"
 echo "$work/input.json"
@@ -60,7 +64,7 @@ Edit the `input.json` file at the printed path.
 
 | Field | Example | Meaning |
 | --- | --- | --- |
-| `model_root` | `/models` | Parent directory of the model folder. The launcher looks for `Qwen2.5-14B` under this directory. |
+| `model_root` | `/models` | Parent directory of the model folder. The launcher looks for `deepseek-V2-Lite-16b` under this directory. |
 | `scratch_mount` | `/mnt/ssd` | SSD mount point. The launcher rejects `/`. |
 | `scratch_subdir` | `my-cache` | Existing writable directory relative to the mount. Omit this field if you can write directly to the mount root. |
 
@@ -132,9 +136,11 @@ Expect 90 completed requests. In `summary.json`, `prefill_ms` measures
 time from first scheduling to the first token. `ttft_ms` also includes
 time waiting in the queue.
 
-In `bandwidth.json`, check `read_bytes` first. For the same bytes,
+In `bandwidth.json`, `read_bytes` counts each SSD read once, even when
+both GPUs consume it. For the same bytes,
 `ssd_gib_s` counts time with an SSD read in flight. `e2e_gib_s` also
-includes time spent transferring those reads to the GPU. Overlapping
+includes the GPU transfer on the issuing rank. The peer copy is
+visible in the optional I/O trace and can finish later. Overlapping
 intervals count once. Both rates exclude idle time between restores.
 
 The command in step 4 saves results in `$work/run-1`. Check `meta.log` for
@@ -146,10 +152,10 @@ and errors.
 The benchmark ends at step 5. To check whether a saved prompt can be
 reused after a restart, run a separate one-GPU service with a persistent
 pool. Use [io.json](io.json) and [connector.json](connector.json) for
-Qwen2.5-14B. The benchmark's temporary pool has already been removed.
+DeepSeek-V2-Lite-16B. The benchmark's temporary pool has already been removed.
 
 1. Follow the [service walkthrough](../../docs/io_uring.md#persistent-pools)
-   with `ex=examples/qwen2.5-14b-tp1-uring` and the matching model weights.
+   with `ex=examples/deepseek-v2-lite-uring` and the matching model weights.
 2. On an empty pool, send the 513-token example request. Wait for
    `CascadeKV snapshot blocks=2`. Stop vLLM first, then `ckv-meta`.
 3. Restart both services with the same configuration. Check for
