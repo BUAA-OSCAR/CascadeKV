@@ -11,9 +11,7 @@ void expect(bool ok) {
 }
 void test_window() {
   // Replay the two 2x PM1743 scans, ordered from 256 KiB to 8 MiB.
-  auto q = sequential_window({{18.49, {9.25, 9.25}}, {19.59, {9.79, 9.79}},
-                              {19.56, {9.78, 9.78}}, {17.86, {8.93, 8.93}},
-                              {17.65, {8.82, 8.82}}, {16.99, {8.49, 8.49}}}, .95);
+  auto q = sequential_window({18.49, 19.59, 19.56, 17.86, 17.65, 16.99}, .95);
   expect(q.first == 1 && q.last == 2);
   PaperInputs p{q.peak, 23.156, 11.102, 128ull << q.first, 2, 128, 128ull << q.last};
   auto c = paper_chunk(48 * MiB, p);
@@ -21,24 +19,29 @@ void test_window() {
   expect(paper_chunk(256 * 1024, p).bytes == MiB / 4);
   p.control_us = .001;
   expect(paper_chunk(48 * MiB, p).bytes == MiB / 2);
-  auto d = sequential_window({{17.32, {8.66, 8.66}}, {18.31, {9.15, 9.15}},
-                              {18.15, {9.08, 9.08}}, {17.67, {8.84, 8.84}},
-                              {17.38, {8.69, 8.69}}, {17.52, {8.76, 8.76}}}, .95);
+  auto d = sequential_window({17.32, 18.31, 18.15, 17.67, 17.38, 17.52}, .95);
   expect(d.first == 1 && d.last == 3);
   p = {d.peak, 23.132, 10.883, 128ull << d.first, 2, 128, 128ull << d.last};
   expect(paper_chunk(7776 * 1024, p).bytes == MiB);
-  // One member falls short despite the aggregate passing.
-  auto m = sequential_window({{20, {10, 10}}, {19, {10, 9}}}, .95);
-  expect(m.first == 0 && m.last == 0);
-  auto edge = sequential_window({{19, {19}}, {20, {20}}, {19, {19}}}, .95);
-  expect(edge.first == 0 && edge.last == 2);
-  bool rejected = false;
-  try {
-    sequential_window({{19, {10, 9}}, {19, {9, 10}}}, .95);
-  } catch (const std::runtime_error&) {
-    rejected = true;
-  }
-  expect(rejected);
+  // Aggregate throughput exactly at the threshold qualifies on both sides.
+  auto edge = sequential_window({19, 20, 19}, .95);
+  expect(edge.first == 0 && edge.last == 2 && edge.peak == 20);
+  // Do not jump across a dip, even when a larger size ties the peak.
+  auto dip = sequential_window({20, 19, 18.99, 20}, .95);
+  expect(dip.first == 0 && dip.last == 1);
+  auto exact = sequential_window({19, 20, 20, 19}, 1.0);
+  expect(exact.first == 1 && exact.last == 2);
+  auto rejects = [](std::vector<double> rates, double threshold) {
+    try {
+      sequential_window(rates, threshold);
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+    return false;
+  };
+  expect(rejects({}, .95) && rejects({20, 0}, .95));
+  expect(rejects({20, -1}, .95) && rejects({20, NAN}, .95));
+  expect(rejects({20}, 0) && rejects({20}, 1.01));
   // Only measured sizes are eligible, even for a three-member array.
   p = {8, 16, 100, 128, 3, 128, 256};
   expect(paper_chunk(48 * MiB, p).bytes == 768 * 1024);

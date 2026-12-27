@@ -17,11 +17,6 @@ struct PaperChoice {
   uint64_t minimum, bytes;
 };
 
-struct BandwidthPoint {
-  double bandwidth;
-  std::vector<double> per_disk;
-};
-
 struct SequentialWindow {
   size_t first, last;
   double peak;
@@ -30,39 +25,21 @@ struct SequentialWindow {
 // Samples are ordered by increasing I/O size, doubling from one full
 // stripe. A disconnected passing point cannot bridge a measured dip.
 inline SequentialWindow sequential_window(
-    const std::vector<BandwidthPoint>& points, double threshold) {
-  if (points.empty() || points.front().per_disk.empty() ||
-      !(threshold > 0 && threshold <= 1))
+    const std::vector<double>& rates, double threshold) {
+  if (rates.empty() || !(threshold > 0 && threshold <= 1))
     throw std::invalid_argument("invalid sequential bandwidth scan");
-  std::vector<double> peaks(points.front().per_disk.size());
-  double peak = 0;
-  for (const auto& p : points) {
-    if (p.per_disk.size() != peaks.size() || !(p.bandwidth > 0))
+  size_t best = 0;
+  for (size_t i = 0; i < rates.size(); ++i) {
+    if (!std::isfinite(rates[i]) || rates[i] <= 0)
       throw std::invalid_argument("invalid bandwidth sample");
-    peak = std::max(peak, p.bandwidth);
-    for (size_t k = 0; k < peaks.size(); ++k) {
-      if (!(p.per_disk[k] > 0))
-        throw std::invalid_argument("invalid member bandwidth");
-      peaks[k] = std::max(peaks[k], p.per_disk[k]);
-    }
+    // Keep the smaller I/O size on a tie.
+    if (rates[i] > rates[best]) best = i;
   }
-  const auto qualifies = [&](size_t i) {
-    if (points[i].bandwidth < threshold * peak) return false;
-    for (size_t k = 0; k < peaks.size(); ++k)
-      if (points[i].per_disk[k] < threshold * peaks[k]) return false;
-    return true;
-  };
-  // Prefer the smaller transfer for equal qualifying peaks.
-  size_t best = points.size();
-  for (size_t i = 0; i < points.size(); ++i)
-    if (qualifies(i) &&
-        (best == points.size() || points[i].bandwidth > points[best].bandwidth))
-      best = i;
-  if (best == points.size())
-    throw std::runtime_error("no common saturation point; retry on idle disks");
+  const double peak = rates[best];
+  const double cutoff = threshold * peak;
   size_t first = best, last = best;
-  while (first && qualifies(first - 1)) --first;
-  while (last + 1 < points.size() && qualifies(last + 1)) ++last;
+  while (first && rates[first - 1] >= cutoff) --first;
+  while (last + 1 < rates.size() && rates[last + 1] >= cutoff) ++last;
   return {first, last, peak};
 }
 

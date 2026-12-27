@@ -51,13 +51,13 @@ T value(const fs::path& path) {
 }
 struct Layout {
   size_t stripe = 4096;
-  std::vector<fs::path> members;
-  void add(fs::path disk) {
+  size_t members = 0;
+  void add(const fs::path& disk) {
     auto base = fs::exists(disk / "partition") ? disk.parent_path() : disk;
     require(fs::is_empty(base / "slaves") && fs::exists(base / "device") &&
                 !value<int>(base / "queue/rotational"),
             "expected a direct SSD or Linux MD RAID0 of SSDs");
-    members.push_back(disk);
+    ++members;
   }
   explicit Layout(int fd) {
     struct stat s{};
@@ -81,16 +81,6 @@ struct Layout {
               "unequal RAID0 zones need a manual profile");
       add(fs::canonical(slot / "block"));
     }
-  }
-  std::vector<uint64_t> counters() const {
-    std::vector<uint64_t> out;
-    for (const auto& disk : members) {
-      uint64_t done, merged, sectors;
-      require(bool(std::ifstream(disk / "stat") >> done >> merged >> sectors),
-              "cannot read member counters");
-      out.push_back(sectors * 512);
-    }
-    return out;
   }
 };
 
@@ -132,11 +122,8 @@ struct Ring {
   ~Ring() { io_uring_queue_exit(&ring); }
   struct Sample {
     double bandwidth, issue_us;
-    std::vector<double> per_disk;
   };
-  Sample read(int fd, char* buf, const Layout& layout, unsigned qd,
-              size_t bytes, double seconds) {
-    auto before = layout.counters();
+  Sample read(int fd, char* buf, unsigned qd, size_t bytes, double seconds) {
     unsigned sent = 0, done = 0;
     uint64_t cpu = 0;
     auto start = Clock::now();
@@ -171,17 +158,8 @@ struct Ring {
       if (refill) submit(slot);
     }
     double duration = elapsed(start);
-    auto after = layout.counters();
-    double total = double(done) * bytes;
-    Sample sample{total / GiB / duration, double(cpu) / done / 1e3, {}};
-    for (size_t i = 0; i < before.size(); ++i) {
-      double got = after[i] - before[i];
-      double expected = total / before.size();
-      require(got > 0 && std::abs(got - expected) <= expected * .08,
-              "missing/skewed member counters; retry with idle storage");
-      sample.per_disk.push_back(got / GiB / duration);
-    }
-    return sample;
+    // Count only this scan's completed reads, including the final drain.
+    return {double(done) * bytes / GiB / duration, double(cpu) / done / 1e3};
   }
 };
 
@@ -246,7 +224,7 @@ struct Gpu {
 ckv::PaperInputs probe(Scratch& scratch, int gpu, unsigned qd, double threshold,
                        size_t reference, int rounds) {
   Layout layout(scratch.fd);
-  const size_t n = layout.members.size();
+  const size_t n = layout.members;
   const auto width = layout.stripe * n;
   const auto cap = std::min(8 * MiB, pool / qd);
   require(width <= cap, "stripe * QD exceeds 256 MiB");
@@ -271,36 +249,27 @@ ckv::PaperInputs probe(Scratch& scratch, int gpu, unsigned qd, double threshold,
     clock.push_back((cpu_ns() - a) / 1e3);
   }
   Ring ring;
-  ring.read(scratch.fd, buf, layout, qd, sizes.front(), .025);
+  ring.read(scratch.fd, buf, qd, sizes.front(), .025);
   // Hold control I/O size fixed. Otherwise a small bandwidth variation
   // around the Dseq threshold changes the cost of pinning pages in Linux.
   std::vector<double> control;
   for (int i = 0; i < 7; ++i)
-    control.push_back(ring.read(scratch.fd, buf, layout, qd, reference, .015).issue_us);
-  std::vector<ckv::BandwidthPoint> samples(
-      sizes.size(), {0.0, std::vector<double>(n, 0.0)});
+    control.push_back(ring.read(scratch.fd, buf, qd, reference, .015).issue_us);
+  std::vector<double> samples(sizes.size());
   for (int pass = 0; pass < rounds; ++pass) {
     fprintf(stderr, "ckv-calibrate: SSD round %d/%d (KiB=GiB/s)", pass + 1, rounds);
     for (size_t j = 0; j < sizes.size(); ++j) {
       const auto i = pass % 2 ? sizes.size() - 1 - j : j;
-      const auto r = ring.read(scratch.fd, buf, layout, qd, sizes[i], .032);
+      const auto r = ring.read(scratch.fd, buf, qd, sizes[i], .032);
       fprintf(stderr, " %zu=%.4f", sizes[i] / 1024, r.bandwidth);
-      samples[i].bandwidth += r.bandwidth;
-      for (size_t k = 0; k < n; ++k)
-        samples[i].per_disk[k] += r.per_disk[k];
+      samples[i] += r.bandwidth;
     }
     fprintf(stderr, "\n");
   }
   for (size_t i = 0; i < sizes.size(); ++i) {
-    auto& s = samples[i];
-    s.bandwidth /= rounds;
-    fprintf(stderr, "%5zu KiB: %6.2f GiB/s mean, members:", sizes[i] / 1024,
-            s.bandwidth);
-    for (auto& bw : s.per_disk) {
-      bw /= rounds;
-      fprintf(stderr, " %.2f", bw);
-    }
-    fprintf(stderr, "\n");
+    samples[i] /= rounds;
+    fprintf(stderr, "%5zu KiB: %6.2f GiB/s aggregate mean\n",
+            sizes[i] / 1024, samples[i]);
   }
   const auto window = ckv::sequential_window(samples, threshold);
   const auto lower = sizes[window.first] / 1024;

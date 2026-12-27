@@ -92,8 +92,8 @@ device. Initialization, prewrite, sync and I/O drain time depend on the
 host. The short scan targets about two seconds on fast NVMe hosts.
 
 The tool alternates ascending and descending scans. For each I/O size
-it averages the aggregate and each member's bandwidth separately across
-five rounds, then derives the qualifying range from those means. Change
+it averages aggregate read bandwidth across five rounds, then derives
+the qualifying range from those means. Change
 the offline scan count with `--rounds N` (1 to 50). The H2D and control
 estimates each use seven samples independent of this flag.
 
@@ -147,12 +147,11 @@ Dmin = Dseq * Nssd                  (7)
 Dc = max(Dstar, Dmin)               (8)
 ```
 
-The io_uring extension also enforces an upper bound. The scanner
-checks the aggregate rate and each member against 95% of their respective
-observed peaks by default. Around the fastest qualifying sample, extend
-in both directions until the first failing sample or scan boundary.
-An isolated recovery beyond a dip cannot extend this interval. No common
-qualifying size means calibration fails.
+The io_uring extension also enforces an upper bound. The scanner starts at
+the size with the highest mean aggregate bandwidth, choosing the smaller
+size on a tie. It extends the range in both directions while each adjacent
+size reaches at least 95% of the peak by default. A size beyond a dip
+cannot extend the range.
 
 For N members the aggregate bounds in KiB are N times `dseq_kib` and
 N times `dseq_max_kib`. Both per-member endpoints must be powers of two
@@ -176,8 +175,12 @@ a new scan to existing data, use a separate fresh pool.
 
 The paper does not fix a saturation threshold or a control microbenchmark.
 The scan doubles the total read size from one full stripe up to the smaller
-of 8 MiB and 256 MiB divided by QD. It checks each member's sector counters
-and rejects skewed samples. Dseq is an in-array estimate under this QD.
+of 8 MiB and 256 MiB divided by QD. Throughput is the number of bytes
+successfully read by the probe divided by elapsed time through the final
+completion. No block I/O counters are needed, even with member
+`queue/iostats` disabled. The tool still checks the RAID geometry in sysfs.
+It cannot detect an imbalance between members. Dseq is the aggregate
+qualifying I/O size divided by the member count at the tested QD.
 It cannot resolve sizes below a stripe unit or measure isolated drive
 performance. No claim is made about instantaneous controller queue depth.
 
