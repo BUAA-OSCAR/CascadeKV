@@ -3,8 +3,11 @@
 
 import contextlib
 import csv
+import importlib.util
 import io
 import json
+import os
+import struct
 import sys
 import tempfile
 import unittest
@@ -231,27 +234,127 @@ class PrefillTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 workloads.online_rows(path, prompts)
 
+    def make_case(self, parent, case, model, ms):
+        root = parent / case
+        root.mkdir(parents=True)
+        rows = [
+            dict(
+                request_id=str(i),
+                sha256=str(i),
+                prefill_ms=ms,
+                ttft_ms=ms + 25,
+                tpot_ms=10 + i % 2,
+            )
+            for i in range(90)
+        ]
+        data = dict(weights="model", model=model, workload="vllm")
+        prefill.write(root / "requests.json", dict(data, case=case, rows=rows))
+        env = {"RAID_MOUNT": str(self.root), "MODEL_ROOT": "."}
+        with prefill.storage(root, model, case, env, True) as cfg:
+            engine = prefill.options(model, case, cfg, env)
+            prefill.write(root / "engine.json", engine)
+        return root, engine, data, rows
+
+    def make_partial_cases(self):
+        parent = self.root / "7-8" / "qwen2.5" / "vllm"
+        self.make_case(parent, "cascadekv", "qwen2.5", 60)
+        self.make_case(parent, "disk", "qwen2.5", 100)
+        return parent
+
+    def run_partial_report(self, *flags):
+        command = [
+            "run.py",
+            "qwen2.5",
+            "vllm",
+            "report",
+            "--backends",
+            "cascadekv",
+            "disk",
+            *flags,
+        ]
+        output = io.StringIO()
+        with (
+            patch.dict(os.environ, OUT=str(self.root)),
+            patch.object(sys, "argv", command),
+            contextlib.redirect_stdout(output),
+        ):
+            prefill.main("7-8")
+        return output.getvalue()
+
+    def test_partial_report(self):
+        parent = self.make_partial_cases()
+        for case, rate in (("cascadekv", 20), ("disk", 10)):
+            row = dict(
+                case=case, phase="all", e2e_bytes=1 << 30, ssd_gib_s=25, e2e_gib_s=rate
+            )
+            prefill.write(parent / case / "bandwidth.json", [row])
+        (parent / "cascadekv" / "engine.log").write_text(
+            "".join(
+                f"CascadeKV rank {rank} block=25165824 target=2097152 "
+                "chunk=2097152 parts=12 read_qd=4\n"
+                for rank in (0, 0, 1)
+            )
+        )
+        output = self.run_partial_report()
+        report = parent / "report-cascadekv-disk"
+        with (report / "prefill.csv").open() as f:
+            results = list(csv.DictReader(f))
+        self.assertEqual([r["case"] for r in results], ["cascadekv", "disk"])
+        self.assertEqual(float(results[1]["cascadekv_gain_pct"]), 40)
+        with (report / "bandwidth.csv").open() as f:
+            rates = list(csv.DictReader(f))
+        self.assertEqual([float(r["e2e_gib_s"]) for r in rates], [20, 10])
+        self.assertEqual(output.count("CascadeKV rank 0"), 1)
+        self.assertEqual(output.count("CascadeKV rank 1"), 1)
+        self.assertIn("chunk 2 MiB", output)
+        self.assertIn("GiB/s", output)
+        self.assertFalse((parent / "prefill.csv").exists())
+        with self.assertRaises(FileNotFoundError):
+            prefill.report(parent, "7-8", "qwen2.5", "vllm")
+        path = parent / "disk" / "requests.json"
+        data = prefill.read(path)
+        data["rows"][0]["sha256"] = "changed"
+        prefill.write(path, data)
+        with self.assertRaisesRegex(ValueError, "different model or input tokens"):
+            prefill.report(
+                parent, "7-8", "qwen2.5", "vllm", backends=["disk", "cascadekv"]
+            )
+
+    @unittest.skipUnless(importlib.util.find_spec("numpy"), "--recompute needs NumPy")
+    def test_recompute_partial_report(self):
+        parent = self.make_partial_cases()
+        native = parent / "cascadekv"
+        for rank in range(2):
+            (native / f"rank-{rank}.bin").write_bytes(
+                struct.pack("<5q", 100, 1, 11, 21, 31)
+            )
+        disk = parent / "disk"
+        trace = struct.pack("<10q", 100, 1, 11, 0, 0, -100, 1, 31, 21, 31)
+        (disk / "worker-1.bin").write_bytes(trace)
+        second = disk / "worker-2.bin"
+        with self.assertRaisesRegex(ValueError, "two nonempty Disk worker traces"):
+            self.run_partial_report("--recompute")
+        second.touch()
+        with self.assertRaisesRegex(ValueError, "two nonempty Disk worker traces"):
+            self.run_partial_report("--recompute")
+        second.write_bytes(trace)
+        saved = native / "bandwidth.json"
+        saved.write_text("this file must not be used or replaced")
+        self.run_partial_report("--recompute")
+        with (parent / "report-cascadekv-disk" / "bandwidth.csv").open() as f:
+            rates = list(csv.DictReader(f))
+        self.assertEqual([int(r["read_bytes"]) for r in rates], [200, 200])
+        self.assertEqual([float(r["either_active_s"]) for r in rates], [20e-9, 20e-9])
+        self.assertEqual([float(r["tpot_ms"]) for r in rates], [10.5, 10.5])
+        self.assertFalse((disk / "bandwidth.json").exists())
+        self.assertEqual(saved.read_text(), "this file must not be used or replaced")
+
     def test_report_and_rejections(self):
         for figure, cases in prefill.CASES.items():
-            data = dict(weights="model", model="deepseek", workload="vllm")
             for i, case in enumerate(cases):
-                root = self.root / figure / case
-                root.mkdir(parents=True)
-                rows = [
-                    dict(
-                        request_id=str(k),
-                        sha256=str(k),
-                        prefill_ms=100 - 10 * i,
-                        ttft_ms=125 - 10 * i,
-                        tpot_ms=10 + k % 2,
-                    )
-                    for k in range(90)
-                ]
-                prefill.write(root / "requests.json", dict(data, case=case, rows=rows))
-                env = {"RAID_MOUNT": str(self.root), "MODEL_ROOT": "."}
-                with prefill.storage(root, "deepseek", case, env, True) as cfg:
-                    engine = prefill.options("deepseek", case, cfg, env)
-                    prefill.write(root / "engine.json", engine)
+                root, engine, data, rows = self.make_case(
+                    self.root / figure, case, "deepseek", 100 - 10 * i
+                )
 
             def report():
                 with contextlib.redirect_stdout(io.StringIO()):

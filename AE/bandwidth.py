@@ -146,7 +146,7 @@ def transfers(root, case):
         yield io, gpu
 
 
-def measure(root, case, workload, *, tpot_ms=None):
+def measure(root, case, workload, *, tpot_ms=None, save=True):
     import numpy as np
 
     streams = list(transfers(root, case))
@@ -185,17 +185,24 @@ def measure(root, case, workload, *, tpot_ms=None):
                 e2e_gib_s=e2e_bytes * 1e9 / (GIB * active) if e2e_bytes else None,
             )
         )
-    write(root / "bandwidth.json", result)
+    if save:
+        write(root / "bandwidth.json", result)
     return result
 
 
-def report(parent, cases, workload):
+def report(parent, cases, workload, *, recompute=None, output=None):
     # Preserve the Figure 7 report for legacy runs without bandwidth traces.
-    if not any((parent / case / "bandwidth.json").exists() for case in cases):
-        return
+    if recompute is None and not any(
+        (parent / case / "bandwidth.json").exists() for case in cases
+    ):
+        return []
     rows = []
     for case in cases:
-        data = read(parent / case / "bandwidth.json")
+        root = parent / case
+        if recompute is None:
+            data = read(root / "bandwidth.json")
+        else:
+            data = measure(root, case, workload, tpot_ms=recompute[case], save=False)
         expected = ["all", "fill", "replay"] if workload == "sharegpt" else ["all"]
         if [(r["case"], r["phase"]) for r in data] != [(case, k) for k in expected]:
             raise ValueError(f"unexpected bandwidth rows for {case}")
@@ -206,7 +213,8 @@ def report(parent, cases, workload):
             if case == "cpu" and not row["e2e_bytes"] and row["e2e_gib_s"] is None:
                 row["e2e_gib_s"] = "N/A"
         rows.extend(data)
-    with (parent / "bandwidth.csv").open("w", newline="") as stream:
+    with ((output or parent) / "bandwidth.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=rows[0])
         writer.writeheader()
         writer.writerows(rows)
+    return rows

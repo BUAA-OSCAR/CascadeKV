@@ -41,6 +41,50 @@ done
 
 Use the same `OUT` across backends and keep ShareGPT histories private.
 
+## Two-backend verification
+
+Use a fresh `OUT` outside the SSD array. Run the following commands in
+order, switching the same four SSDs to filesystem mode between runs.
+Check the [storage setup](../) before changing modes.
+
+```bash
+run=(python AE/Figure7-8/run.py qwen2.5 vllm)
+"${run[@]}" cascadekv --allow-raw-nvme
+# After the switch, set RAID_MOUNT to the mounted RAID0 array.
+"${run[@]}" disk
+"${run[@]}" report --backends cascadekv disk --recompute
+```
+
+Both runs use 30 locally generated 100,000-token prompts, each repeated
+three times, with 16 output tokens per request. The report checks the
+model, request count, ordered input hashes and loading settings. It averages
+the request metrics in `requests.json`. With `--recompute` it derives
+bandwidth from the original traces instead of reading `bandwidth.json`.
+The case directories stay unchanged. The two CSVs go under
+`$OUT/7-8/qwen2.5/vllm/report-cascadekv-disk/`. Without `--backends`,
+`report` still requires all five backends.
+
+## Block and chunk sizes
+
+Figures 7–8 and Figure 9 Full use 256-token blocks and read at QD 4
+per rank. In our latest calibration on two A100 GPUs and four PM1743 SSDs
+(TP2, BF16), SPDK selected **2 MiB for all three models**.
+
+| Model | Block per rank (MiB) | Calibrated chunk (MiB) | Chunks per block |
+| --- | ---: | ---: | ---: |
+| Qwen2.5-14B | 24 | 2 | 12 |
+| DeepSeek-V2-Lite | 7.59375 | 2 | 4 |
+| Qwen3-30B-A3B | 12 | 2 | 6 |
+
+DeepSeek's last chunk is 1.59375 MiB. Each fresh pool is calibrated
+independently, so the [95% bandwidth threshold](../README.md#figures-79)
+can yield a different size. Check the per-rank `chunk` in the run summary,
+`engine.log` (vLLM) or `server.log` (ShareGPT).
+
+The archived standalone results used 1 MiB chunks before automatic
+calibration was introduced. [Figure 10](../Figure10/) sweeps chunk sizes
+independently for a single block at QD 1.
+
 ## TP2 memory budgets
 
 | Backend | Host budget | Allocation |
@@ -62,16 +106,41 @@ LMCache Disk also saves partial blocks (`save_unfull_chunk: true`).
 With a 4 KiB filesystem block, only lengths divisible by 32 tokens pass
 its size check for `O_DIRECT`. Other tails use buffered I/O. ShareGPT turns
 have variable lengths, while a 100,000-token prompt leaves an aligned
-160-token tail. Count positive read records in `worker-*.bin` and compare
-their byte lengths with the alignment warnings in the engine log.
+160-token tail. In the archived LMCache Disk runs, 344 of 1,006 ShareGPT reads
+fell back to buffered I/O. None of the 14,612 reads on the vLLM benchmark
+triggered this fallback, so it cannot explain the performance gap there.
 
 ## Results
 
 Reports are in `$OUT/7-8/<model>/<workload>/`.
 
 **Figure 7** (`prefill.csv`) reports mean prefill latency (first scheduling to
-first token), engine TTFT (queue entry to first token) and prefill reduction
-(%) against each baseline. Latencies are in ms.
+first token, ms), engine TTFT (queue entry to first token, ms), TPOT
+(ms/token) and prefill reduction (%) against each baseline.
+
+In the camera-ready runs, CascadeKV had the lowest mean TPOT on ShareGPT
+for all three models. On the vLLM benchmark, its TPOT was lower than
+Disk and Mooncake and higher than GDS for all three models.
+
+### TPOT on the vLLM benchmark
+
+TPOT increased for all five systems across all three models relative to
+the submission. We enabled vLLM's `async_scheduling` for CascadeKV and all
+baselines in the submitted runs and disabled it in the camera-ready runs.
+KVCache loading remained synchronous in both evaluations.
+
+The benchmark submits 90 long requests together. While one request decodes,
+others may be prefilling or restoring KVCache. Time spent waiting for that
+work counts toward TPOT. Disabling asynchronous scheduling reduces overlap
+between scheduling the next batch and executing the current one. This may
+explain part of the increase, though the runs do not isolate its effect.
+
+### DeepSeek prefill on the vLLM benchmark
+
+CascadeKV mean prefill increased from 4.720 to 5.039 s (+6.75%) while
+E2E bandwidth changed from 22.85 to 22.88 GiB/s. We suspect that batch
+scheduling and shared waits during long-context prefill contributed to
+the increase. Further analysis is needed to determine the exact cause.
 
 ### Figure 8 bandwidth
 

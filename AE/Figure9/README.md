@@ -34,6 +34,13 @@ per rank. Use a new `OUT` for this experiment.
 After batched writeback, `cc_scheduler` and `full` keep committed blocks in
 host staging until a writer needs the space.
 
+Only `full` uses the [per-rank chunk sizes](../Figure7-8/README.md#block-and-chunk-sizes).
+The other stages read whole blocks at QD 1 per request. Compare stages
+within Figure 9 because Figures 7–8 enable GPU prefix caching.
+
+For both public workloads, the archived Qwen2.5 and DeepSeek results
+use an earlier build for the first three stages than for `full`.
+
 `$OUT/9/<model>/<workload>/prefill.csv` reports mean prefill latency
 and engine TTFT in ms, plus mean TPOT in ms/token. Positive percentages
 indicate lower prefill latency relative to `base` or the preceding stage.

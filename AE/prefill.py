@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -167,6 +168,8 @@ def summarize(rows, workload):
 
 
 def phase_tpot(rows, workload, mean):
+    if mean is None:
+        return None
     result = {"all": mean}
     if workload == "sharegpt":
         for phase, tag in (("fill", "populate"), ("replay", "measure")):
@@ -178,11 +181,48 @@ def phase_tpot(rows, workload, mean):
     return result
 
 
-def report(parent, figure, model, workload):
+def print_bandwidth(rows):
+    def rate(value):
+        return "N/A" if value in (None, "N/A") else f"{value:.3f} GiB/s"
+
+    for row in rows:
+        print(
+            f"{row['case']}  {row['phase']}  SSD {rate(row['ssd_gib_s'])}"
+            f"  E2E {rate(row['e2e_gib_s'])}"
+        )
+
+
+def print_chunk(root, workload):
+    log = root / ("engine.log" if workload == "vllm" else "server.log")
+    if not log.exists():
+        return
+    pattern = re.compile(
+        r"CascadeKV rank (\d+) block=(\d+) target=\d+ chunk=(\d+) parts=(\d+) read_qd=(\d+)"
+    )
+    ranks = set()
+    with log.open(errors="replace") as lines:
+        for line in lines:
+            if match := pattern.search(line):
+                rank, block, chunk, parts, qd = map(int, match.groups())
+                if rank in ranks:
+                    continue
+                ranks.add(rank)
+                print(
+                    f"CascadeKV rank {rank}  block {block / 2**20:g} MiB"
+                    f"  chunk {chunk / 2**20:g} MiB  parts {parts}  QD {qd}"
+                )
+                if len(ranks) == 2:
+                    break
+
+
+def report(parent, figure, model, workload, *, backends=None, recompute=False):
+    cases = backends or CASES[figure]
+    output = parent / ("report-" + "-".join(cases)) if backends else parent
     summaries = {}
+    phases = {}
     reference = None
     prefix_caching = figure == "7-8"
-    for case in CASES[figure]:
+    for case in cases:
         root = parent / case
         result = read(root / "requests.json")
         config = read(root / "engine.json")
@@ -213,6 +253,18 @@ def report(parent, figure, model, workload):
             raise ValueError(f"different model or input tokens for {case}")
         reference = signature
         summaries[case] = summary
+        if recompute:
+            if (
+                case == "disk"
+                and model.startswith("qwen")
+                and config.get("tensor_parallel_size") == 2
+            ):
+                traces = list(root.glob("worker-*.bin"))
+                if len(traces) != 2 or any(not p.stat().st_size for p in traces):
+                    raise ValueError(
+                        f"expected two nonempty Disk worker traces in {root}"
+                    )
+            phases[case] = phase_tpot(result["rows"], workload, summary["tpot_ms"])
     rows = []
     prev = None
     for name, summary in summaries.items():
@@ -228,7 +280,7 @@ def report(parent, figure, model, workload):
         else:
             row["cascadekv_gain_pct"] = (
                 round(100 * (1 - summaries["cascadekv"]["prefill_ms"] / ms), 3)
-                if name != "cascadekv"
+                if name != "cascadekv" and "cascadekv" in summaries
                 else ""
             )
         for metric in ("ttft_ms", "tpot_ms"):
@@ -236,14 +288,26 @@ def report(parent, figure, model, workload):
             row[metric] = round(value, 4) if value is not None else ""
         rows.append(row)
         prev = ms
-    with (parent / "prefill.csv").open("w", newline="") as out:
+    output.mkdir(exist_ok=True)
+    if figure == "7-8":
+        rates = bandwidth.report(
+            parent,
+            cases,
+            workload,
+            recompute=phases if recompute else None,
+            output=output,
+        )
+    with (output / "prefill.csv").open("w", newline="") as out:
         for stream in (out, sys.stdout):
             writer = csv.DictWriter(stream, fieldnames=rows[0])
             writer.writeheader()
             writer.writerows(rows)
 
     if figure == "7-8":
-        bandwidth.report(parent, CASES[figure], workload)
+        print(f"Input SHA256  {reference[1]}")
+        if "cascadekv" in cases:
+            print_chunk(parent / "cascadekv", workload)
+        print_bandwidth(rates)
 
 
 def main(figure):
@@ -251,6 +315,19 @@ def main(figure):
     parser.add_argument("model", choices=MODELS)
     parser.add_argument("workload", choices=COUNTS)
     parser.add_argument("case", choices=(*CASES[figure], "report"))
+    parser.set_defaults(backends=None, recompute=False)
+    if figure == "7-8":
+        parser.add_argument(
+            "--backends",
+            nargs="+",
+            choices=BASELINES,
+            help="report only the listed backends, in order",
+        )
+        parser.add_argument(
+            "--recompute",
+            action="store_true",
+            help="recompute report bandwidth from raw traces without changing the case files",
+        )
     parser.add_argument(
         "--allow-raw-nvme",
         action="store_true",
@@ -261,6 +338,10 @@ def main(figure):
     )
     args = parser.parse_args()
     model, workload, case = args.model, args.workload, args.case
+    if case != "report" and (args.backends or args.recompute):
+        parser.error("--backends and --recompute require report")
+    if args.backends and len(set(args.backends)) != len(args.backends):
+        parser.error("list each backend only once")
     required = ["OUT"]
     if case != "report":
         required.append("MODEL_ROOT")
@@ -274,7 +355,14 @@ def main(figure):
     out = Path(os.environ["OUT"]).resolve()
     parent = out / figure / model / workload
     if case == "report":
-        report(parent, figure, model, workload)
+        report(
+            parent,
+            figure,
+            model,
+            workload,
+            backends=args.backends,
+            recompute=args.recompute,
+        )
         return
     if not args.dry_run and (case in NATIVE_CASES) != args.allow_raw_nvme:
         parser.error(
@@ -335,8 +423,13 @@ def main(figure):
     )
     if figure == "7-8":
         tpot = phase_tpot(rows, workload, summary["tpot_ms"])
-        for data in bandwidth.measure(root, case, workload, tpot_ms=tpot):
-            print(json.dumps(data))
+        rates = bandwidth.measure(root, case, workload, tpot_ms=tpot)
+        print(f"Input SHA256  {summary['inputs']}")
+        if case == "cascadekv":
+            print_chunk(root, workload)
+        print_bandwidth(rates)
+    elif case == "full":
+        print_chunk(root, workload)
     print(
         f"{case}  {summary['requests']} requests  prefill {summary['prefill_ms']:.4f} ms  "
         f"TTFT {summary['ttft_ms']:.4f} ms  TPOT {summary['tpot_ms']:.4f} ms/token"
