@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include "ckv/profile.h"
+#include "ckv/pool.h"
 #include "ckv/flight.h"
 #include <unistd.h>
 #include <sys/stat.h>
@@ -66,7 +66,7 @@ struct Pool {
   std::string stage_name;
   Fd stage;
   bool fresh = false, created_stage = false;
-  Pool(Profile&, const std::string& name, bool owner);
+  Pool(Profile&, const std::string& name, bool owner, PoolMode mode = PoolMode::Live);
   ~Pool();
 };
 }  // namespace ckv::file

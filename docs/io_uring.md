@@ -240,6 +240,9 @@ stable, including the prefill token limit for MLA. See the
 
 ### Move a KV cache pool
 
+To copy cached prefixes between io_uring and SPDK, follow the
+[offline pool migration guide](pool.md).
+
 You can move a KV cache pool to another directory, filesystem or host
 and reuse cached prefixes without recomputing them.
 

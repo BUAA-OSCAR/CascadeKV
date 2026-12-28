@@ -50,7 +50,7 @@ std::string file::validate_probe(const Profile& cfg, int fd) {
   return json_object_to_json_string_ext(record.get(), JSON_C_TO_STRING_PRETTY);
 }
 
-void Profile::load_storage(Config cfg, const char*) {
+void Profile::load_storage(Config cfg, const char* path) {
   if (std::string_view(cfg.text("backend")) != "io_uring")
     throw std::invalid_argument("expected io_uring backend");
   storage_path = cfg.text("storage_path");
@@ -61,6 +61,7 @@ void Profile::load_storage(Config cfg, const char*) {
   if (block_bytes * ranks > (1ull << 30) ||
       extent_count() > UINT64_MAX / disk_bytes())
     throw std::invalid_argument("invalid io_uring geometry");
+  if (!path) return;  // Offline pool access needs no performance measurements.
   if (cfg.has("auto_calibrate")) auto_calibrate = cfg.flag("auto_calibrate");
   // An explicit offline profile can retune an existing pool without rewriting it.
   try {

@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+// Only linked into the offline test helper. Never probe PCI or open a device.
+#include "offline.h"
+#include <spdk/env.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <sched.h>
+#include <cstdlib>
+#include <system_error>
+#include "blob.h"
+
+namespace ckv {
+namespace {
+struct FileMedia final : OfflineMedia {
+  int fd = -1;
+  bool started = false;
+  void init(const Profile& cfg) {
+    const char* file = std::getenv("CKV_TEST_IMAGE");
+    if (!file) throw std::runtime_error("CKV_TEST_IMAGE required");
+    auto flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW;
+    if (cfg.create_blobstore) flags |= O_CREAT | O_EXCL;
+    fd = open(file, flags, 0600);
+    struct stat st{};
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) ||
+        st.st_nlink != 1 || st.st_uid != geteuid() || flock(fd, LOCK_EX | LOCK_NB))
+      throw std::runtime_error("bad test image");
+    off_t bytes = BlobPool::size(cfg);
+    if (cfg.create_blobstore ? ftruncate(fd, bytes) : st.st_size != bytes)
+      throw std::runtime_error("wrong test image size");
+    spdk_env_opts opts{};
+    opts.opts_size = sizeof(opts);
+    spdk_env_opts_init(&opts);
+    opts.name = "ckv-pool-test";
+    opts.no_huge = opts.no_pci = true;
+    opts.mem_size = 128;
+    auto core = "0@" + std::to_string(sched_getcpu());
+    opts.core_mask = nullptr;
+    opts.lcore_map = core.c_str();
+    if (spdk_env_init(&opts)) throw std::runtime_error("SPDK test init failed");
+    started = true;
+  }
+  void transfer(bool write, uint64_t off, void* p, size_t n) override {
+    if (write && n > (4u << 20) && std::getenv("CKV_TEST_IO_ERROR"))
+      throw std::runtime_error("injected transfer failure");
+    auto done = write ? pwrite(fd, p, n, off) : pread(fd, p, n, off);
+    if (done != ssize_t(n)) throw std::runtime_error("short test image transfer");
+  }
+  ~FileMedia() override {
+    if (started) spdk_env_fini();
+    if (fd >= 0) close(fd);
+  }
+};
+}  // namespace
+std::unique_ptr<OfflineMedia> open_media(const Profile& cfg) {
+  auto disk = std::make_unique<FileMedia>();
+  disk->init(cfg);
+  return disk;
+}
+}  // namespace ckv

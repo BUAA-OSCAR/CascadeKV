@@ -92,8 +92,9 @@ void validate_direct(int fd, const std::string& path) {
 }
 }  // namespace
 
-Pool::Pool(Profile& cfg, const std::string& name, bool owner)
-    : root(directory(cfg.storage_path, owner), cfg.storage_path),
+Pool::Pool(Profile& cfg, const std::string& name, bool owner, PoolMode mode)
+    : root(directory(cfg.storage_path, owner && mode != PoolMode::Inspect),
+           cfg.storage_path),
       access(root, cfg) {
   if (name.empty() || name.size() > 128 || name.find('/') != std::string::npos)
     throw std::invalid_argument("bad pool name");
@@ -101,6 +102,10 @@ Pool::Pool(Profile& cfg, const std::string& name, bool owner)
   if (owner) {
     check(flock(root, LOCK_EX | LOCK_NB), "pool already open");
     fresh = std::filesystem::is_empty(cfg.storage_path);
+    if (fresh && mode == PoolMode::Inspect)
+      throw std::runtime_error("empty source directory");
+    if (!fresh && mode == PoolMode::Create)
+      throw std::runtime_error("refusing to replace an existing pool");
     if (!fresh) access.read_layout(root, cfg, true);
     // Pools cache separate calibrations for different sessions.
     if (!cfg.calibration_input.empty()) {
@@ -140,7 +145,8 @@ Pool::Pool(Profile& cfg, const std::string& name, bool owner)
     const auto bytes = blocks * stride;
     char file[64];
     snprintf(file, sizeof(file), "blob_%06lu.dat", i);
-    auto flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_DIRECT;
+    auto flags = (mode == PoolMode::Inspect ? O_RDONLY : O_RDWR) |
+                 O_CLOEXEC | O_NOFOLLOW | O_DIRECT;
     if (fresh) flags |= O_CREAT | O_EXCL;
     files.emplace_back(openat(data, file, flags, 0600), file);
     if (fresh) allocate(files.back(), bytes);
@@ -152,6 +158,8 @@ Pool::Pool(Profile& cfg, const std::string& name, bool owner)
   if (fresh) check(fsync(data), "sync blob directory");
   if (!calibration.empty())
     publish_calibration(root, calibration_name(cfg), calibration);
+  // Offline tools retain the exclusive locks and do not need worker staging.
+  if (mode != PoolMode::Live) return;
   // Probe DIO on hosts with older statx headers. Metadata and workers
   // use the same 4 KiB address and offset alignment.
   if (owner) {

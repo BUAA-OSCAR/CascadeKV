@@ -205,6 +205,9 @@ build/spdk-tests/spdk_portable_gpu_test
 
 ## Recovery and KV layouts
 
+To copy cached prefixes between io_uring and SPDK, follow the
+[offline pool migration guide](pool.md).
+
 ### What survives a restart?
 
 SPDK keeps the [prefix index](configuration.md#save-the-prefix-index)

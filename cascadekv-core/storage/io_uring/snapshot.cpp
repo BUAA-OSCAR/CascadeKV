@@ -34,7 +34,7 @@ uint32_t seal(Header h) {
   return checksum(&h, sizeof(h));
 }
 
-struct FileDevice final : SnapshotDevice {
+struct FileDevice final : PoolDevice {
   file::Pool pool;
   const Profile profile;
   const int core;
@@ -45,8 +45,9 @@ struct FileDevice final : SnapshotDevice {
   // Published extents are immutable. A changed version identifies a new
   // write, even if the physical slot has been reused.
   std::vector<uint64_t> durable;
-  FileDevice(Profile& cfg, const std::string& name)
-      : pool(cfg, name, true),
+  FileDevice(Profile& cfg, const std::string& name,
+             PoolMode mode = PoolMode::Live)
+      : pool(cfg, name, true, mode),
         profile(cfg),
         core(cfg.snapshot_core),
         stride(cfg.disk_bytes()),
@@ -61,7 +62,8 @@ struct FileDevice final : SnapshotDevice {
     check(meta, "open metadata");
     pool.access.directory(meta);
     for (auto path : {"snapshot_A.dat", "snapshot_B.dat"}) {
-      int flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW;
+      int flags = (mode == PoolMode::Inspect ? O_RDONLY : O_RDWR) |
+                  O_CLOEXEC | O_NOFOLLOW;
       if (pool.fresh) flags |= O_CREAT | O_EXCL;
       copies.emplace_back(openat(meta, path, flags, 0600), path);
       auto fd = copies.back().fd;
@@ -82,6 +84,17 @@ struct FileDevice final : SnapshotDevice {
       check(fsync(meta), "sync metadata directory");
       check(fsync(pool.root), "sync pool directory");
     }
+  }
+  void block(bool write, uint64_t id, size_t pos, void* data, size_t n) override {
+    if (!id || id > count || pos >= stride || !n || n > stride - pos)
+      throw std::out_of_range("outside file extent");
+    auto a = file::locate(id, stride);
+    int fd = pool.files.at(a.file);
+    auto off = a.offset + pos;
+    auto done = write ? TEMP_FAILURE_RETRY(pwrite(fd, data, n, off))
+                      : TEMP_FAILURE_RETRY(pread(fd, data, n, off));
+    if (done < 0) check(-1, "offline direct I/O");
+    if (size_t(done) != n) throw std::runtime_error("short offline direct I/O");
   }
   void release_split(uint64_t ref) override {
     // No new lease can start until the metadata owner returns. Punching
@@ -166,7 +179,20 @@ Snapshot::Snapshot(SnapshotDevice& d, uint32_t n, std::string id)
     throw std::invalid_argument("invalid snapshot geometry");
 }
 
-std::vector<IndexRow> Snapshot::load() {
+std::unique_ptr<PoolDevice> open_pool_device(Profile& cfg, PoolMode mode) {
+  return std::make_unique<FileDevice>(cfg, "offline", mode);
+}
+
+bool pristine(SnapshotDevice& device) {
+  Header a{}, b{}, empty{}, virgin{};
+  virgin.signature = magic;
+  virgin.header_crc = seal(virgin);
+  device.transfer(false, 0, &a, sizeof(a));
+  device.transfer(false, Snapshot::page, &b, sizeof(b));
+  return !std::memcmp(&a, &virgin, sizeof(a)) && !std::memcmp(&b, &empty, sizeof(b));
+}
+
+std::vector<IndexRow> Snapshot::load(std::string* inspect_prefix) {
   broken = true;
   generation = 0;
   std::vector<IndexRow> best;
@@ -183,7 +209,7 @@ std::vector<IndexRow> Snapshot::load() {
           h.header_crc != seal(h))
         continue;
       if (h.identity_len > sizeof(h.identity) ||
-          std::string_view(h.identity, h.identity_len) != identity)
+          !matches({h.identity, h.identity_len}, inspect_prefix))
         throw std::runtime_error(
             "mismatched model or io_uring storage geometry");
       if (h.count > capacity) continue;
@@ -227,7 +253,7 @@ std::vector<IndexRow> Snapshot::load() {
             [](auto& a, auto& b) { return a.version < b.version; });
   // Before rebuilding the free list, supersede all stale references in the
   // other file. Until this succeeds no incoming worker may reuse any extent.
-  save(best);
+  if (!inspect_prefix) save(best);
 
   return best;
 }

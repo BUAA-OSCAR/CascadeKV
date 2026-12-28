@@ -9,6 +9,7 @@
 #include "claims.h"
 #include "ckv/snapshot.h"
 #include "blob.h"
+#include "offline.h"
 #include "../calibration.h"
 #include <sys/mman.h>
 #include <linux/mman.h>
@@ -166,7 +167,8 @@ struct ckv_io final : ckv::BlobDisk {
     if (i >= 0) self.drives[i].ctrl = ctrl;
   }
   void init(const ckv::Profile& profile, int worker, const char* pool,
-            const ckv::calibration::Options* offline = nullptr) {
+            const ckv::calibration::Options* offline = nullptr,
+            bool media_only = false) {
     cfg = profile;
     const bool metadata = worker < 0;
     std::optional<ckv::calibration::Plan> plan;
@@ -216,7 +218,7 @@ struct ckv_io final : ckv::BlobDisk {
     if (spdk_nvme_probe(nullptr, this, probe, attach, nullptr))
       throw std::runtime_error("NVMe probe failed");
     write_bytes = cfg.write_bytes();
-    if (!offline && write_bytes) write_base = map_zone(writes, write_bytes);
+    if (!media_only && !offline && write_bytes) write_base = map_zone(writes, write_bytes);
     auto needed = ckv::BlobPool::size(cfg);
     for (auto& d : drives) {
       if (!d.ctrl || !(d.ns = spdk_nvme_ctrlr_get_ns(d.ctrl, 1)) ||
@@ -251,6 +253,8 @@ struct ckv_io final : ckv::BlobDisk {
       if (!d.read || !d.write)
         throw std::runtime_error("cannot allocate NVMe queues");
     }
+    // The offline tool supplies its own BlobDisk to isolate metadata writes.
+    if (media_only) return;
     addresses = reinterpret_cast<ckv::BlobAddress*>(
         map_zone(address_zone, cfg.extent_count() * sizeof(*addresses) + sizeof(uint64_t)));
     if (spdk_process_is_primary()) {
@@ -516,12 +520,7 @@ class NvmeSnapshot final : public SnapshotDevice {
     return io.addresses[ref - 1].id;
   }
   uint64_t runtime_id(uint64_t id) const override {
-    auto end = io.addresses + io.cfg.extent_count();
-    auto it = std::lower_bound(io.addresses, end, id,
-                               [](auto& a, uint64_t x) { return a.id < x; });
-    if (it == end || it->id != id)
-      throw std::runtime_error("unknown KVCache blob");
-    return it - io.addresses + 1;
+    return blob_ref(io.addresses, io.cfg.extent_count(), id);
   }
   void transfer(bool write, uint64_t offset, void* data,
                 size_t bytes) override {
@@ -529,6 +528,33 @@ class NvmeSnapshot final : public SnapshotDevice {
   }
 };
 }  // namespace
+std::unique_ptr<OfflineMedia> open_media(const Profile& cfg) {
+  struct NvmeMedia final : OfflineMedia {
+    ckv_io io;
+    explicit NvmeMedia(const Profile& cfg) {
+      auto name = "shared-transfer-" + std::to_string(getpid());
+      io.init(cfg, -1, name.c_str(), nullptr, true);
+    }
+    void transfer(bool write, uint64_t off, void* data, size_t n) override {
+      if (io.failed) throw std::runtime_error("offline qpair failed");
+      io.submit(write, off, data, n, this);
+      ckv_result r{};
+      int done;
+      do {
+        done = io.poll(&r, 1);
+      } while (!done);
+      if (done < 0) {
+        io.failed = true;
+        io.release_qpairs();
+        io.active.clear();
+      }
+      if (done != 1 || r.status || r.completed_bytes != n)
+        throw std::runtime_error("offline NVMe transfer failed");
+    }
+  };
+  return std::make_unique<NvmeMedia>(cfg);
+}
+
 std::unique_ptr<SnapshotDevice> open_snapshot_device(Profile& cfg,
                                                      const std::string& pool) {
   return std::make_unique<NvmeSnapshot>(cfg, pool);

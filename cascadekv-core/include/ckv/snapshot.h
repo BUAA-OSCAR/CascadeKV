@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "ckv/profile.h"
 
@@ -48,10 +49,20 @@ class Snapshot {
            alignment;
   }
   Snapshot(SnapshotDevice& device, uint32_t capacity, std::string identity);
-  std::vector<IndexRow> load();
+  // For offline inspection, construct with just storage_identity(). Extract
+  // the opaque model prefix and never repair, publish or initialize a bank.
+  std::vector<IndexRow> load(std::string* inspect_prefix = nullptr);
   void save(const std::vector<IndexRow>& rows);
 
  private:
+  bool matches(std::string_view saved, std::string* prefix) const {
+    if (!prefix) return saved == identity;
+    if (saved.size() <= identity.size()) return false;
+    auto n = saved.size() - identity.size();
+    if (saved.substr(n) != identity) return false;
+    if (prefix->empty()) prefix->assign(saved.data(), n);
+    return saved.substr(0, n) == *prefix;
+  }
   SnapshotDevice& device;
   uint32_t capacity;
   size_t padded(size_t rows) const {

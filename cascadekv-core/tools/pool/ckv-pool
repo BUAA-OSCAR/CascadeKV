@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Inspect, initialize, copy or verify stopped CascadeKV pools."""
+import argparse
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--peer-dir", type=Path,
+                        help="directory containing the other backend's helper")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("info", "create"):
+        cmd = commands.add_parser(name)
+        cmd.add_argument("--config", type=Path, required=True)
+        if name == "create":
+            cmd.add_argument("--create-blobstore", action="store_true",
+                             help="DANGER: initialize the configured raw SPDK range")
+    for name in ("copy", "verify"):
+        cmd = commands.add_parser(name)
+        cmd.add_argument("--src", type=Path, required=True)
+        cmd.add_argument("--dst", type=Path, required=True)
+        if name == "copy":
+            cmd.add_argument("--dry-run", action="store_true",
+                             help="check source index and target profile without opening target")
+    args = parser.parse_args()
+    dirs = [Path(__file__).resolve().parent]
+    if args.peer_dir:
+        dirs.append(args.peer_dir.resolve())
+
+    def helper(path):
+        cfg = json.loads(path.read_text())
+        if not isinstance(cfg, dict):
+            parser.error("expected a service profile object")
+        backend = cfg.get("backend", "spdk")
+        if backend not in ("io_uring", "spdk"):
+            parser.error("expected an io_uring or spdk service profile")
+        for folder in dirs:
+            exe = folder / ("ckv-pool-" + backend)
+            if exe.is_file() and os.access(exe, os.X_OK):
+                return backend, exe
+        parser.error(f"missing ckv-pool-{backend}, specify --peer-dir before the command")
+
+    if args.command in ("info", "create"):
+        backend, exe = helper(args.config)
+        op = args.command
+        if op == "create" and backend == "spdk":
+            if not args.create_blobstore:
+                parser.error("raw creation requires --create-blobstore and a dedicated range")
+            op = "create-blobstore"
+        elif op == "create" and args.create_blobstore:
+            parser.error("--create-blobstore requires an SPDK profile")
+        return subprocess.call([exe, op, args.config])
+
+    src_backend, src = helper(args.src)
+    dst_backend, dst = helper(args.dst)
+    if args.src.resolve() == args.dst.resolve():
+        parser.error("source and destination must be separate pools")
+    if src_backend == dst_backend == "io_uring":
+        def root(profile):
+            return Path(json.loads(profile.read_text())["storage_path"]).resolve()
+        a, b = root(args.src), root(args.dst)
+        if a == b or a in b.parents or b in a.parents:
+            parser.error("source and destination directories must be disjoint")
+    plan = getattr(args, "dry_run", False)
+    # Anonymous memory and the control sockets disappear with their owners.
+    # Close the parent's peer sockets before waiting, including on exec errors.
+    with ExitStack() as processes, ExitStack() as fds:
+        shared = os.memfd_create("ckv-pool")
+        fds.callback(os.close, shared)
+        os.ftruncate(shared, 8 << 20)
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        fds.enter_context(a)
+        fds.enter_context(b)
+
+        def start(exe, op, path, sock):
+            fd = sock.fileno()
+            return processes.enter_context(subprocess.Popen(
+                [exe, op, path, str(fd), str(shared)], pass_fds=(fd, shared)))
+
+        sender = start(src, "describe" if plan else "send", args.src, a)
+        receiver = start(dst, "plan" if plan else args.command, args.dst, b)
+        fds.close()
+        results = sender.wait(), receiver.wait()
+        return int(any(results))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        sys.exit(f"ckv-pool: {error}")

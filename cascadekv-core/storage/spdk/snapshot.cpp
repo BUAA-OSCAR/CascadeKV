@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "ckv/snapshot.h"
+#include "ckv/pool.h"
 #include "snapshot_format.h"
 #include <cstring>
 #include <stdexcept>
@@ -15,15 +15,21 @@ Snapshot::Snapshot(SnapshotDevice& d, uint32_t n, std::string id)
     throw std::invalid_argument("invalid snapshot geometry or identity");
 }
 
-std::vector<IndexRow> Snapshot::load() {
+bool pristine(SnapshotDevice& device) {
+  Header heads[2]{}, empty[2]{};
+  device.transfer(false, 0, heads, sizeof(heads));
+  return !std::memcmp(heads, empty, sizeof(heads));
+}
+
+std::vector<IndexRow> Snapshot::load(std::string* inspect_prefix) {
   broken = true;
   Header heads[2]{};
   device.transfer(false, 0, heads, sizeof(heads));
   const Header* best = nullptr;
   for (const auto& h : heads) {
     if (!valid(h)) continue;
-    if (h.identity_len != identity.size() ||
-        std::memcmp(h.identity, identity.data(), identity.size()))
+    if (h.identity_len > sizeof(h.identity) ||
+        !matches({h.identity, h.identity_len}, inspect_prefix))
       throw std::runtime_error("incompatible SPDK snapshot pool");
     if (!best || h.generation > best->generation) best = &h;
   }
@@ -35,7 +41,7 @@ std::vector<IndexRow> Snapshot::load() {
             "invalid SPDK snapshot headers, expected a fresh zeroed range");
     generation = 0;
     broken = false;
-    save({});
+    if (!inspect_prefix) save({});
     return {};
   }
   auto h = *best;
@@ -75,6 +81,7 @@ std::vector<IndexRow> Snapshot::load() {
   }
   std::sort(rows.begin(), rows.end(),
             [](const auto& a, const auto& b) { return a.version < b.version; });
+  if (inspect_prefix) return rows;
   // Repair a torn mirror from the last valid header.
   const int active = best - heads;
   for (int i : {1 - active, active}) {

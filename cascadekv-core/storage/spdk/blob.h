@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "ckv/profile.h"
+#include <algorithm>
 #include <memory>
 #include <stdexcept>
 #include <cstring>
@@ -13,6 +14,14 @@ struct BlobAddress {
   uint64_t id;
   uint64_t logical;
 };
+
+inline uint64_t blob_ref(const BlobAddress* map, size_t count, uint64_t id) {
+  auto end = map + count;
+  auto it = std::lower_bound(map, end, id,
+                             [](auto& a, uint64_t x) { return a.id < x; });
+  if (it == end || it->id != id) throw std::runtime_error("unknown KVCache blob");
+  return it - map + 1;
+}
 
 // Check only the first 4 KiB of the configured range. SPDK validates the
 // type and CRC on load. A failed load must never fall back to creation.
