@@ -1,4 +1,10 @@
-# Benchmark KVCache systems with vLLM
+# Benchmark KVCache systems
+
+For the online S3 comparison of CascadeKV, LMCache LocalDisk and SGLang
+HiCache FastFile, see [Long Doc QA](long_doc_qa/README.md). Its dedicated
+runner launches a local HTTP server and measures SSD reads during queries.
+
+## Offline vLLM workloads
 
 Choose a workload and a system. Use the same model template and GPU
 placement for each run. CascadeKV can use either a mounted SSD or raw
