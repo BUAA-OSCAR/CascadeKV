@@ -7,6 +7,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <system_error>
+#include <algorithm>
 #include <array>
 namespace ckv {
 
@@ -226,17 +227,21 @@ void Metadata::buffer_done(const std::vector<Ticket>& tickets) {
   notify(Release, tickets);
 }
 void Metadata::notify(char op, const std::vector<Ticket>& tickets) {
-  if (tickets.empty()) return;
-  // Concurrent senders publish whole packets. No receive or RPC mutex.
-  size_t bytes = tickets.size() * sizeof(Ticket);
-  iovec data[] = {{&op, 1}, {const_cast<Ticket*>(tickets.data()), bytes}};
-  msghdr msg{};
-  msg.msg_iov = data;
-  msg.msg_iovlen = 2;
-  if (tickets.size() > max_keys ||
-      TEMP_FAILURE_RETRY(sendmsg(completions_, &msg, MSG_NOSIGNAL)) !=
-          ssize_t(1 + bytes))
-    throw std::runtime_error("cannot send read completions");
+  // A scheduler step can complete several long prefixes together. Bound
+  // each SOCK_SEQPACKET message, not the total number of completions.
+  for (size_t i = 0; i < tickets.size(); i += max_keys) {
+    size_t bytes = std::min(max_keys, tickets.size() - i) * sizeof(Ticket);
+    iovec data[] = {{&op, 1}, {const_cast<Ticket*>(tickets.data() + i), bytes}};
+    msghdr msg{};
+    msg.msg_iov = data;
+    msg.msg_iovlen = 2;
+    auto sent = TEMP_FAILURE_RETRY(sendmsg(completions_, &msg, MSG_NOSIGNAL));
+    if (sent < 0)
+      throw std::system_error(errno, std::generic_category(),
+                              "cannot send read completions");
+    if (sent != ssize_t(1 + bytes))
+      throw std::runtime_error("short read completion packet");
+  }
 }
 void Metadata::flush() {
   // Multiple senders, but only a flush can consume a reply.

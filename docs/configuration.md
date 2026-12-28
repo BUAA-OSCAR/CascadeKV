@@ -142,6 +142,13 @@ dividing the remaining memory among workers.
 | 1 | 22 GiB | 1,008 MiB | 21,504 MiB |
 | 2 | 50 GiB | 1,008 MiB | 25,080 MiB |
 
+In full mode a prefix can exceed the private staging space of a worker.
+CascadeKV copies one window of blocks to the GPU, reuses the slots after
+those copies finish and reports the request ready after the last window.
+For example, a Qwen2.5-14B worker at TP=1 can restore a 32,768-token
+prefix (6 GiB) with a 1 GiB staging budget. The destination KV pages
+must still fit in GPU memory.
+
 DeepSeek MLA can share a read pool at TP=2, 4 or 8. See the
 [io_uring](io_uring.md#staging-memory) and [SPDK](spdk.md#staging-memory)
 guides for the allocation on each backend.

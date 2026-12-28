@@ -563,12 +563,15 @@ struct Worker::State {
     return shared_mla ? 0 : private_slots(ops, count);
   }
   void restore(const std::vector<Op>& reads, int reader, uint64_t sequence) {
+    // A full-path reader owns one window, even when the prefix spans many.
+    // lane_finish returns its private slots only after the GPU copies retire.
+    // Keep one request ticket and publish completion after the last window.
+    const bool windowed = !shared_mla &&
+        (!concurrency || (parts && reads.size() > slots.size() &&
+                          read_slots(reads.data(), reads.size()) > slots.size()));
     for (size_t i = 0; i < reads.size();) {
-      // Both MLA ranks use only shared read windows. Never size a read
-      // batch by the number of private write slots (zero on rank 1).
-      const size_t count = (concurrency || shared_mla)
-                               ? reads.size() - i
-                               : std::min(reads.size() - i, slots.size());
+      const size_t count = windowed ? std::min(reads.size() - i, slots.size())
+                                    : reads.size() - i;
       std::vector<Input> inputs(count);
       std::vector<int64_t> map(count * kBlock);
       auto* ops = reads.data() + i;
@@ -881,7 +884,10 @@ void Worker::submit(std::vector<Op> reads,
     if (!n || n > reads.size() - offset)
       throw std::invalid_argument("invalid request group");
     charges.push_back(s->read_slots(reads.data() + offset, n));
-    if (charges.back() > s->slots.size())
+    // Serial ablations use a cross-rank CPU barrier for the entire group.
+    if (s->parts)
+      charges.back() = std::min(charges.back(), s->slots.size());
+    else if (charges.back() > s->slots.size())
       throw std::invalid_argument("insufficient staging: request needs " +
                                   std::to_string(charges.back()) +
                                   " private blocks, rank has " +

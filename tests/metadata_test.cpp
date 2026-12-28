@@ -223,13 +223,21 @@ void exercise(const char* exe, const std::string& path, bool replicated,
   foreign.buffer_done({active});
   reject(
       [&] { foreign.flush(); });  // a foreign engine cannot release this buffer
-  r0.buffer_done({active, active});
+  // A scheduler step can release more than two packets. A distinct lease
+  // in the short tail must retire too, or the slot cannot be reused below.
+  REQUIRE(reader.lookup("tail", {"second"}, 257, 0) == 256);
+  reader.allocate("tail", {2}, 256);
+  auto extra = reader.finish_step().reads.at(0);
+  Ticket tail{extra.version, extra.lease, extra.slot};
+  std::vector<Ticket> completed(2048, active);
+  completed.push_back(tail);
+  r0.buffer_done(completed);
   r0.flush();
   // SSD eviction may detach the old generation while rank 1 still uses
   // its host slot. The replacement must use a private buffer until then.
   auto detached = write("detached").at(0);
   REQUIRE(!detached.stage && detached.version > retained.version);
-  r1.buffer_done({active});
+  r1.buffer_done({active, tail});
   r1.flush();
   Ticket replacement{detached.version, 0, detached.slot};
   w0.commit(replacement);
@@ -260,8 +268,7 @@ void portable(const char* exe, const std::string& path, bool mla) {
   std::string identity;
   std::vector<std::string> keys;
   std::vector<unsigned> writers;
-  for (auto tp : mla ? std::vector<unsigned>{1,2,1}
-                     : std::vector<unsigned>{1,2,4,8,2,1}) {
+  for (unsigned tp : {1, 2, 4, 8, 2, 1}) {
     auto socket = cfg + std::to_string(keys.size());
     {
       std::ofstream f(cfg);

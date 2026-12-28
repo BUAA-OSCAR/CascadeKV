@@ -604,6 +604,31 @@ void borrowed() {
   CHECK(!reads &&
         std::all_of(gpu.begin(), gpu.end(), [](auto v) { return v == 7; }));
 }
+// A single private slot must serve a whole prefix without early completion.
+void windowed_restore() {
+  TestPool pool(1, 1);
+  auto path = pool.root + "/window";
+  auto scheduler = pool.client(path, -1);
+  std::vector<unsigned char> gpu(3 * block, 9);
+  Worker worker({0, 1, 0, 16, 16, 1024, 48, 1, block, Stage::Full, pool.cfg,
+                 path, {uintptr_t(gpu.data())}, true, pool.socket, "test"});
+  auto save = scheduler.reserve({"a"}).at(0);
+  save.stage = 0;
+  worker.save({operation(save)}, 0);
+  worker.flush();
+  std::fill(gpu.begin(), gpu.end(), 0);
+  std::vector<Op> ops;
+  for (int i = 0; i < 3; ++i)
+    ops.push_back(operation(scheduler.acquire({"a"}).at(0), 16 * i));
+  reads = 0;
+  worker.submit(ops, {{"prefix", 3}});
+  worker.flush();
+  CHECK(reads == 6);
+  CHECK(worker.finished() == std::vector<std::string>{"prefix"});
+  CHECK(worker.finished().empty());
+  CHECK(std::all_of(gpu.begin(), gpu.end(), [](auto v) { return v == 9; }));
+}
+
 // Hold H2D completion while reusing the only SSD slot. The old data
 // must remain available in private staging until the GPU fence retires.
 void early_reuse() {
@@ -833,6 +858,7 @@ int main(int argc, char** argv) {
   protect_overlapping_snapshot(false);
   protect_overlapping_snapshot(true);
   borrowed();
+  windowed_restore();
   early_reuse();
   staged_hit(false);
   staged_hit(true);
