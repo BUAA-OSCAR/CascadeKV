@@ -17,7 +17,7 @@ struct TestPool {
   int capacity, ranks;
   TestModel model;
   pid_t child = -1;
-  TestPool(int capacity, int ranks, bool mla = false)
+  TestPool(int capacity, int ranks, bool mla = false, bool batch_dma = false)
       : capacity(capacity), ranks(ranks) {
     auto dir =
         (std::filesystem::temp_directory_path() / "ckv-test-XXXXXX").string();
@@ -31,7 +31,7 @@ struct TestPool {
         << ranks << R"(,"capacity":)" << capacity
         << R"(,"offset_mib":1,"shm_id":1,"read_priority":true,"model_config":)"
         << (mla ? model.mla(32, 448, 64) : model.gqa(16, 4 * ranks, 128))
-        << R"(})";
+        << (batch_dma ? R"(,"mla_batch_dma":true)" : "") << R"(})";
     child = fork();
     if (!child) {
       execl(executable, executable, cfg.c_str(), socket.c_str(), nullptr);

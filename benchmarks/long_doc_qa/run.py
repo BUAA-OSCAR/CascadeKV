@@ -177,8 +177,6 @@ def plan(a, out, b, baseline, port):
                     cores=[a.cores[0]],
                     snapshot_core=a.cores[1],
                 )
-                if m == "deepseek":
-                    io["mla_batch_dma"] = True
                 files["io.json"] = io
                 meta = [
                     str(a.ckv_prefix / "bin/ckv-meta"),

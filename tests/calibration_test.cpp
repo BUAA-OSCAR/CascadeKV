@@ -91,7 +91,13 @@ void lifecycle() {
   check(small.storage_identity() == unbounded.storage_identity());
   check(small.identity() != unbounded.identity());
   check(small.staging.writes == 32 && small.staging.private_bytes == 256 * MiB);
-  check(budget(true).staging.mla_slots == 128);
+  auto scatter = budget(true);
+  check(scatter.staging.mla_slots == 128);
+  check(!scatter.mla_batch_dma && scatter.mla_restore_high_priority);
+  auto batch = budget(true, R"(,"mla_batch_dma":true)");
+  check(batch.mla_batch_dma && batch.mla_restore_high_priority);
+  check(batch.storage_identity() == scatter.storage_identity());
+  check(batch.identity() != scatter.identity());
   for (auto bytes : std::array<uint64_t, 3>{8 * MiB, 7776 * 1024, 24 * MiB}) {
     for (bool mla : {false, true}) {
       auto p = budget(mla, R"(,"staging_gib":1)", bytes);
