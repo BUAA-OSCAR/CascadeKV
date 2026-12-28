@@ -34,18 +34,12 @@ struct BlockState {
 };
 struct Job {
   BlockState* block;
-  Profile profile{};
-  FenceTiming fence{};
   Lane* lane = nullptr;
   Request* request = nullptr;
   int slot = -1;
   bool leased = false;
   Row io{};
   uint64_t block_id, buffer_ref, buffer_offset, bytes, block_offset, rid;
-  Result result{};
-  // Admission is held through GPU retirement, even when reads finish out of
-  // order.
-  uint64_t credit = 0;
   int64_t priority = 0;
   Job* next = nullptr;
 };
@@ -85,7 +79,6 @@ struct Fifo {
 // launches and scratch-buffer reuse are ordered on the same device stream.
 struct Flight {
   device::Event event = nullptr;
-  device::Event marks[3 * kBatch]{};
   Job* jobs[kBatch];
   int count, status;
 };
@@ -129,28 +122,18 @@ struct Queue {
 
   // Only the waiter holds a reference to an issued slot during synchronization.
   // Do not hold the queue mutex over device calls.
-  void Finish(Flight& slot, int index, device::Stream stream) {
-    const auto wait_start = Now();
+  void Finish(Flight& slot, device::Stream stream) {
     int rc = slot.status;
     if (!rc) {
       rc = device::wait(slot.event);
       if (rc) device::drain(stream);
     }
     const auto completed = Now();
-    if (!rc && transfer.trace) {
-      for (int i = 0; i < slot.count; ++i) {
-        Job* job = slot.jobs[i];
-        if (job->result.copies)
-          device::measure(slot.marks + 3 * i, job->profile.dma_ns,
-                          job->profile.scatter_ns);
-      }
-    }
     // Signal only the owning request. Each in-flight slot has a single waiter.
     for (int i = 0; i < slot.count; ++i) {
       Job* job = slot.jobs[i];
-      job->result.completed = completed;
-      job->result.status = rc;
-      job->fence = {wait_start, index};
+      job->io.gpu.completed = completed;
+      job->io.gpu.status = rc;
       FinishNative(job);
     }
   }
@@ -158,8 +141,6 @@ struct Queue {
   static void Exit(Pipeline& p) {
     for (auto& slot : p.slots) {
       if (slot.event) device::destroy_event(slot.event);
-      for (auto mark : slot.marks)
-        if (mark) device::destroy_event(mark);
     }
   }
 
@@ -172,7 +153,7 @@ struct Queue {
       if (p.retired == p.issued) break;
       auto& slot = p.slots[p.retired % depth];
       lock.unlock();
-      Finish(slot, index, stream);
+      Finish(slot, stream);
       lock.lock();
       ++p.retired;
       p.space.notify_one();
@@ -185,15 +166,9 @@ struct Queue {
     int init = device::select(device);
     for (int i = 0; !init && i < depth; ++i)
       init = device::create_event(&p.slots[i].event);
-    if (transfer.trace) {
-      for (int i = 0; !init && i < depth; ++i)
-        for (int k = 0; !init && k < 3 * batch; ++k)
-          init = device::create_timer(&p.slots[i].marks[k]);
-    }
     for (;;) {
       device::Block blocks[kBatch];
       int n = 0;
-      int64_t dequeued;
       auto& slot = p.slots[p.issued % depth];
       auto& jobs = slot.jobs;
       {
@@ -207,23 +182,15 @@ struct Queue {
           blocks[n] = jobs[n]->block->input;
           ++n;
         }
-        dequeued = Now();
       }
 
       TransferRange ranges[kBatch];
       for (int i = 0; i < n; ++i)
         ranges[i] = {jobs[i]->block_offset, jobs[i]->bytes};
-#ifndef CKV_ASCEND
-      for (int i = 0; i < n; ++i)
-        blocks[i].writer_tp = uint32_t(jobs[i]->block_id >> 32);
-#endif
       const auto start = Now();
-      int rc = init ? init
-                    : transfer.submit(blocks, ranges, n, stream, scratch,
-                                      transfer.trace ? slot.marks : nullptr);
-      const auto submitted = Now();
+      int rc =
+          init ? init : transfer.submit(blocks, ranges, n, stream, scratch);
       if (!rc) rc = device::record(slot.event, stream);
-      const auto recorded = Now();
       if (rc && !init) {
         // A partial launch without a fence must drain before publishing it.
         int drain = device::drain(stream);
@@ -231,15 +198,9 @@ struct Queue {
       }
       slot.status = rc;
       slot.count = n;
-      for (int i = 0; i < n; ++i) {
-        auto& r = jobs[i]->result;
-        r = {r.id,      rc,       static_cast<int64_t>(blocks[i].copies),
-             r.queued,  dequeued, start,
-             submitted, recorded, 0,
-             n,         i};
-      }
+      for (int i = 0; i < n; ++i) jobs[i]->io.gpu.start = start;
       if (depth == 1) {
-        Finish(slot, index, stream);
+        Finish(slot, stream);
       } else {
         Lock lock(mu);
         ++p.issued;
@@ -259,7 +220,6 @@ struct Request {
   Queue* queue;
   int remaining;
   bool ablation;
-  int64_t notified;
   std::condition_variable done;
   std::vector<Job*> jobs;
   std::vector<Job> pieces;
@@ -269,7 +229,6 @@ struct Request {
 
 struct Lane {
   ckv_io_t* client;
-  int64_t foreign = 0, last_poll = 0;
   std::mutex mu;
   std::condition_variable wake;
   bool interrupt = false;
@@ -284,11 +243,8 @@ struct Lane {
   Job* first = nullptr;
   Job* last = nullptr;
 
-  // Keep the byte limit through GPU retirement, independently of SSD QD.
-  uint64_t budget = 0;
   size_t mla_waiters = 0;
   unsigned read_qd;
-  uint64_t used = 0;
 
   bool serial_reads = false;
   // CC keeps one eligible block per request. Other requests may issue
@@ -304,42 +260,27 @@ struct Lane {
   bool Blocked() const {
     if (!first) return false;
     if (!first->priority || !first->block_id) return false;
-    return outstanding.size() - mla_waiters >= read_qd ||
-           (budget && used && first->bytes > budget - std::min(used, budget));
+    return outstanding.size() - mla_waiters >= read_qd;
   }
 
   void Complete(Job* j, int status) {
-    if (j->credit) {
-      used -= j->credit;
-      j->credit = 0;
-      if (first) wake.notify_one();
-    }
     // Caller holds mu. Never touch j after notifying its waiter outside mu.
-    j->result.status = status;
+    j->io.gpu.status = status;
     if (--j->request->remaining == 0) {
-      j->request->notified = Now();
       j->request->done.notify_one();
     }
   }
 };
 
-void set_read_budget(Lane* lane, uint64_t bytes) {
-  lane->budget = bytes;
-}
-
 void FinishNative(Job* j) {
   Lock guard(j->lane->mu);
-  j->lane->Complete(j, j->result.status);
+  j->lane->Complete(j, j->io.gpu.status);
 }
 
 extern "C" Lane* cascadekv_lane_create(ckv_io_t* client, const Region* slots,
                                        int count, unsigned read_qd) {
-#ifdef CKV_URING
   // A read-only MLA consumer borrows every host buffer from its peer.
   if (count < 0 || (count && !slots)) return nullptr;
-#else
-  if (!slots || count < 1) return nullptr;
-#endif
   if (!client || !read_qd || read_qd > CKV_MAX_INFLIGHT)
     return nullptr;
   try {
@@ -410,7 +351,7 @@ static Request* Begin(int parts, Lane* l, Queue* q, const Input* items, int n,
     if (d.window.host) ++borrowed;
     if (parts > 1) {
       auto piece = d.chunk_bytes ? d.chunk_bytes : d.bytes / parts;
-      if (d.tokens != 256 || !piece || (piece | d.bytes) % 4096 ||
+      if (d.tokens != kBlock || !piece || (piece | d.bytes) % 4096 ||
           d.bytes != d.tokens * q->transfer.token_bytes() ||
           (d.bytes - 1) / piece + 1 != uint64_t(parts))
         return nullptr;
@@ -458,8 +399,9 @@ static Request* Begin(int parts, Lane* l, Queue* q, const Input* items, int n,
       head = &l->jobs[idx];
     }
     const auto& s = d.window.host ? d.window : l->regions[idx];
-    block.input = block.map.prepare(reinterpret_cast<void*>(s.host),
-                                    map + d.start, d.tokens, d.skip);
+    block.input =
+        block.map.prepare(reinterpret_cast<void*>(s.host), map + d.start,
+                          d.tokens, d.skip, d.block_id);
     auto bytes = parts > 1 && d.chunk_bytes ? d.chunk_bytes : d.bytes / parts;
     for (int part = 0; part < parts; ++part) {
       Job* j = !part ? head : &req->pieces[i * (parts - 1) + part - 1];
@@ -470,11 +412,7 @@ static Request* Begin(int parts, Lane* l, Queue* q, const Input* items, int n,
       j->request = req;
       j->priority = priority;
       j->next = nullptr;
-      j->result = {};
       j->io = {};
-      j->fence = {};
-      j->profile = {};
-      j->profile.foreign_count = l->foreign;
       j->io.queued = Now();
       auto offset = bytes * part;
       j->block_id = d.block_id;
@@ -519,23 +457,6 @@ extern "C" void cascadekv_lane_abort(Lane* l) {
   l->mla_waiters = 0;
 }
 
-// Resolve alignment and cached prefix once, before leasing slots.
-extern "C" Request* cascadekv_lane_split(int parts, Lane* l, Queue* q,
-                                         Input* items, int n,
-                                         const int64_t* map, int64_t len,
-                                         uint64_t unit, uint64_t capacity,
-                                         uint64_t cached) {
-  if (!l || !q || !items || !unit || !capacity || n < 1) return nullptr;
-  for (int i = 0; i < n; ++i) {
-    auto& d = items[i];
-    if (!d.bytes || d.bytes > capacity) return nullptr;
-    const auto pad = (unit - d.bytes % unit) % unit;
-    d.bytes += std::min(capacity - d.bytes, pad);
-    d.skip = cached > d.start ? std::min(d.tokens, cached - d.start) : 0;
-  }
-  return Begin(parts, l, q, items, n, map, len);
-}
-
 extern "C" int cascadekv_lane_peak_reads(Lane* l) {
   Lock guard(l->mu);
   return l->peak;
@@ -546,7 +467,7 @@ extern "C" int cascadekv_lane_peak_reads(Lane* l) {
 static int WaitForCPU(Lock& guard, Request* r) {
   r->done.wait(guard, [&] { return r->remaining == 0; });
   for (auto* j : r->jobs)
-    if (j->result.status) return j->result.status;
+    if (j->io.gpu.status) return j->io.gpu.status;
   return 0;
 }
 
@@ -555,12 +476,8 @@ extern "C" int cascadekv_lane_wait_cpu(Lane* l, Request* r) {
   return WaitForCPU(guard, r);
 }
 
-// Accumulate across windows. The hot path never materializes per-piece
-// result objects, but validation applies even when tracing is off.
 extern "C" int cascadekv_lane_finish(Lane* l, Request* r, Row* rows,
-                                     FenceTiming* timing, Profile* profiles,
-                                     Summary* total, int cancel) {
-  const auto entered = Now();
+                                     int cancel) {
   Lock guard(l->mu);
   int status = 0;
   if (r->ablation) {
@@ -573,7 +490,7 @@ extern "C" int cascadekv_lane_finish(Lane* l, Request* r, Row* rows,
       {
         Lock lock(q->mu);
         for (auto* j : r->jobs) {
-          j->result.queued = Now();
+          j->io.gpu.queued = Now();
           q->pending.Push(j);
         }
       }
@@ -582,44 +499,20 @@ extern "C" int cascadekv_lane_finish(Lane* l, Request* r, Row* rows,
     }
   }
   r->done.wait(guard, [&] { return r->remaining == 0; });
-  const auto awake = Now();
   for (auto* j : r->jobs) {
     const auto& io = j->io;
-    const auto& gpu = j->result;
+    const auto& gpu = io.gpu;
     if (!status) status = gpu.status;
     if (!status && !(io.start > 0 && io.start <= io.ready &&
                      io.ready <= gpu.start && gpu.start <= gpu.completed))
       status = -EPROTO;
-    if (total) {
-      if (!total->first_read || io.start < total->first_read)
-        total->first_read = io.start;
-      total->io_end = std::max(total->io_end, io.ready);
-      if (!total->gpu_start || gpu.start < total->gpu_start)
-        total->gpu_start = gpu.start;
-      total->gpu_end = std::max(total->gpu_end, gpu.completed);
-      total->copies += gpu.copies;
-      total->batches += gpu.copies > 0;
-      total->bytes += j->bytes;
-    }
-    if (rows) {
-      j->io.gpu = gpu;
-      *rows++ = io;
-    }
-    if (timing) *timing++ = j->fence;
-    if (profiles) {
-      *profiles = j->profile;
-      profiles->notified = r->notified;
-      profiles->entered = entered;
-      profiles->awake = awake;
-      ++profiles;
-    }
+    if (rows) *rows++ = io;
     j->leased = false;
     if (j->slot >= 0) l->free.push_back(j->slot);
   }
   r->jobs.clear();
   r->next = l->recycled;
   l->recycled = r;
-  if (profiles) profiles[-1].collected = Now();
   return status;
 }
 
@@ -667,7 +560,7 @@ extern "C" int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle,
     guard.unlock();
     {
       Lock queue_lock(q->mu);
-      j->result.queued = Now();
+      j->io.gpu.queued = Now();
       q->pending.PushReady(j);
     }
     q->ready.notify_one();
@@ -692,63 +585,39 @@ extern "C" int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle,
     do {
       while (l->first && !l->Blocked()) {
         Job* j = l->first;
-        if (!j->io.active) j->io.active = Now();
         j->io.start = Now();
         if (!j->block_id) {
           l->first = j->next;
           if (!l->first) l->last = nullptr;
-          j->io.submitted = j->io.burst = j->io.observed = j->io.start;
+          j->io.burst = j->io.start;
           finish_read(j, 0);
           continue;
         }
         int rc = ckv_read(l->client, j->block_id, j->buffer_ref,
                           j->buffer_offset, j->block_offset, j->bytes, &j->rid);
-        if (rc == -ENOSPC || rc == -EAGAIN) {
-          ++j->profile.retries;
-          break;
-        }
-        j->profile.mixed = !idle;
-        j->profile.poll_start_gap =
-            l->last_poll > j->io.queued ? l->last_poll - j->io.queued : 0;
+        if (rc == -ENOSPC || rc == -EAGAIN) break;
         l->first = j->next;
         if (!l->first) l->last = nullptr;
-        j->io.submitted = Now();
         if (rc)
           finish_read(j, rc);
         else {
           if (j->rid & CKV_MLA_WAITER) ++l->mla_waiters;
-          if (j->priority && l->budget) {
-            j->credit = j->bytes;
-            l->used += j->credit;
-          }
           inflight.push_back(j);
           l->peak = std::max(l->peak, static_cast<int>(inflight.size()));
         }
       }
       if (idle && inflight.empty() && !l->first) return 0;
-      // Park only when there are no other operations for the poller to
-      // service. A fence, foreign work or shutdown interrupts this wait.
-      if (idle && !kicked && inflight.empty() && l->Blocked()) {
-        l->wake.wait_until(guard,
-                           std::chrono::steady_clock::time_point(
-                               std::chrono::nanoseconds(deadline)),
-                           [&] { return !l->Blocked() || l->interrupt; });
-        if (l->interrupt) return 0;
-        continue;
-      }
       guard.unlock();
       int n = ckv_poll(l->client, results, CKV_IO_BURST, pressure);
       const auto burst = Now();
       guard.lock();
       if (n < 0) return n;
-      l->last_poll = burst;
       for (int i = 0; i < n; i++) {
         const auto& row = results[i];
         auto it = std::find_if(inflight.begin(), inflight.end(), [&](Job* j) {
           return row.request_id == j->rid;
         });
         if (it == inflight.end()) {
-          ++l->foreign;
           other[forwarded++] = row;
           continue;
         }
@@ -756,10 +625,8 @@ extern "C" int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle,
         *it = inflight.back();
         inflight.pop_back();
         if (j->rid & CKV_MLA_WAITER) --l->mla_waiters;
-        j->profile.foreign_count = l->foreign - j->profile.foreign_count;
         j->io.joined = row.joined;
         j->io.burst = burst;
-        j->io.observed = Now();
         finish_read(j, row.status
                            ? row.status
                            : (row.completed_bytes != j->bytes ? -EIO : 0));
@@ -797,10 +664,6 @@ Queue* device::start_queue(const Transfer& transfer, int id, int batch,
 
 extern "C" void cascadekv_queue_destroy(Queue* q) {
   delete q;
-}
-
-extern "C" void cascadekv_mla_queue_destroy(Queue* q) {
-  cascadekv_queue_destroy(q);
 }
 
 }  // namespace cascadekv

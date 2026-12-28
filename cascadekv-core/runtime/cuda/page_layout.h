@@ -1,28 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "../block.h"
-#include "ckv/profile.h"
+#include "ckv/shard.h"
 #include <cuda_runtime_api.h>
-#include <algorithm>
 
 namespace cascadekv::device {
-// A stored shard consists of complete [page][layer][K/V][token] rows.
-// Split reads share one immutable source shard. Merge reads have already
-// placed this rank's consecutive source shards in one private buffer.
+// A CUDA shard is ordered [page][layer][K/V][token][head bytes].
 inline int restore_pages(void* pool, TransferBlock& b, TransferRange range,
                          int page, int tp, int rank, int64_t capacity,
-                         int device, cudaStream_t stream) {
-  constexpr size_t planes = 96, tokens = 256, rows = planes * tokens;
-  const int writer = b.writer_tp;
-  if (!ckv::Profile::page_tp(writer) || !ckv::Profile::page_tp(tp) ||
-      !pool || !b.host || !b.slots || b.tokens != tokens || b.skip < 0 ||
-      b.skip > b.tokens || page < 16 || tokens % page || rank < 0 || rank >= tp)
-    return cudaErrorInvalidValue;
-  const size_t src_pitch = 2048 / writer, dst_pitch = 2048 / tp;
-  const size_t width = std::min(src_pitch, dst_pitch);
-  if (!range.bytes || range.offset >= rows * dst_pitch ||
-      range.bytes > rows * dst_pitch - range.offset ||
-      range.offset % width || range.bytes % width)
+                         int layers, int pitch, int device,
+                         cudaStream_t stream) {
+  const size_t planes = 2 * layers;
+  if (!pool || !b.host || !b.slots || b.tokens != ckv::KVLayout::tokens ||
+      b.skip < 0 || b.skip > b.tokens || page < 16 || b.tokens % page)
     return cudaErrorInvalidValue;
   for (int t = 0; t < b.tokens; t += page) {
     auto slot = b.slots[t];
@@ -36,34 +26,39 @@ inline int restore_pages(void* pool, TransferBlock& b, TransferRange range,
   auto rc = cudaSetDevice(device);
   if (rc != cudaSuccess) return rc;
   b.copies = 0;
-  const size_t page_rows = page * planes;
-  const size_t src_x = (rank * dst_pitch) % src_pitch;
+  const uint64_t page_rows = page * planes;
   auto src = static_cast<const char*>(b.host);
   auto dst = static_cast<char*>(pool);
-  size_t end = (range.offset + range.bytes) / width;
-  for (size_t i = range.offset / width; i < end;) {
-    size_t row = i % rows;
-    size_t first = row / page_rows * page;
-    size_t in_page = row % page_rows;
-    size_t height = std::min(end - i, page_rows - in_page);
-    // A partial prefix skips the same tokens in every K/V plane.
-    if (first < size_t(b.skip)) {
-      if (first + page <= size_t(b.skip)) { i += height; continue; }
-      size_t t = row % page;
-      height = std::min(height, page - t);
-      if (first + t < size_t(b.skip)) {
-        i += std::min(height, size_t(b.skip) - first - t);
-        continue;
-      }
-    }
-    size_t out_row = size_t(b.slots[first]) * planes + in_page;
-    rc = cudaMemcpy2DAsync(dst + out_row * dst_pitch + (i / rows) * width,
-                           dst_pitch, src + i * src_pitch + src_x, src_pitch,
-                           width, height, cudaMemcpyHostToDevice, stream);
-    if (rc != cudaSuccess) return rc;
-    ++b.copies;
-    i += height;
-  }
-  return cudaSuccess;
+  return ckv::plan_shard(
+      b.writer_tp, tp, rank, planes * b.tokens, pitch, range.offset,
+      range.bytes, [&](const ckv::ShardCopy& c) -> int {
+        for (uint64_t i = 0; i < c.height;) {
+          const auto row = c.row + i;
+          const auto first = row / page_rows * page;
+          const auto in_page = row % page_rows;
+          auto height = std::min(c.height - i, page_rows - in_page);
+          if (first < size_t(b.skip)) {
+            if (first + page <= size_t(b.skip)) {
+              i += height;
+              continue;
+            }
+            const auto t = row % page;
+            height = std::min(height, page - t);
+            if (first + t < size_t(b.skip)) {
+              i += std::min(height, size_t(b.skip) - first - t);
+              continue;
+            }
+          }
+          const auto out_row = size_t(b.slots[first]) * planes + in_page;
+          auto status = cudaMemcpy2DAsync(
+              dst + out_row * c.dst_pitch + c.column, c.dst_pitch,
+              src + c.source + i * c.src_pitch, c.src_pitch, c.width, height,
+              cudaMemcpyHostToDevice, stream);
+          if (status != cudaSuccess) return status;
+          ++b.copies;
+          i += height;
+        }
+        return 0;
+      });
 }
 }  // namespace cascadekv::device

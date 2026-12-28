@@ -29,7 +29,7 @@ int main(int argc, char** argv) try {
     throw std::invalid_argument("invalid SPDK input profile");
   Config io{root.get()};
   if (io.has("io")) io = {io.field("io", json_type_object)};
-  auto cfg = Profile::from_config(io, nullptr, false);
+  auto cfg = Profile::from_config(io, nullptr);
   cfg.create_blobstore = create;
   // DPDK/SPDK may log to stdout. Only emit JSON after it shuts down.
   int output = dup(STDOUT_FILENO);

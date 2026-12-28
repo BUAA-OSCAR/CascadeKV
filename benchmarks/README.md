@@ -1,4 +1,4 @@
-# Benchmark KV cache systems with vLLM
+# Benchmark KVCache systems with vLLM
 
 Choose a workload and a system. Use the same model template and GPU
 placement for each run. CascadeKV can use either a mounted SSD or raw
@@ -6,7 +6,7 @@ NVMe. Both baselines use a mounted SSD.
 
 | `--workload` | Requests | What to compare |
 | --- | --- | --- |
-| `vllm` (default) | 30 synthetic prompts, each repeated three times in a fixed shuffle. All 90 arrive together. | Prefill, TTFT, TPOT and restore bandwidth over the run |
+| `vllm_benchmark` (default) | 30 synthetic prompts, each repeated three times in a fixed shuffle. All 90 arrive together. | Prefill, TTFT, TPOT and restore bandwidth over the run |
 | `sharegpt` | 4,096 multi-turn sessions followed by a replay of the first 64 | The same metrics for fill, replay and the full run |
 
 | `--system` | Storage | Host memory |
@@ -35,12 +35,14 @@ ex=examples/qwen2.5-14b
 work=$(mktemp -d "$HOME/ckv-bench-XXXXXX")
 cp "$ex/benchmark.json" "$work/input.json"
 echo "$work"
-bash "$ex/run-vllm.sh" --config "$work/input.json" --workload vllm --dry-run
+bash "$ex/run-vllm.sh" --config "$work/input.json" --workload vllm_benchmark --dry-run
 ```
 
-Use `benchmark-tp2.json` for two GPUs. In your copy, set `model_root` to
-the parent of `Qwen2.5-14B` or `deepseek-V2-Lite-16b`. To use a different
-directory name, set `engine.model` to the absolute path of the weights.
+Use `benchmark-tp2.json` for two GPUs. Set `io.model_config` to the
+absolute path of the model’s `config.json`. Both the runner and the
+offline calibrator read this file. To try another supported model,
+copy a template and use `bash benchmarks/run-vllm.sh --model /models/llama --config "$work/input.json" --dry-run`.
+The directory passed to `--model` overrides the template for that run.
 Check GPU and CPU placement with `nvidia-smi topo -m` and `numactl --hardware`.
 
 | Field | One GPU | Two GPUs |
@@ -49,7 +51,7 @@ Check GPU and CPU placement with `nvidia-smi topo -m` and `numactl --hardware`.
 | `numa_node` | `1` | `1` |
 | `io.cores` | `[48]` | `[48, 49]` |
 | `io.snapshot_core` | `49` | `50` |
-| `prompt_tokens` for `vllm` | 32,768 | 100,000 |
+| `prompt_tokens` for `vllm_benchmark` | 32,768 | 100,000 |
 
 The templates reserve the same CPU IDs for every system. Choose idle
 GPUs, one local CPU per rank and a separate CPU for snapshots. Set
@@ -79,14 +81,13 @@ in a separate checkout for the components you use.
 ## Run the offline benchmark
 
 ```bash
-bash "$ex/run-vllm.sh" --config "$work/input.json" --workload vllm --system cascadekv --output "$work/ckv"
-bash "$ex/run-vllm.sh" --config "$work/input.json" --workload vllm --system lmcache --output "$work/lmc"
-bash "$ex/run-vllm.sh" --config "$work/input.json" --workload vllm --system mooncake --output "$work/mc"
+bash "$ex/run-vllm.sh" --config "$work/input.json" --workload vllm_benchmark --system cascadekv --output "$work/ckv"
+bash "$ex/run-vllm.sh" --config "$work/input.json" --workload vllm_benchmark --system lmcache --output "$work/lmc"
+bash "$ex/run-vllm.sh" --config "$work/input.json" --workload vllm_benchmark --system mooncake --output "$work/mc"
 python3 benchmarks/report.py "$work/ckv" "$work/lmc" "$work/mc" > "$work/offline.csv"
 ```
 
 All requests generate exactly 16 tokens with greedy decoding.
-`--workload vllm_benchmark` is an alias for `--workload vllm`.
 
 ## Run ShareGPT
 

@@ -8,26 +8,22 @@
 namespace ckv {
 using namespace spdk_snapshot;
 
-Snapshot::Snapshot(SnapshotDevice& d, uint32_t n, uint32_t copies,
-                   std::string id)
-    : device(d), capacity(n), shards(copies), identity(std::move(id)) {
-  if (!capacity || !shards || shards > 64 || identity.empty() ||
+Snapshot::Snapshot(SnapshotDevice& d, uint32_t n, std::string id)
+    : device(d), capacity(n), identity(std::move(id)) {
+  if (!capacity || identity.empty() ||
       identity.size() > sizeof(Header::identity))
     throw std::invalid_argument("invalid snapshot geometry or identity");
 }
 
-std::vector<IndexRow> Snapshot::load(const std::string& legacy) {
+std::vector<IndexRow> Snapshot::load() {
   broken = true;
   Header heads[2]{};
   device.transfer(false, 0, heads, sizeof(heads));
   const Header* best = nullptr;
   for (const auto& h : heads) {
     if (!valid(h)) continue;
-    auto matches = [&](const std::string& id) {
-      return h.identity_len == id.size() &&
-             !std::memcmp(h.identity, id.data(), id.size());
-    };
-    if (!matches(identity) && (legacy.empty() || !matches(legacy)))
+    if (h.identity_len != identity.size() ||
+        std::memcmp(h.identity, identity.data(), identity.size()))
       throw std::runtime_error("incompatible SPDK snapshot pool");
     if (!best || h.generation > best->generation) best = &h;
   }
@@ -43,7 +39,7 @@ std::vector<IndexRow> Snapshot::load(const std::string& legacy) {
     return {};
   }
   auto h = *best;
-  auto bytes = payload(h, capacity, shards, [&](auto off, auto* dst, auto n) {
+  auto bytes = payload(h, capacity, [&](auto off, auto* dst, auto n) {
     device.transfer(false, off, dst, n);
   });
   std::vector<IndexRow> rows;
@@ -54,12 +50,12 @@ std::vector<IndexRow> Snapshot::load(const std::string& legacy) {
     Record r;
     auto* src = bytes.data() + i * stride();
     std::memcpy(&r, src, sizeof(r));
-    // In page-v1 the high half of the key length records writer TP. Keep
+    // For paged KV the high half of the key length records writer TP. Keep
     // the entire 64-bit Blobstore ID intact, including its generation.
     uint64_t writer = 0;
     if (device.page_tags) {
       writer = r.length >> 16;
-      if (!Profile::page_tp(writer) || shards != 1)
+      if (!Profile::page_tp(writer))
         throw std::runtime_error("invalid snapshot writer TP");
       r.length &= 0xffff;
     }
@@ -68,25 +64,18 @@ std::vector<IndexRow> Snapshot::load(const std::string& legacy) {
         !keys.emplace(r.key, r.length).second)
       throw std::runtime_error("invalid SPDK snapshot entry");
     taken[r.slot] = true;
-    rows.push_back(
-        {r.slot, r.version, {r.key, r.length}, std::vector<uint64_t>(shards)});
-    src += sizeof(r);
-    for (auto& ref : rows.back().extents) {
-      uint64_t id;
-      std::memcpy(&id, src, sizeof(id));
-      src += sizeof(id);
-      ref = device.runtime_id(id);
-      if (writer) {
-        if (!ref || ref > capacity) throw std::runtime_error("invalid page blob");
-        ref |= writer << 32;
-      }
+    uint64_t id;
+    std::memcpy(&id, src + sizeof(r), sizeof(id));
+    auto ref = device.runtime_id(id);
+    if (writer) {
+      if (!ref || ref > capacity) throw std::runtime_error("invalid page blob");
+      ref |= writer << 32;
     }
+    rows.push_back({r.slot, r.version, {r.key, r.length}, ref});
   }
   std::sort(rows.begin(), rows.end(),
             [](const auto& a, const auto& b) { return a.version < b.version; });
-  // When repairing a torn mirror or migrating a matching legacy identity,
-  // write the other copy first so the best header survives a crash.
-  if (!legacy.empty()) seal(h, identity);
+  // Repair a torn mirror from the last valid header.
   const int active = best - heads;
   for (int i : {1 - active, active}) {
     if (!std::memcmp(&heads[i], &h, sizeof(h))) continue;
@@ -105,24 +94,21 @@ void Snapshot::save(const std::vector<IndexRow>& rows) {
   for (size_t i = 0; i < rows.size(); ++i) {
     const auto& row = rows[i];
     if (!row.version || row.slot >= capacity || row.key.empty() ||
-        row.key.size() > sizeof(Record::key) || row.extents.size() != shards)
+        row.key.size() > sizeof(Record::key) || !row.extent)
       throw std::runtime_error("invalid snapshot row");
     Record r{row.version, row.slot, uint32_t(row.key.size()), {}};
     if (device.page_tags) {
-      const auto tp = row.extents[0] >> 32;
-      if (shards != 1 || !Profile::page_tp(tp))
+      const auto tp = row.extent >> 32;
+      if (!Profile::page_tp(tp))
         throw std::runtime_error("invalid page writer TP");
       r.length |= uint32_t(tp) << 16;
     }
     std::memcpy(r.key, row.key.data(), row.key.size());
     auto* dst = bytes.data() + i * stride();
     std::memcpy(dst, &r, sizeof(r));
-    dst += sizeof(r);
-    for (auto ref : row.extents) {
-      auto id = device.persistent_id(device.page_tags ? uint32_t(ref) : ref);
-      std::memcpy(dst, &id, sizeof(id));
-      dst += sizeof(id);
-    }
+    auto id = device.persistent_id(device.page_tags ? uint32_t(row.extent)
+                                                    : row.extent);
+    std::memcpy(dst + sizeof(r), &id, sizeof(id));
   }
   Header h{magic,
            generation + 1,

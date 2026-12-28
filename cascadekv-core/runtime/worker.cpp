@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "worker.h"
-#include "ckv/profile.h"
 #include "ckv/flight.h"
+#include "ckv/shard.h"
 
 #include "backend.h"
 
@@ -15,6 +15,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 
 namespace cascadekv {
 namespace {
@@ -60,44 +61,46 @@ struct Worker::State {
   uint64_t ref = 0, bytes = 0, unit = 0;
   bool pinned = false, mla = false;
   int parts = 1;
-  uint64_t chunk = 0, slot_bytes = 0;
+  uint64_t chunk = 0;
   std::vector<Region> slots;
   std::unique_ptr<ckv::Metadata> shared;
-  bool replicated = false, shared_mla = false;
-  bool page_layout = false;
-#ifdef CKV_URING
-  struct SplitPin { void* addr; size_t users; };
+  bool shared_mla = false;
+  ckv::KVLayout kv;
+  ckv_split_ops split;
+  struct SplitPin {
+    void* addr;
+    size_t users;
+  };
   std::unordered_map<uint64_t, SplitPin> split_pins;
   // The metadata lease owns the shared pages. This process only owns its
-  // CUDA registration. Concurrent restores of a prefix share that pin.
+  // device registration. Concurrent restores of a prefix share that pin.
   Region borrow_split(uint64_t ref) {
     auto it = split_pins.find(ref);
     if (it == split_pins.end()) {
       void* addr = nullptr;
       check(device::select(g.device), "select read device");
-      check(ckv_split_map(client, ref, &addr), "map shared read");
-      auto status = device::pin(addr, page_layout ? bytes * g.ranks : bytes);
+      check(split.map(client, ref, &addr), "map shared read");
+      auto status = device::pin(addr, kv.disk_bytes());
       if (status) {
-        ckv_split_unmap(client, ref);
+        split.unmap(client, ref);
         check(status, "pin shared read");
       }
       it = split_pins.emplace(ref, SplitPin{addr, 0}).first;
     }
     ++it->second.users;
-    if (shared_mla) return {uintptr_t(it->second.addr), 3, 0};
-    auto ratio = g.ranks / (ref >> 32);
-    return {uintptr_t(it->second.addr) + (g.rank / ratio) * ratio * bytes, 3, 0};
+    if (shared_mla) return {uintptr_t(it->second.addr), CKV_SPLIT_REGION, 0};
+    auto range = ckv::page_range(bytes, g.ranks, g.rank, ref >> 32, 0, bytes);
+    return {uintptr_t(it->second.addr) + range.source, CKV_SPLIT_REGION, 0};
   }
   void return_split(uint64_t ref) {
     auto& pin = split_pins.at(ref);
     if (!--pin.users) {
       check(device::select(g.device), "select read device");
       check(device::unpin(pin.addr), "unpin shared read");
-      check(ckv_split_unmap(client, ref), "unmap shared read");
+      check(split.unmap(client, ref), "unmap shared read");
       split_pins.erase(ref);
     }
   }
-#endif
   void* shared_base = nullptr;
   uint64_t shared_bytes = 0;
   void* write_base = nullptr;
@@ -106,10 +109,11 @@ struct Worker::State {
     return shared->extent(op.slot, op.version);
   }
   Region window(const Op& op) const {
-    auto shard = replicated ? op.stage - 1 : (op.stage - 1) * g.ranks + g.rank;
-    if (op.flight || shard >= write_bytes / slot_bytes)
+    auto shard = kv.primary_only() ? op.stage - 1
+                                   : (op.stage - 1) * g.ranks + g.rank;
+    if (op.flight || shard >= write_bytes / bytes)
       throw std::runtime_error("invalid shared staging window");
-    auto offset = shard * slot_bytes;
+    auto offset = shard * bytes;
     return {uintptr_t(write_base) + offset, CKV_WRITE_REGION, offset};
   }
   device::Stream streams[2]{};
@@ -218,46 +222,22 @@ struct Worker::State {
           "open NVMe");
     ckv_layout m{};
     check(ckv_get_layout(client, &m), "NVMe metadata");
-    replicated = m.replicated;
-    if (replicated && !mla)
-      throw std::invalid_argument(
-          "replicated storage requires verified MLA with shared metadata");
 
     bytes = layout.bytes;
-    slot_bytes = bytes;
-#ifdef CKV_URING
-    slot_bytes = m.slot_bytes;
-    const bool shared_only = m.mla_primary_only && g.rank != 0;
-    if (m.private_staging || shared_only) {
-      g.staging_bytes = shared->page_private() ? shared->page_private() : m.private_staging;
-      std::fprintf(stderr, "CascadeKV rank %d private_staging_bytes=%lu shared_read_bytes=%lu%c",
-                   g.rank, g.staging_bytes, m.shared_bytes, 10);
+    const auto& plan = shared->plan();
+    kv = plan.kv;
+    split = m.split;
+    shared_mla = split.map && kv.primary_only();
+    const bool shared_only = shared_mla && g.rank != 0;
+    if (plan.private_bytes || shared_only) {
+      g.staging_bytes = plan.private_bytes;
+      std::fprintf(
+          stderr,
+          "CascadeKV rank %d private_staging_bytes=%lu shared_read_bytes=%lu\n",
+          g.rank, g.staging_bytes, m.shared_bytes);
     }
-    if (slot_bytes < bytes || (!shared_only && g.staging_bytes < slot_bytes))
-      throw std::invalid_argument("staging cannot hold a KV block");
-#else
-    constexpr bool shared_only = false;
-    if (m.private_staging) {
-      g.staging_bytes = m.private_staging;
-      std::fprintf(stderr, "CascadeKV rank %d private_staging_bytes=%lu shared_read_bytes=%lu shared_write_bytes=%lu\n",
-                   g.rank, g.staging_bytes, m.shared_bytes, m.write_bytes);
-    }
-#endif
-    if (m.single_mla || m.pages) {
-#ifdef CKV_ASCEND
-      throw std::invalid_argument("portable profiles require CUDA");
-#else
-      if (g.stage != Stage::Full || mla != m.single_mla ||
-          (mla ? (g.layers != 27 || g.width != 1152) :
-                 (g.layers != 48 || g.width * g.ranks != 2048)))
-        throw std::invalid_argument("unsupported portable KV geometry or stage");
-      page_layout = layout.pages = m.pages;
-#ifdef CKV_URING
-      shared_mla = m.single_mla && g.ranks > 1;
-      replicated = m.mla_primary_only;
-#endif
-#endif
-    }
+    kv.validate_view(mla, g.layers, g.heads, g.width, g.value_width);
+    layout.configure(g, kv);
     unit = m.io_unit_size;
     if (!unit || bytes % unit || bytes % 4096 || bytes != m.block_bytes ||
         m.capacity_bytes / bytes < uint64_t(g.capacity) ||
@@ -282,14 +262,9 @@ struct Worker::State {
                  g.rank, bytes, m.chunk_bytes, chunk, parts,
                  parts ? m.read_qd : 1u);
     // Scheduler and Full share the write path regardless of read chunking.
-    bool needs_save = aggregate && g.width % 16 == 0 && (!mla || g.layers <= 64);
-#ifdef CKV_URING
-    if (shared_only) needs_save = false;
-#endif
-    if (needs_save) {
-#ifndef CKV_ASCEND
-      if (parts && g.async) destinations.resize(g.blocks);
-#endif
+    if (!shared_only && aggregate) {
+      if (device::can_wait_unrecorded && parts && g.async)
+        destinations.resize(g.blocks);
       check(device::create_stream(&outbound), "D2H stream");
       // One 2048-token prefill step, bounded by the host staging pool.
       ring.resize(std::min<size_t>(8, g.staging_bytes / bytes));
@@ -319,48 +294,20 @@ struct Worker::State {
       shared_base = m.shared_base;
       shared_bytes = m.shared_bytes;
     }
-    for (uint64_t off = 0; off + slot_bytes <= g.staging_bytes; off += slot_bytes)
+    for (uint64_t off = 0; off + bytes <= g.staging_bytes; off += bytes)
       slots.push_back({uintptr_t(base) + off, ref, off});
     lane = parts ? cascadekv_lane_create(client, slots.data(), slots.size(),
                                          m.read_qd)
                  : cascadekv_lane_create_serial(client, slots.data(),
                                                 slots.size());
     if (!lane) throw std::runtime_error("cannot allocate read lane");
-    if (parts) {
-      set_read_budget(lane, m.kbudget_bytes);
-      std::fprintf(stderr, "CascadeKV rank %d kbudget_mib=%lu (0=unlimited)\n",
-                   g.rank, m.kbudget_bytes >> 20);
-    }
     uint64_t stream_ids[2];
     uint64_t scratch_ids[2]{};
+    const auto* probe = base ? base : shared_base;
     for (int i = 0; i < 2; ++i) {
-#ifndef CKV_ASCEND
-      // Keep the configured stream priority for both MLA restore paths.
-      if (mla && m.mla_restore_high_priority) {
-        int actual = 0;
-        check(device::create_high_priority_stream(&streams[i], &actual),
-              "create high-priority MLA restore stream");
-        std::fprintf(stderr,
-                     "CascadeKV rank %d MLA restore stream=%d priority=%d\n",
-                     g.rank, i, actual);
-      } else
-#endif
-      {
-        check(device::create_stream(&streams[i]), "create transfer stream");
-      }
-#ifndef CKV_ASCEND
-      if (mla && i == 0) {
-        if (m.mla_batch_dma && g.layers <= 64 && g.width <= 65536 && g.width % 16 == 0)
-          check(layout.probe_mla_dma(base ? base : shared_base, streams[i]),
-                "probe MLA batch DMA");
-        std::fprintf(stderr,
-                     "CascadeKV rank %d MLA restore=%s scratch_bytes=%lu%s\n",
-                     g.rank, layout.scratch ? "scatter" : "batch_dma",
-                     layout.scratch ? 2 * bytes : 0,
-                     m.mla_batch_dma && layout.scratch
-                         ? " reason=batch_dma_unsupported" : "");
-      }
-#endif
+      check(
+          layout.restore_stream(&streams[i], g, plan, i == 0 ? probe : nullptr),
+          "initialize restore stream");
       stream_ids[i] = uintptr_t(streams[i]);
       if (layout.scratch) {
         check(device::allocate(&scratch[i], bytes), "allocate scatter scratch");
@@ -408,9 +355,7 @@ struct Worker::State {
       if (p) device::release(p);
     for (auto stream : streams)
       if (stream) device::destroy_stream(stream);
-#ifdef CKV_URING
     for (auto& pin : split_pins) device::unpin(pin.second.addr);
-#endif
     if (write_base) device::unpin(write_base);
     if (shared_base) device::unpin(shared_base);
     if (pinned) device::unpin(base);
@@ -631,6 +576,7 @@ struct Worker::State {
       std::vector<Row> rows;
       if (trace || bandwidth) rows.resize(count * std::max(1, parts));
       Request* req;
+      bool has_splits = false;
       {
         std::unique_lock lock(mutex);
         healthy();
@@ -641,39 +587,36 @@ struct Worker::State {
           inputs[k] = {op.stage ? 0 : storage_id(op), bytes, k * kBlock, kBlock,
                        op.skip};
           inputs[k].chunk_bytes = chunk;
-          if (op.stage) inputs[k].window = window(op);
-#ifdef CKV_URING
-          // A pooled read stays leased until both H2D copies retire.
-          if (op.flight) {
-            auto offset = ckv::Profile::mla_slot(op.flight) * bytes;
-            if (!shared_mla || op.stage || offset + bytes > shared_bytes)
-              throw std::runtime_error("invalid pooled MLA read");
-            inputs[k].window = {uintptr_t(shared_base) + offset, op.flight, offset};
-          } else if (!op.stage && (shared_mla || (page_layout &&
-                     (inputs[k].block_id >> 32) < unsigned(g.ranks)))) {
-            // Qwen page splits and overflow MLA reads use sparse windows.
-            inputs[k].window = borrow_split(inputs[k].block_id);
-          } else if (!op.stage) {
-            inputs[k].disk_pin = {op.version, op.lease, op.slot};
+          if (op.stage) {
+            inputs[k].window = window(op);
+            continue;
           }
-#else
-          if (!op.stage) inputs[k].disk_pin = {op.version, op.lease, op.slot};
           if (op.flight) {
-            uint64_t offset = ckv::window_index(op.flight) * bytes;
+            const auto slot = shared_mla ? ckv::mla_slot(op.flight)
+                                         : ckv::window_index(op.flight);
+            uint64_t offset = slot * bytes;
             uint64_t span = bytes;
-            if (page_layout) {
+            if (kv.pages()) {
               const auto writer = inputs[k].block_id >> 32;
-              if (!ckv::Profile::page_tp(writer) || writer >= unsigned(g.ranks))
+              if (!kv.page_tp(writer) || writer >= kv.ranks)
                 throw std::runtime_error("invalid shared page writer");
-              const auto ratio = g.ranks / writer;
-              span = bytes * ratio;
-              offset = offset * g.ranks + (g.rank / ratio) * span;
+              const auto range =
+                  ckv::page_range(bytes, kv.ranks, g.rank, writer, 0, bytes);
+              span = range.length;
+              offset = offset * kv.ranks + range.source;
             }
-            if ((!replicated && !page_layout) || offset + span > shared_bytes)
+            if (!kv.shared_reads() || offset + span > shared_bytes)
               throw std::runtime_error("invalid shared read");
             inputs[k].window = {uintptr_t(shared_base) + offset, op.flight, offset};
+            if (shared_mla) continue;
+          } else if (split.map && kv.shared_read(inputs[k].block_id)) {
+            inputs[k].window = borrow_split(inputs[k].block_id);
+            has_splits = true;
+            continue;
           }
-#endif
+          // Fixed windows have their own buffer pins. Sparse mappings and
+          // pooled MLA hold the disk lease until the last GPU copy retires.
+          inputs[k].disk_pin = {op.version, op.lease, op.slot};
         }
         req = cascadekv_lane_restore(parts, lane, queue, inputs.data(), count,
                                      map.data(), map.size());
@@ -686,29 +629,25 @@ struct Worker::State {
           check(bad, "read");
           barrier->wait_cpu(g.rank, reader, sequence);
         } catch (...) {
-          cascadekv_lane_finish(lane, req, nullptr, nullptr, nullptr, nullptr,
-                                1);
+          cascadekv_lane_finish(lane, req, nullptr, 1);
           throw;
         }
       }
-      int rc =
-          cascadekv_lane_finish(lane, req, rows.empty() ? nullptr : rows.data(),
-                                nullptr, nullptr, nullptr, 0);
+      int rc = cascadekv_lane_finish(lane, req,
+                                     rows.empty() ? nullptr : rows.data(), 0);
       check(rc, "restore");
       std::vector<ckv::Ticket> tickets;
       for (size_t k = 0; k < count; ++k)
         if (ops[k].stage || ops[k].flight)
           tickets.push_back({ops[k].version, ops[k].lease, ops[k].slot});
-#ifdef CKV_URING
-      if (page_layout || shared_mla) {
+      if (has_splits) {
         std::lock_guard lock(mutex);
         for (size_t k = 0; k < count; ++k) {
-          if (inputs[k].window.ref != 3) continue;
+          if (inputs[k].window.ref != CKV_SPLIT_REGION) continue;
           return_split(inputs[k].block_id);
           tickets.push_back({ops[k].version, ops[k].lease, ops[k].slot});
         }
       }
-#endif
       shared->buffer_done(tickets);
       // Emit paired SSD and GPU intervals once per completed restore.
       // Host hits and fused followers did not issue a physical read.
@@ -719,9 +658,10 @@ struct Worker::State {
       for (size_t k = 0; k < rows.size(); ++k) {
         const auto& row = rows[k];
         auto length = std::min(chunk, bytes - (k % pieces) * chunk);
-        if (page_layout && inputs[k / pieces].block_id &&
-            (inputs[k / pieces].block_id >> 32) < unsigned(g.ranks))
-          length *= g.ranks / (inputs[k / pieces].block_id >> 32);
+        if (kv.pages() && kv.shared_read(inputs[k / pieces].block_id))
+          length = ckv::page_range(bytes, g.ranks, g.rank,
+                                   inputs[k / pieces].block_id >> 32, 0, length)
+                       .length;
         if (bandwidth && inputs[k / pieces].block_id && !row.joined)
           samples.push_back({static_cast<int64_t>(length), row.start, row.burst,
                              row.gpu.start, row.gpu.completed});
@@ -829,7 +769,7 @@ void Worker::flush() {
   s->healthy();
 }
 void Worker::save(const std::vector<Op>& writes, uint64_t stream_id) {
-  if (writes.empty() || (s->replicated && s->g.rank != 0)) return;
+  if (writes.empty() || (s->kv.primary_only() && s->g.rank != 0)) return;
   auto stream = reinterpret_cast<device::Stream>(stream_id);
   for (size_t i = 0; i < writes.size();) {
     size_t count = std::min(writes.size() - i, s->slots.size());

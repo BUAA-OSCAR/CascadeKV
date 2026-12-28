@@ -232,7 +232,6 @@ int main(int argc, char** argv) try {
                                     : ckv::Profile::default_qd;
   ckv::Profile profile{};
   profile.resolve_kv(io);
-  require(profile.format != ckv::Profile::Format::Other, "unsupported io_uring KV layout");
   const auto block = profile.block_bytes;
   auto opts = options(argc, argv);
   Scratch scratch(dir);

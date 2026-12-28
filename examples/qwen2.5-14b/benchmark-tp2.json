@@ -1,9 +1,9 @@
 {
-  "model_root": "/models",
   "scratch_mount": "/mnt/ssd",
   "numa_node": 1,
   "prompt_tokens": 100000,
   "io": {
+    "model_config": "/models/Qwen2.5-14B/config.json",
     "staging_gib": 50,
     "backend": "io_uring",
     "ranks": 2,
@@ -13,7 +13,6 @@
     ],
     "snapshot_core": 50,
     "capacity_gib": 1024,
-    "block_bytes": 25165824,
     "read_qd": 32,
     "read_priority": true,
     "snapshot_interval_ms": 5000

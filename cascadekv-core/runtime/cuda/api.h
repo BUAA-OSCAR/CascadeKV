@@ -63,15 +63,4 @@ inline int to_host(void* dst, const void* src, size_t n, Stream s) {
   return cudaMemcpyAsync(dst, src, n, cudaMemcpyDeviceToHost, s);
 }
 
-inline int create_timer(Event* e) {
-  return cudaEventCreate(e);
-}
-inline void measure(Event* events, int64_t& dma_ns, int64_t& scatter_ns) {
-  float dma, scatter;
-  if (!cudaEventElapsedTime(&dma, events[0], events[1]) &&
-      !cudaEventElapsedTime(&scatter, events[1], events[2])) {
-    dma_ns = int64_t(dma * 1e6f);
-    scatter_ns = int64_t(scatter * 1e6f);
-  }
-}
 }  // namespace cascadekv::device

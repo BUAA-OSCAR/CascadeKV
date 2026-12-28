@@ -64,7 +64,7 @@ int GatherSnapshot(const uint64_t* pools, bool mla, int layers, int width,
 
 // The snapshot dependency test uses chunks aligned to whole MLA rows.
 int ScatterMla(const uint64_t* pools, MlaBlock* jobs, int64_t count, int64_t,
-               int64_t width, int, void*, void*, int64_t, cudaEvent_t*,
+               int64_t width, int, void*, void*, int64_t,
                const MlaRange* ranges) {
   for (int i = 0; i < count; ++i) {
     auto& job = jobs[i];
@@ -135,6 +135,7 @@ extern "C" int ckv_free(ckv_io_t* c, uint64_t) {
 extern "C" int ckv_write(ckv_io_t* c, uintptr_t handle, uint64_t ref,
                          uint64_t offset, uint64_t pos, uint64_t bytes,
                          uint64_t* id) {
+  handle = uint32_t(handle);
   if ((handle < 1 || handle > 2) || (ref != 1 && ref != CKV_WRITE_REGION) ||
       pos || offset % block || bytes != block)
     return -EINVAL;
@@ -150,6 +151,7 @@ extern "C" int ckv_write(ckv_io_t* c, uintptr_t handle, uint64_t ref,
 extern "C" int ckv_read(ckv_io_t* c, uintptr_t handle, uint64_t ref,
                         uint64_t offset, uint64_t pos, uint64_t bytes,
                         uint64_t* id) {
+  handle = uint32_t(handle);
   if ((handle < 1 || handle > 2) || ref != 1 || pos != offset % block ||
       pos + bytes > block ||
       (bytes != block && bytes != std::min(chunk_bytes, block - pos)))
@@ -734,7 +736,7 @@ void bandwidth_trace(const char* directory = nullptr, size_t size = 5 << 20) {
 }
 
 void protect_overlapping_snapshot(bool mla) {
-  TestPool pool(2, 1);
+  TestPool pool(2, 1, mla);
   auto scheduler = pool.client("page-wait", -1);
   std::vector<unsigned char> gpu(3 * block, 7);
   const int layers = mla ? 32 : 16;

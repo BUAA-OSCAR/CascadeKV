@@ -1,10 +1,10 @@
 {
-  "model_root": "/models",
   "scratch_mount": "/mnt/ssd",
   "gpu": 0,
   "numa_node": 1,
   "prompt_tokens": 32768,
   "io": {
+    "model_config": "/models/deepseek-V2-Lite/config.json",
     "staging_gib": 22,
     "backend": "io_uring",
     "ranks": 1,
@@ -13,7 +13,6 @@
     ],
     "snapshot_core": 49,
     "capacity_gib": 1024,
-    "block_bytes": 7962624,
     "read_qd": 32,
     "read_priority": true,
     "mla_restore_high_priority": true,

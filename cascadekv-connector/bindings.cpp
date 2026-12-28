@@ -33,14 +33,21 @@ PYBIND11_MODULE(_cascadekv, m) {
 #endif
   m.attr("OP_BYTES") = sizeof(Op);
   m.attr("BLOCK_TOKENS") = kBlock;
-  m.def("profile_info", [](const std::string& path) {
-    const auto cfg = ckv::Profile::load(path.c_str());
-    const char* layout = cfg.pages() ? "page" : cfg.single_mla() ? "mla" : "";
-    return py::make_tuple(layout, cfg.capacity);
-  });
-  m.def("portable_layout", [](const std::string& path) {
+  m.def(
+      "profile_info",
+      [](const std::string& path, bool per_rank) {
+        const auto cfg = ckv::Profile::load(path.c_str());
+        if (per_rank && cfg.staging.total)
+          throw std::invalid_argument(
+              "Set staging_gib only in io.json or the connector, not both");
+        const char* layout = cfg.pages() ? "page" : "mla";
+        return py::make_tuple(layout, cfg.capacity);
+      },
+      py::arg("path"), py::arg("per_rank") = false);
+  m.def("profile_geometry", [](const std::string& path) {
     auto cfg = ckv::Profile::load(path.c_str());
-    return cfg.pages() ? "page" : cfg.single_mla() ? "mla" : "";
+    return py::make_tuple(cfg.ranks, cfg.block_bytes, cfg.capacity,
+                          cfg.staging.writes, cfg.shards());
   });
 #ifdef CKV_ASCEND
   m.attr("DEVICE") = "npu";
@@ -76,14 +83,14 @@ PYBIND11_MODULE(_cascadekv, m) {
                        int blocks, int capacity, int staging_gib, Stage stage,
                        std::vector<uint64_t> pools, bool async,
                        std::string metadata_socket, std::string fingerprint,
-                       int value_width, bool mla) {
+                       int value_width, bool mla, int heads) {
         if (staging_gib < 1 || staging_gib > 1024)
           throw std::invalid_argument("invalid staging GiB");
         py::gil_scoped_release release;
         return std::make_unique<Worker>(Geometry{
             rank, ranks, device, page, layers, width, blocks, capacity,
             uint64_t(staging_gib) << 30, stage, profile, directory, pools,
-            async, metadata_socket, fingerprint, value_width, mla});
+            async, metadata_socket, fingerprint, value_width, mla, heads});
       }))
       .def("restore",
            [](Worker& w, py::bytes plan) {

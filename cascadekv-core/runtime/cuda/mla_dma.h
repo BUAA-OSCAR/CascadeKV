@@ -9,8 +9,8 @@ namespace {
 // The caller has checked the token map for bounds and aliases. Each chunk
 // owns a disjoint byte interval, even when two streams split a token.
 int RestoreMlaDma(const uint64_t* pools, MlaBlock* blocks, int64_t count,
-                  int64_t layers, int64_t width, int device, cudaStream_t stream,
-                  cudaEvent_t* marks, const MlaRange* ranges) {
+                  int64_t layers, int64_t width, int device,
+                  cudaStream_t stream, const MlaRange* ranges) {
   if (layers > 64 || width > 65536 || width % 16) return cudaErrorInvalidValue;
   for (int64_t i = 0; i < count; ++i) {
     const auto [offset, bytes] = ranges[i];
@@ -60,21 +60,10 @@ int RestoreMlaDma(const uint64_t* pools, MlaBlock* blocks, int64_t count,
     cudaMemcpyAttributes attr{};
     attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
     size_t index = 0;
-    if (marks) {
-      rc = cudaEventRecord(marks[3 * i], stream);
-      if (rc != cudaSuccess) return rc;
-    }
     rc = cudaMemcpyBatchAsync(plan.dst.data(), plan.src.data(), plan.sizes.data(),
                               plan.sizes.size(), &attr, &index, 1, stream);
     if (rc != cudaSuccess) return rc;
     b.copies = plan.sizes.size();
-    if (marks) {
-      // Preserve the three-event diagnostics ABI without a scatter launch.
-      rc = cudaEventRecord(marks[3 * i + 1], stream);
-      if (rc != cudaSuccess) return rc;
-      rc = cudaEventRecord(marks[3 * i + 2], stream);
-      if (rc != cudaSuccess) return rc;
-    }
   }
   return cudaSuccess;
 }

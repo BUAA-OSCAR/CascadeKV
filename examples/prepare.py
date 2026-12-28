@@ -12,12 +12,11 @@ def prepare(example, tp, model_dir, output, storage_path=None):
     model = model_dir.resolve() / "config.json"
     if not model.is_file():
         raise ValueError(f"missing local model configuration: {model}")
-    template = "benchmark.json" if tp == 1 else "benchmark-tp2.json"
+    template = "benchmark.json" if tp == 1 else f"benchmark-tp{tp}.json"
     io = json.loads((example / template).read_text())["io"]
     if io["ranks"] != tp:
         raise ValueError("template and requested TP differ")
     # Derive the block size from the live model, including when TP changes.
-    io.pop("block_bytes", None)
     io["model_config"] = str(model)
     if storage_path is None:
         # Only produce a disabled profile. Raw access and creation are separate
@@ -48,7 +47,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("example", type=Path, help="model directory under examples/")
     parser.add_argument("--model-dir", required=True, type=Path, help="local model weights")
-    parser.add_argument("--tp", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--tp", type=int, default=1)
     parser.add_argument("--output", type=Path, required=True)
     storage = parser.add_mutually_exclusive_group(required=True)
     storage.add_argument("--storage-path", type=Path, help="persistent io_uring pool")

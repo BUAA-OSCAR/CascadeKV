@@ -37,7 +37,7 @@ def select_storage(cfg, spdk=None):
         io.update(spdk, backend="spdk")
     if io["backend"] not in ("spdk", "io_uring"):
         raise ValueError("expected spdk or io_uring")
-    if any(k in io for k in ("create_blobstore", "recreate_blobstore")):
+    if "create_blobstore" in io:
         raise ValueError("pool creation is never a profile setting")
     resolved = dict(cfg, io=io)
     if io["backend"] == "spdk":
@@ -64,7 +64,7 @@ def meta_command(meta, profile, socket, io, create):
     return [meta, *(["--create-blobstore"] if create else []), profile, socket]
 
 
-def file_scratch(cfg, model, io=None, *, baseline=False):
+def file_scratch(cfg, io=None, *, baseline=False):
     mount = Path(cfg["scratch_mount"]).resolve()
     scratch = (mount / cfg.get("scratch_subdir", ".")).resolve()
     if io is not None:
@@ -74,29 +74,14 @@ def file_scratch(cfg, model, io=None, *, baseline=False):
                 or scratch.stat().st_dev != mount.stat().st_dev
                 or not os.access(scratch, os.W_OK)):
             raise RuntimeError(f"expected writable scratch directory on {mount}: {scratch}")
-        copies = io["ranks"] if model == "qwen2.5" else 1
-        need = (1024 << 30) if baseline else io["capacity"] * io["block_bytes"] * copies
+        need = (1024 << 30) if baseline else io["capacity_gib"] << 30
         need += 4 << 30
         if shutil.disk_usage(mount).free < need:
             raise RuntimeError("insufficient free space for the cache budget")
     return scratch
 
 
-def resolve_capacity(io, logical_bytes):
-    """Resolve the benchmark budget without requiring CUDA for --dry-run."""
-    if ("capacity" in io) == ("capacity_gib" in io):
-        raise ValueError("set exactly one of io.capacity or io.capacity_gib")
-    if "capacity_gib" in io:
-        gib = io.pop("capacity_gib")
-        if type(gib) is not int or not 0 < gib < (1 << 34):
-            raise ValueError("io.capacity_gib must be a positive integer below 2^34")
-        io["capacity"] = (gib << 30) // logical_bytes
-    count = io["capacity"]
-    if type(count) is not int or not 1 <= count <= 2**31 - 1:
-        raise ValueError("expected 1 to 2147483647 logical KV blocks")
-
-
-def configure(cfg, out, pool, socket, model="qwen2.5", system="cascadekv", workload="vllm"):
+def configure(cfg, out, pool, socket, model="qwen2.5", system="cascadekv", workload="vllm_benchmark"):
     io = cfg["io"].copy()
     if io["backend"] == "io_uring":
         io["storage_path"] = str(pool)
@@ -105,7 +90,7 @@ def configure(cfg, out, pool, socket, model="qwen2.5", system="cascadekv", workl
     devices = [str(i) for i in cfg["gpus"]] if "gpus" in cfg else [str(cfg["gpu"])]
     tp = io["ranks"]
     if (
-        tp not in (1, 2)
+        not devices
         or len(devices) != tp
         or len(set(devices)) != tp
         or any(not i.isdigit() for i in devices)
@@ -114,15 +99,12 @@ def configure(cfg, out, pool, socket, model="qwen2.5", system="cascadekv", workl
         or io["snapshot_core"] in io["cores"]
     ):
         raise ValueError("expected one distinct GPU and I/O core per rank")
-    # Qwen shards its cache across ranks. MLA stores the full latent per rank.
-    if model == "qwen2.5":
-        name, expected = "Qwen2.5-14B", (48 << 20) // tp
-    else:
-        name, expected = "deepseek-V2-Lite-16b", 7776 << 10
-    if io.get("block_bytes", expected) != expected:
-        raise ValueError(f"{name} BF16 needs {expected} bytes per rank per 256 tokens")
-    io["block_bytes"] = expected
-    resolve_capacity(io, expected * tp if model == "qwen2.5" else expected)
+    gib = io.get("capacity_gib")
+    if "capacity" in io or type(gib) is not int or not 0 < gib < 1 << 34:
+        raise ValueError("set io.capacity_gib to the storage budget in GiB")
+    weights = Path(io["model_config"]).parent if model in EXAMPLES else Path(model)
+    if model in EXAMPLES and Path(io["model_config"]).name != "config.json":
+        raise ValueError("io.model_config must point to the model config.json")
     env = dict(
         os.environ,
         AE_BANDWIDTH_DIR=str(out),
@@ -134,26 +116,27 @@ def configure(cfg, out, pool, socket, model="qwen2.5", system="cascadekv", workl
                 "MOONCAKE_URING_READ_METRICS", "MOONCAKE_OFFLOAD_LOCAL_STAGING",
                 "MOONCAKE_OFFLOAD_LOCAL_HOST_COPY"):
         env.pop(key, None)
-    connector = read(EXAMPLES[model] / "connector.json")
+    connector = dict(
+        kv_connector="CascadeKVConnector",
+        kv_connector_module_path="cascadekv.connector",
+        kv_role="kv_both",
+        kv_connector_extra_config=dict(stage="full"),
+    )
+    if "model" in cfg["engine"]:
+        raise ValueError("set the weights path with io.model_config or --model")
     if "kv_transfer_config" in cfg["engine"]:
         raise ValueError("the benchmark manages kv_transfer_config")
-    if "staging_gib" in cfg:
-        if "staging_gib" in io:
-            raise ValueError("Set io.staging_gib for the instance or staging_gib per rank, not both")
-        connector["kv_connector_extra_config"]["staging_gib"] = cfg["staging_gib"]
-    elif "staging_gib" not in io:
+    if "staging_gib" not in io or "staging_gib" in cfg:
         raise ValueError("Set io.staging_gib to the instance budget in GiB")
     connector["kv_connector_extra_config"].update(
         io_config=str(out / "io.json"),
         metadata_socket=str(socket),
-        capacity=io["capacity"],
-        cache_namespace=f"benchmark-{model}-{workload}",
+        cache_namespace=f"benchmark-{weights.name}-{workload}",
         async_restore=False,
     )
     if system != "cascadekv":
         connector = dict(kv_connector="LMCacheConnectorV1", kv_role="kv_both")
     engine = dict(
-        model=str(Path(cfg["model_root"]).resolve() / name),
         dtype="bfloat16",
         tensor_parallel_size=tp,
         enforce_eager=True,
@@ -167,13 +150,14 @@ def configure(cfg, out, pool, socket, model="qwen2.5", system="cascadekv", workl
         kv_transfer_config=connector,
     )
     engine.update(cfg["engine"])
+    engine["model"] = str(weights.resolve())
     if engine["async_scheduling"] is not False or engine["enable_prefix_caching"] is not True:
         raise ValueError("use synchronous scheduling and enable prefix caching for comparisons")
     if engine["dtype"] != "bfloat16":
         raise ValueError("These examples require BF16")
     if engine["tensor_parallel_size"] != tp or engine["cpu_offload_gb"] != 0:
         raise ValueError("expected matching TP and no parameter offload")
-    if workload == "vllm" and not 0 < cfg["prompt_tokens"] <= engine["max_model_len"] - 16:
+    if workload == "vllm_benchmark" and not 0 < cfg["prompt_tokens"] <= engine["max_model_len"] - 16:
         raise ValueError("leave room for 16 generated tokens")
     io["model_config"] = str((Path(engine["model"]) / "config.json").resolve())
     return io, engine, env
@@ -222,7 +206,7 @@ def server(options, port):
 def measure(root, cfg, config, env, binding, args):
     node, mask = binding
     prefix = ["numactl", f"--physcpubind={mask}", f"--membind={node}"]
-    if args.workload == "vllm":
+    if args.workload == "vllm_benchmark":
         command = prefix + [sys.executable, str(HERE / "replay.py"), str(root),
                             str(cfg["prompt_tokens"])]
         with (root / "engine.log").open("w") as log:
@@ -255,7 +239,7 @@ def measure(root, cfg, config, env, binding, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", choices=EXAMPLES, default="qwen2.5")
+    parser.add_argument("--model", default="qwen2.5", help="example alias or local model directory")
     parser.add_argument(
         "--config", type=Path, help="override the model's benchmark.json"
     )
@@ -268,15 +252,17 @@ def main():
                         help="first SPDK run only, can destroy data on the selected devices")
     parser.add_argument("--system", choices=("cascadekv", "lmcache", "mooncake"),
                         default="cascadekv")
-    parser.add_argument("--workload", choices=("vllm", "vllm_benchmark", "sharegpt"),
-                        default="vllm")
+    parser.add_argument("--workload", choices=("vllm_benchmark", "sharegpt"),
+                        default="vllm_benchmark")
     parser.add_argument("--sharegpt", type=Path, default=os.getenv("SHAREGPT"),
                         help="original ShareGPT JSON file")
     parser.add_argument("--history", type=Path, help="shared ShareGPT reply directory")
     parser.add_argument("--port", type=int, default=18019, help="local vLLM port for ShareGPT")
     args = parser.parse_args()
-    if args.workload == "vllm_benchmark":
-        args.workload = "vllm"
+    if args.model not in EXAMPLES:
+        if not args.config:
+            parser.error("pass --config with a local model directory")
+        args.model = str(Path(args.model).resolve())
     native = args.system == "cascadekv"
     if not native and (args.spdk_profile or args.create_blobstore):
         parser.error("SPDK options apply only to CascadeKV")
@@ -287,7 +273,7 @@ def main():
         parser.error("use the mounted SSD template for LMCache and Mooncake")
     if args.create_blobstore and not raw:
         parser.error("--create-blobstore requires SPDK")
-    parent = ROOT / "build/benchmarks" / args.model / args.workload
+    parent = ROOT / "build/benchmarks" / Path(args.model).name / args.workload
     if args.workload == "sharegpt":
         args.history = (args.history or parent / "history").resolve()
         if not args.dry_run and not (args.sharegpt and args.sharegpt.is_file()):
@@ -296,7 +282,7 @@ def main():
         "disk" if args.system == "lmcache" else "mooncake_store"
     )
     parent = parent / f"{args.system}-{backend}-tp{cfg['io']['ranks']}"
-    scratch = None if raw else file_scratch(cfg, args.model)
+    scratch = None if raw else file_scratch(cfg)
     prefix = os.environ.get("CKV_PREFIX")
     meta = (Path(prefix).resolve() / "bin/ckv-meta" if prefix
             else Path(shutil.which("ckv-meta") or "ckv-meta"))
@@ -307,7 +293,7 @@ def main():
     run = dict(system=args.system, backend=backend, workload=args.workload,
                model=args.model, ranks=io["ranks"], gpus=resolved["CUDA_VISIBLE_DEVICES"],
                numa_node=cfg["numa_node"])
-    if args.workload == "vllm":
+    if args.workload == "vllm_benchmark":
         run.update(prompt_tokens=cfg["prompt_tokens"])
     else:
         run.update(history=str(args.history), source=str(args.sharegpt) if args.sharegpt else None,
@@ -323,13 +309,13 @@ def main():
         return
 
     if not Path(io["model_config"]).is_file():
-        raise RuntimeError("check model_root and engine.model")
+        raise RuntimeError("check io.model_config and the model directory")
     if native and not meta.is_file():
         raise RuntimeError("check ckv-meta and CKV_PREFIX")
     if raw:
         validate_raw(io)
     else:
-        scratch = file_scratch(cfg, args.model, io, baseline=not native)
+        scratch = file_scratch(cfg, io, baseline=not native)
     if not shutil.which("numactl"):
         raise RuntimeError("numactl is required")
     binding = cpu_binding(cfg)

@@ -42,9 +42,6 @@ int transfer(void* gpu, void* host, const int64_t* slots, int64_t layers,
     return static_cast<int>(cudaErrorInvalidValue);
   // cudaStream_t(0) is a valid producing stream. Use ordered copies there.
   if (!stream_ptr) batch = false;
-#if CUDART_VERSION < 13000
-  if (batch) return static_cast<int>(cudaErrorNotSupported);
-#endif
   // Retain descriptor capacity, not source/destination memory ownership. CUDA
   // consumes the host descriptor arrays during the API call; staging remains
   // owned by the caller until its stream completion event fires.
@@ -114,7 +111,6 @@ int transfer(void* gpu, void* host, const int64_t* slots, int64_t layers,
     }
   }
   if (plan.sizes.empty()) return static_cast<int>(cudaSuccess);
-#if CUDART_VERSION >= 13000
   if (batch) {
     cudaMemcpyAttributes attr{};
     attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
@@ -125,7 +121,6 @@ int transfer(void* gpu, void* host, const int64_t* slots, int64_t layers,
     if (status == cudaSuccess) *copies = plan.sizes.size();
     return static_cast<int>(status);
   }
-#endif
   for (size_t i = 0; i < plan.sizes.size(); ++i) {
     status = cudaMemcpyAsync(
         plan.dsts[i], plan.srcs[i], plan.sizes[i],

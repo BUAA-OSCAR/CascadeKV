@@ -24,15 +24,15 @@ int main(int argc, char** argv) try {
   bool multi = async || phase == "multi";
   bool read = multi || staged || phase == "read" || phase == "skip" || overflow || phase == "bounded";
   bool mla = cfg.single_mla();
-  int tp = cfg.ranks, layers = mla ? 27 : 48;
-  int width = mla ? 1152 : 2048 / tp;
+  int tp = cfg.ranks, layers = cfg.layers;
+  int width = cfg.row_bytes();
   size_t bytes = cfg.block_bytes;
   auto engine = "cross-tp-" + std::to_string(getpid());
   ckv::Metadata index(argv[2], argv[1], engine, "portable-test", -1, tp, 4);
   std::vector<ckv::Ticket> held;
   if (phase == "bounded") {
     auto a = index.acquire({"a"});
-    CHECK(cfg.mla_slots == 1 && a.size() == 1 && a[0].flight);
+    CHECK(cfg.staging.mla_slots == 1 && a.size() == 1 && a[0].flight);
     auto joined = index.acquire({"a", key});
     CHECK(joined.size() == 1 && joined[0].flight == a[0].flight);
     index.cancel(a);
@@ -41,7 +41,7 @@ int main(int argc, char** argv) try {
   }
   if (overflow) {
     held = index.acquire({"a"});
-    CHECK(held.size() == 1 && held[0].flight && cfg.mla_slots == 1);
+    CHECK(held.size() == 1 && held[0].flight && cfg.staging.mla_slots == 1);
   }
   auto found = index.acquire({key});
   if (phase == "miss") {
@@ -51,7 +51,8 @@ int main(int argc, char** argv) try {
   CHECK(found.size() == size_t(read));
   auto ticket = read ? found.at(0) : index.reserve({key}).at(0);
   CHECK(ticket.generation && (!read || bool(ticket.stage) == staged));
-  if (read && mla && !staged) CHECK(bool(ticket.flight) == (cfg.mla_slots && !overflow));
+  if (read && mla && !staged)
+    CHECK(bool(ticket.flight) == (cfg.staging.mla_slots && !overflow));
   Op op{ticket.generation, ticket.slot, phase == "skip" ? 37u : 0u,
         {}, ticket.lease, ticket.flight, ticket.stage};
   for (int i = 0; i < 16; ++i) op.pages[i] = (i * 7 + (read ? 5 : 1)) % 16;
@@ -168,7 +169,7 @@ int main(int argc, char** argv) try {
     }
   }
   if (read) {
-    CHECK(physical == (staged ? 0 : mla ? total : (48ull << 20)));
+    CHECK(physical == (staged ? 0 : mla ? total : cfg.disk_bytes()));
     std::printf("verified one logical read: %lu bytes\n", physical);
   }
   if (overflow) index.cancel(held);

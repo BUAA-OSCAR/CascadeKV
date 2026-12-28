@@ -32,9 +32,9 @@ or a service restart.
 
 ## Quickstart
 
-Choose one storage backend. Both guides use **Qwen2.5-14B on one GPU**
-with vLLM 0.18.0. Each takes you from installation to a cache hit after
-restarting vLLM and the metadata service.
+Run **Qwen2.5-14B** with vLLM 0.18.0. For one Ascend NPU, follow the
+[vLLM-Ascend guide](docs/ascend.md). For one NVIDIA GPU, choose a storage
+backend below to verify cache reuse after a restart.
 
 | Your storage | Start here |
 | --- | --- |

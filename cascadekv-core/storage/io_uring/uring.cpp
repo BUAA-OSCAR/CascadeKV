@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "file_blob.h"
+#include "ckv/shard.h"
 #include "stats.h"
 #include <liburing.h>
 #include <fcntl.h>
@@ -81,11 +82,12 @@ struct ckv_io {
       : cfg(std::move(p)),
         pool(cfg, name, false),
         chunk(cfg.chunk_bytes()),
-        stride(cfg.slot_bytes()),
+        stride(cfg.block_bytes),
         rank(r) {
-    stage.map(ckv::file::stage_bytes(cfg), pool.stage);
-    if (cfg.mla_slots)
-      mla.map(ckv::file::mla_span(cfg), pool.stage, ckv::file::stage_bytes(cfg) + 4096);
+    stage.map(cfg.write_bytes(), pool.stage);
+    if (cfg.staging.mla_slots)
+      mla.map(ckv::file::mla_span(cfg), pool.stage,
+              cfg.write_bytes() + cfg.staging_limits.header);
     if (cfg.shared_reads()) splits.resize(cfg.capacity);
     active.reserve(records.size());
     for (auto& q : records) free.push_back(&q);
@@ -106,7 +108,8 @@ struct ckv_io {
     auto writer = cfg.pages() ? id >> 32 : cfg.ranks;
     if (cfg.pages() && (!ckv::Profile::page_tp(writer) || (write && writer != cfg.ranks)))
       return -EINVAL;
-    const bool pooled = !write && cfg.mla_slots && region >= (1ull << 16);
+    const bool pooled =
+        !write && cfg.staging.mla_slots && region >= (1ull << 16);
     const bool split = !pooled && !write && cfg.shared_read(id);
     id = cfg.physical(id);
     if (!id || id > cfg.extent_count() || !out || !len ||
@@ -118,10 +121,12 @@ struct ckv_io {
                    off / stride % cfg.shards() != rank))
       return -EINVAL;
     if (pooled) {
-      if (ckv::Profile::mla_slot(region) >= cfg.mla_slots ||
-          off != ckv::Profile::mla_slot(region) * stride + pos ||
-          len != std::min(chunk, stride - pos)) return -EINVAL;
-    } else if (!shared && region != (split ? 3u : 1u)) return -EINVAL;
+      if (ckv::mla_slot(region) >= cfg.staging.mla_slots ||
+          off != ckv::mla_slot(region) * stride + pos ||
+          len != std::min(chunk, stride - pos))
+        return -EINVAL;
+    } else if (!shared && region != (split ? CKV_SPLIT_REGION : 1u))
+      return -EINVAL;
     auto& mem = pooled ? mla : split ? splits[id - 1] : (shared ? stage : local);
     if (!mem.base || off > mem.size || len > mem.size - off ||
         off % stride != pos || (split && off != pos))
@@ -131,12 +136,12 @@ struct ckv_io {
     uint64_t logical = len;
     uint32_t* fence = nullptr;
     if (split) {
-      // MLA consumers all use the same bytes. Qwen consumers instead
+      // MLA consumers all use the same bytes. GQA consumers instead
       // select different heads from one wider source shard.
       if (cfg.pages()) {
-        const uint64_t ratio = cfg.ranks / writer;
-        pos = off = (rank / ratio * stride + pos) * ratio;
-        len *= ratio;
+        auto range = ckv::page_range(stride, cfg.ranks, rank, writer, pos, len);
+        pos = off = range.offset;
+        len = range.length;
       }
       fence = reinterpret_cast<uint32_t*>(mem.base + cfg.disk_bytes()) + pos / 4096;
     } else if (cfg.pages()) {
@@ -319,35 +324,13 @@ extern "C" int ckv_open(const char* path, uint32_t rank, uint32_t ranks,
   return -EINVAL;
 }
 
-extern "C" int ckv_get_layout(ckv_io_t* c, ckv_layout* out) {
-  if (!c || !out) return -EINVAL;
-  *out = {c->cfg.block_bytes,
-          4096,
-          c->cfg.block_bytes * c->cfg.capacity,
-          false,
-          c->cfg.cores[c->rank],
-          c->mla.base,
-          c->cfg.mla_bytes(),
-          c->chunk,
-          c->stage.base,
-          c->stage.size,
-          c->cfg.read_qd,
-          c->cfg.private_for(c->rank),
-          c->cfg.mla_restore_high_priority,
-          c->cfg.mla_batch_dma,
-          c->cfg.kbudget_bytes,
-          c->cfg.single_mla(), c->cfg.pages(),
-          c->stride,
-          c->cfg.primary_only()};
-  return 0;
-}
-extern "C" int ckv_split_map(ckv_io_t* c, uint64_t ref, void** addr) {
+static int map_split(ckv_io_t* c, uint64_t ref, void** addr) {
   const auto id = c->cfg.physical(ref);
   if (!id || id > c->splits.size() || !c->cfg.shared_read(ref) || !addr) return -EINVAL;
   auto& m = c->splits[id - 1];
   if (m.base) return -EBUSY;
   auto off = ckv::file::split_offset(c->cfg, id - 1);
-  const auto length = ckv::file::split_span(c->cfg);
+  const auto length = ckv::split_span(c->cfg);
   int rc;
   do { rc = posix_fallocate(c->pool.stage, off, length); } while (rc == EINTR);
   if (rc) return -rc;
@@ -358,7 +341,7 @@ extern "C" int ckv_split_map(ckv_io_t* c, uint64_t ref, void** addr) {
   m.size = length;
   return 0;
 }
-extern "C" int ckv_split_unmap(ckv_io_t* c, uint64_t ref) {
+static int unmap_split(ckv_io_t* c, uint64_t ref) {
   const auto id = c->cfg.physical(ref);
   if (!id || id > c->splits.size()) return -EINVAL;
   return c->splits[id - 1].release();
@@ -403,4 +386,20 @@ extern "C" int ckv_maintain(ckv_io_t* c) {
 }
 extern "C" void ckv_close(ckv_io_t* c) {
   delete c;
+}
+
+extern "C" int ckv_get_layout(ckv_io_t* c, ckv_layout* out) {
+  if (!c || !out) return -EINVAL;
+  *out = {c->cfg.block_bytes,
+          4096,
+          c->cfg.block_bytes * c->cfg.capacity,
+          c->cfg.cores[c->rank],
+          c->mla.base,
+          c->cfg.mla_bytes(),
+          c->chunk,
+          c->stage.base,
+          c->stage.size,
+          c->cfg.read_qd};
+  out->split = {map_split, unmap_split};
+  return 0;
 }

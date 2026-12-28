@@ -45,12 +45,11 @@ void receive(int fd, Message& m) {
 void worker(int fd, int rank, const std::string& name, const std::string& cfg,
             const std::string& socket) {
   auto spec = ckv::Profile::load(cfg.c_str());
-  bool mla = spec.block_bytes == 7776 * 1024;
-  int layers = mla ? 27 : 48;
-  int width = mla ? 1152 : (spec.block_bytes == (24ull << 20) ? 1024 : 512);
-  ok(spec.ranks == 2 && spec.capacity >= uint32_t(blocks) &&
-         spec.block_bytes == size_t(layers * width * 256 * (mla ? 1 : 2)),
-     "use TP2 with 12/24 MiB NHD or 7776 KiB MLA");
+  const bool mla = spec.single_mla();
+  const int layers = spec.layers;
+  const int width = spec.row_bytes();
+  ok(spec.ranks == 2 && spec.capacity >= uint32_t(blocks),
+     "use a TP2 profile with room for the test blocks");
   size_t size = spec.block_bytes * blocks;
   gpu(cudaSetDevice(rank));
   void* pool;
@@ -59,7 +58,7 @@ void worker(int fd, int rank, const std::string& name, const std::string& cfg,
   for (int i = 0; i < (mla ? layers : 1); ++i)
     ptrs.push_back(uintptr_t(pool) + i * (size / layers));
   std::vector<uint64_t> expected(size / 8);
-  uint64_t state = 1 + (spec.replicated ? 0 : rank);
+  uint64_t state = 1 + (spec.primary_only() ? 0 : rank);
   for (auto& x : expected) {
     state = state * 6364136223846793005ull + 1;
     x = state;
@@ -67,7 +66,7 @@ void worker(int fd, int rank, const std::string& name, const std::string& cfg,
   {
     Worker w({rank, 2, rank, 16, layers, width, pages, int(spec.capacity),
               std::max<uint64_t>(256ull << 20, size), Stage::Full, cfg, name,
-              ptrs, async_restore, socket, "roundtrip"});
+              ptrs, async_restore, socket, "roundtrip", 0, mla});
     send_msg(fd, {'I', {}});
     while (true) {
       Message m;
@@ -276,7 +275,7 @@ int main(int argc, char** argv) try {
     auto elapsed = std::chrono::duration<double>(Clock::now() - start).count();
     if (baseline) target.index.cancel(tickets);
     target.run('F');  // Keep one trial's completions out of the next one.
-    ok(actual == bytes * ((spec.replicated && !baseline) ? 1 : 2),
+    ok(actual == bytes * ((spec.primary_only() && !baseline) ? 1 : 2),
        "unexpected SSD read volume");
     if (i)
       (baseline ? independent : samples).push_back(elapsed);
@@ -285,11 +284,11 @@ int main(int argc, char** argv) try {
     if (!i || i == 10) target.run('V');
   };
   for (int i = 0; i < 11; ++i) {
-    if (spec.replicated && i % 2) trial(true, i);
+    if (spec.primary_only() && i % 2) trial(true, i);
     trial(false, i);
-    if (spec.replicated && !(i % 2)) trial(true, i);
+    if (spec.primary_only() && !(i % 2)) trial(true, i);
   }
-  if (spec.block_bytes == 7776 * 1024) {
+  if (spec.single_mla()) {
     target.run('Z');
     auto plan = plan_for(acquire(target.index));
     plan.front().skip = 37;
@@ -299,7 +298,7 @@ int main(int argc, char** argv) try {
     printf("MLA prefix check passed skip=37 chunk_bytes=%lu\n",
            spec.chunk_bytes());
   }
-  if (spec.replicated && reader) {
+  if (spec.primary_only() && reader) {
     writer.run('Z');
     reader->run('Z');
     // The second engine consumes the same windows after the first TP
@@ -333,9 +332,9 @@ int main(int argc, char** argv) try {
       "PASS mode=%s async=%d replicated=%d blocks=%d bytes_per_rank=%lu "
       "iterations=%zu "
       "mean_ms=%.3f logical_gib_s=%.3f\n",
-      reader ? "multi-engine" : "single-engine", async_restore, spec.replicated,
-      blocks, spec.block_bytes * blocks, samples.size(), 1000 * sec,
-      2. * blocks * spec.block_bytes / sec / (1ull << 30));
+      reader ? "multi-engine" : "single-engine", async_restore,
+      spec.primary_only(), blocks, spec.block_bytes * blocks, samples.size(),
+      1000 * sec, 2. * blocks * spec.block_bytes / sec / (1ull << 30));
 } catch (const std::exception& e) {
   fprintf(stderr, "roundtrip: %s\n", e.what());
   return 1;

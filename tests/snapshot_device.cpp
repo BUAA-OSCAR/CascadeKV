@@ -17,8 +17,7 @@ class TestDevice final : public SnapshotDevice {
     auto path = std::getenv("CKV_TEST_MEDIA");
     fd =
         path ? open(path, O_RDWR | O_CREAT, 0600) : memfd_create("snapshot", 0);
-    if (fd < 0 ||
-        ftruncate(fd, Snapshot::reserved(cfg.capacity, cfg.disk_shards(), stripe)))
+    if (fd < 0 || ftruncate(fd, Snapshot::reserved(cfg.capacity, stripe)))
       throw std::runtime_error("cannot open test snapshot");
   }
   ~TestDevice() override { close(fd); }

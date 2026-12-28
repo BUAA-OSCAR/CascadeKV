@@ -12,15 +12,19 @@ import time
 
 
 def infer(model, connector):
+    from cascadekv import _cascadekv as native
     from vllm import LLM, SamplingParams
     from vllm.config import KVTransferConfig
 
+    config = json.loads(connector.read_text())
+    profile = config["kv_connector_extra_config"]["io_config"]
+    _, _, capacity, slots, _ = native.profile_geometry(profile)
     engine = LLM(
         model=model, tensor_parallel_size=1, dtype="bfloat16",
         max_model_len=4096, gpu_memory_utilization=0.865, block_size=16,
         max_num_seqs=4, enable_prefix_caching=True, async_scheduling=False,
         enforce_eager=True, disable_log_stats=False,
-        kv_transfer_config=KVTransferConfig(**json.loads(connector.read_text())),
+        kv_transfer_config=KVTransferConfig(**config),
     )
 
     def generate(token, count):
@@ -30,9 +34,10 @@ def infer(model, connector):
         )[0]
 
     first = generate(42, 512)
-    # Displace both shared slots. Capacity 28 keeps these keys on SSD.
-    for k in range(3):
-        generate(500 + k, 1792)
+    # Evict both staging hits without evicting the original SSD keys.
+    assert slots + 2 <= capacity
+    for k in range(0, slots, 7):
+        generate(500 + k, min(7, slots - k) * native.BLOCK_TOKENS)
         time.sleep(0.5)
     time.sleep(2)
     if not engine.reset_prefix_cache(reset_connector=False):
@@ -62,10 +67,14 @@ def main():
         cfg = json.loads((sample / "benchmark.json").read_text())["io"]
         # Keep the trace fixture small even when the service template changes.
         cfg.pop("capacity_gib", None)
-        cfg.update(capacity=28, staging_gib=1)
-        cfg["auto_calibrate"] = False  # Fixed 1 MiB trace assertions.
+        cfg.update(capacity=132, staging_gib=1)
+        cfg["auto_calibrate"] = False
         cfg["storage_path"] = str(root / "pool")
         cfg["model_config"] = str(args.model.resolve() / "config.json")
+        from cascadekv import _cascadekv as native
+        profile.write_text(json.dumps(cfg))
+        _, block_bytes, _, slots, _ = native.profile_geometry(str(profile))
+        cfg["capacity"] = slots + 2
         profile.write_text(json.dumps(cfg))
         opts = json.loads((sample / "connector.json").read_text())
         opts["kv_connector_extra_config"].update(io_config=str(profile), metadata_socket=str(sock))
@@ -91,8 +100,8 @@ def main():
         reads = [int(r["bytes"]) for r in rows if r["kind"] == "R"]
         writes = [int(r["bytes"]) for r in rows if r["kind"] == "W"]
         print("trace reads", len(reads), sum(reads), "writes", len(writes), sum(writes))
-        if reads != [1 << 20] * 96 or not writes:
-            raise RuntimeError("expected exactly two 48 MiB blocks read from storage")
+        if sum(reads) != 2 * block_bytes or not writes:
+            raise RuntimeError("expected exactly two KV blocks read from storage")
         print("PASS TP=1 io_uring external KV restore")
 
 

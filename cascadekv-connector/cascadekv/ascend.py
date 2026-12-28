@@ -28,7 +28,7 @@ class DeviceAdapter:
             key.ndim != 4
             or value.ndim != 4
             or key.shape[:2] != value.shape[:2]
-            or key.dtype not in (torch.float16, torch.bfloat16)
+            or (not self._mla and key.shape != value.shape)
             or any(
                 k.shape != key.shape
                 or v.shape != value.shape
@@ -47,7 +47,7 @@ class DeviceAdapter:
         ):
             raise ValueError("Expected Ascend KV tensors in NCHW or ND format")
         widths = [t.shape[2] * t.shape[3] * t.element_size() for t in (key, value)]
-        self._register(pools, len(layers), blocks, page, *widths)
+        self._register(pools, len(layers), blocks, page, *widths, heads=key.shape[2])
 
     def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs):
         pass  # Separate K/V planes are gathered together after forward.

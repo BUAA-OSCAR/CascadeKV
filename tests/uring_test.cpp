@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Standalone test only creates files under a new temporary directory.
+#include "model_fixture.h"
 #include "file_blob.h"
 #include "ckv/snapshot.h"
 #include "stats.h"
 #include "ckv/io.h"
 #include <filesystem>
+#include <fcntl.h>
 #include <fstream>
 #include <cstdio>
 #include <cstring>
@@ -38,21 +40,23 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
   Scratch tmp;
   const auto config = tmp.path / "io.json";
   auto path = tmp.path / "store";
+  TestModel model;
   std::ofstream file_config(config);
   file_config << R"({"backend":"io_uring","storage_path":)" << path
-              << R"(,"block_bytes":)" << block << R"(,"capacity":)" << capacity
-              << R"(,"read_qd":32,"ranks":1,
+              << R"(,"model_config":)"
+              << (block == 48 * MiB ? model.gqa(48, 8, 128)
+                                    : model.mla(27, 512, 64))
+              << R"(,"capacity":)" << capacity << R"(,"read_qd":32,"ranks":1,
          "read_priority":)"
               << std::boolalpha << priority
               << R"(,"cores":[0],"snapshot_core":1)";
   if (control_us)
-    file_config << R"(,"chunk_sizing":{"method":"paper","ssd_gib_s":8,)"
+    file_config << R"(,"chunk_sizing":{"method":"calibrated","ssd_gib_s":8,)"
                 << R"("h2d_gib_s":16,"dseq_kib":128,"ssd_count":2,)"
                 << R"("stripe_kib":128,"control_us":)" << control_us << "}";
   file_config << "}";
   file_config.close();
   auto cfg = Profile::load(config.c_str());
-  REQUIRE(cfg.kbudget_bytes == 0);
   auto base = [&] {
     std::ifstream in(config);
     return std::string(std::istreambuf_iterator<char>(in), {});
@@ -84,28 +88,9 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
     }
     REQUIRE(rejected);
   }
-  auto with_budget = [&](const char* value) {
-    std::ofstream(config) << base << R"(,"kbudget_mib":)" << value << "}";
-    return Profile::load(config.c_str());
-  };
-  REQUIRE(with_budget("0").identity() == cfg.identity());
-  for (auto bad : {"-1", "null", "1.5", "true", R"("96")", "2147483648", "1"}) {
-    if (expected_piece <= MiB && std::string(bad) == "1") continue;
-    bool rejected = false;
-    try {
-      with_budget(bad);
-    } catch (const std::invalid_argument&) {
-      rejected = true;
-    }
-    REQUIRE(rejected);
-  }
-  auto limited = with_budget("96");
-  REQUIRE(limited.kbudget_bytes == 96 * MiB);
-  REQUIRE(limited.identity() != cfg.identity());
-  REQUIRE(limited.storage_identity() == cfg.storage_identity());
-  std::ofstream(config) << base << R"(,"kbudget_mib":96})";
+  std::ofstream(config) << base << "}";
   auto name = "test-" + std::to_string(getpid());
-  auto piece = cfg.chunk_bytes(), stride = cfg.slot_bytes();
+  auto piece = cfg.chunk_bytes(), stride = cfg.block_bytes;
   REQUIRE(piece == expected_piece && stride == block);
   REQUIRE(file::blocks_per_blob(stride) == last);
   auto distance = [&](uint64_t n) {
@@ -120,17 +105,15 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
           !file::locate(capacity, stride).offset);
   auto device = open_snapshot_device(cfg, name);
   const auto identity = cfg.storage_identity();
-  Snapshot state(*device, capacity, 1, identity);
+  Snapshot state(*device, capacity, identity);
   REQUIRE(state.load().empty());
   ckv_io_t* c = nullptr;
   REQUIRE(!ckv_open(config.c_str(), 0, 1, name.c_str(), &c));
   std::unique_ptr<ckv_io_t, decltype(&ckv_close)> owner(c, ckv_close);
   ckv_layout layout{};
   REQUIRE(!ckv_get_layout(c, &layout));
-  REQUIRE(layout.slot_bytes == stride && layout.read_qd == 32);
-  REQUIRE(layout.kbudget_bytes == 96 * MiB);
-  REQUIRE(layout.mla_restore_high_priority);
-  REQUIRE(layout.mla_batch_dma);
+  REQUIRE(layout.block_bytes == stride && layout.read_qd == 32);
+  REQUIRE(layout.split.map && layout.split.unmap);
   void* buf;
   uint64_t ref, id;
   REQUIRE(!ckv_alloc(c, 2 * stride, &buf, &ref));
@@ -235,8 +218,8 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
   REQUIRE(device->retire(retiring) && retiring.empty());
   REQUIRE(!device->retire(retiring) &&
           retiring == std::vector<uint32_t>({3, 4}));
-  state.save({{0, 1, "key-a", {cfg.tagged(last)}}});  // A, generation 2
-  state.save({{1, 2, "key-b", {cfg.tagged(capacity)}}});  // B, generation 3
+  state.save({{0, 1, "key-a", cfg.tagged(last)}});      // A, generation 2
+  state.save({{1, 2, "key-b", cfg.tagged(capacity)}});  // B, generation 3
   device.reset();
   REQUIRE(fs::exists(path / "layout"));
   auto wrong = cfg;
@@ -248,7 +231,7 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
   } catch (const std::runtime_error& e) {
     mixed = std::string(e.what()).find("incompatible KV geometry") != std::string::npos;
   }
-  REQUIRE(mixed && !fs::exists(path / wrong.calibration_name()));
+  REQUIRE(mixed && !fs::exists(path / file::calibration_name(wrong)));
   auto pages = cfg;
   pages.format = Profile::Format::Pages;
   pages.block_bytes = 48 * MiB;
@@ -257,7 +240,7 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
     session.ranks = tp;
     session.block_bytes /= tp;
     REQUIRE(session.storage_identity() == pages.storage_identity());
-    REQUIRE(session.disk_shards() == 1 && session.shards() == tp);
+    REQUIRE(session.shards() == tp);
     REQUIRE(session.disk_bytes() == 48 * MiB);
     REQUIRE(session.physical(session.tagged(5)) == 5);
     REQUIRE(session.tagged(5) >> 32 == tp);
@@ -271,7 +254,7 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
     pages.auto_calibrate = false;
     auto page_device = open_snapshot_device(pages, name + "-pages");
     const auto page_key = pages.storage_identity();
-    Snapshot s(*page_device, 2, 1, page_key);
+    Snapshot s(*page_device, 2, page_key);
     auto invalid = [&](const std::vector<IndexRow>& rows) {
       try {
         s.save(rows);
@@ -280,10 +263,10 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
       }
       return false;
     };
-    REQUIRE(invalid({{0, 1, "bad-tp", {(3ull << 32) | 1}}}));
-    REQUIRE(invalid({{0, 1, "no-tp", {1}}}));
-    REQUIRE(invalid({{0, 1, "a", {(1ull << 32) | 1}},
-                     {1, 2, "alias", {(8ull << 32) | 1}}}));
+    REQUIRE(invalid({{0, 1, "bad-tp", (3ull << 32) | 1}}));
+    REQUIRE(invalid({{0, 1, "no-tp", 1}}));
+    REQUIRE(invalid(
+        {{0, 1, "a", (1ull << 32) | 1}, {1, 2, "alias", (8ull << 32) | 1}}));
   }
   REQUIRE(!Profile::page_tp(0) && !Profile::page_tp(3) && !Profile::page_tp(16));
   {
@@ -300,7 +283,7 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
     REQUIRE(two.disk_bytes() == latent.disk_bytes());
     REQUIRE(two.extent_count() == capacity);
     REQUIRE(two.shards() == 1);
-    REQUIRE(two.calibration_name() != latent.calibration_name());
+    REQUIRE(file::calibration_name(two) != file::calibration_name(latent));
     two.ranks = 1;
     two.block_bytes = latent.block_bytes;
     REQUIRE(two.identity() != latent.identity());
@@ -309,8 +292,8 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
   device = open_snapshot_device(cfg, name);
   bool wrong_layout = false;
   try {
-    auto legacy = "uring-v1/" + identity.substr(9);
-    Snapshot(*device, capacity, 1, legacy).load();
+    auto mismatch = identity + "/other";
+    Snapshot(*device, capacity, mismatch).load();
   } catch (const std::runtime_error&) {
     wrong_layout = true;
   }
@@ -319,17 +302,17 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
   auto meta = path / "metadata";
   fs::resize_file(meta / "snapshot_B.dat", 4097);
   device = open_snapshot_device(cfg, name);
-  Snapshot recovered(*device, capacity, 1, identity);
+  Snapshot recovered(*device, capacity, identity);
   auto rows = recovered.load();
   REQUIRE(rows.size() == 1 && rows[0].key == "key-a" &&
-          rows[0].extents.at(0) == cfg.tagged(last));
+          rows[0].extent == cfg.tagged(last));
   device.reset();
   for (auto filename : {"snapshot_A.dat", "snapshot_B.dat"})
     fs::resize_file(meta / filename, 0);
   device = open_snapshot_device(cfg, name);
   bool rejected = false;
   try {
-    Snapshot(*device, capacity, 1, identity).load();
+    Snapshot(*device, capacity, identity).load();
   } catch (const std::runtime_error&) {
     rejected = true;
   }
@@ -342,61 +325,64 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
 void staging_budget() {
   Scratch tmp;
   auto path = tmp.path / "budget.json";
+  TestModel model;
   auto profile = [&](bool mla, std::string fields) {
     std::ofstream out(path);
     out << R"({"backend":"io_uring","storage_path":)" << (tmp.path / "pool")
         << R"(,"capacity":8192,"ranks":2,"cores":[0,1],"snapshot_core":2,)"
         << R"("read_priority":true,"auto_calibrate":false,)"
-        << (mla ? R"("block_bytes":7962624)"
-                : R"("block_bytes":25165824)")
-        << fields << "}";
+        << R"("model_config":)"
+        << (mla ? model.mla(27, 512, 64) : model.gqa(48, 8, 128)) << fields
+        << "}";
     out.close();
     return Profile::load(path.c_str());
   };
   auto original = profile(true, "");
-  REQUIRE(!original.private_staging && original.mla_slots == 1348);
+  REQUIRE(!original.staging.private_bytes &&
+          original.staging.mla_slots == 1348);
   REQUIRE(original.primary_only() && original.shards() == 1);
   REQUIRE(profile(true, R"(,"mla_balanced_reads":true)").identity() == original.identity());
   auto check_total = [](const Profile& p) {
     auto used = file::split_offset(p, 0);
+    REQUIRE(used == p.staging.shared_bytes);
     for (uint32_t r = 0; r < p.ranks; ++r) used += p.private_for(r);
-    REQUIRE(used <= p.staging_total);
+    REQUIRE(used <= p.staging.total);
     return used;
   };
   auto q = profile(false, R"(,"staging_gib":50)");
-  REQUIRE(!q.mla_slots && q.write_slots() == 21);
+  REQUIRE(!q.staging.mla_slots && q.staging.writes == 21);
   REQUIRE(q.private_for(0) == 1045 * 24 * MiB && q.private_for(1) == q.private_for(0));
-  REQUIRE(q.staging_total - check_total(q) < 2 * q.block_bytes);
+  REQUIRE(q.staging.total - check_total(q) < 2 * q.block_bytes);
   REQUIRE(q.pages() && q.disk_bytes() == 48 * MiB);
-  for (const auto* mode : {"native-v3", "page", "deepseek-v2-lite-v3", "unknown"}) {
-    bool rejected = false;
-    try {
-      profile(false, std::string(R"(,"storage_layout":")") + mode + "\"");
-    } catch (const std::invalid_argument&) { rejected = true; }
-    REQUIRE(rejected);
-  }
   for (uint64_t n : {0u, 1u, 8192u}) {
-    auto plan = file::split_plan(q, n);
+    auto plan = q.staging.split_plan(q, n);
     REQUIRE(plan.windows <= n && plan.private_bytes > 0);
-    REQUIRE(file::split_offset(q, plan.windows) + q.ranks * plan.private_bytes <= q.staging_total);
-    if (!n) REQUIRE(!plan.windows && plan.private_bytes == q.private_staging);
-    else REQUIRE(plan.windows && plan.private_bytes < q.private_staging);
+    REQUIRE(file::split_offset(q, plan.windows) +
+                q.ranks * plan.private_bytes <=
+            q.staging.total);
+    if (!n)
+      REQUIRE(!plan.windows && plan.private_bytes == q.staging.private_bytes);
+    else
+      REQUIRE(plan.windows && plan.private_bytes < q.staging.private_bytes);
   }
   auto d = profile(true, R"(,"staging_gib":50)");
-  REQUIRE(d.mla_slots == 5848 && d.write_slots() == 128);
+  REQUIRE(d.staging.mla_slots == 5848 && d.staging.writes == 128);
   REQUIRE(d.private_for(0) == 674 * d.block_bytes && d.private_for(1) == 0);
   REQUIRE(original.storage_identity() == d.storage_identity());
   REQUIRE(original.identity() != d.identity());
   check_total(d);
   auto larger = d;
-  ++larger.mla_slots;
-  REQUIRE(file::split_offset(larger, 0) + d.private_staging > d.staging_total);
+  ++larger.staging.mla_slots;
+  REQUIRE(file::split_offset(larger, 0) + d.staging.private_bytes >
+          d.staging.total);
   auto custom = profile(true, R"(,"staging_gib":20,"mla_read_pool_mib":10240)");
-  REQUIRE(custom.mla_slots == original.mla_slots && custom.private_for(1) == 0);
-  REQUIRE(custom.staging_total - check_total(custom) < custom.block_bytes);
+  REQUIRE(custom.staging.mla_slots == original.staging.mla_slots &&
+          custom.private_for(1) == 0);
+  REQUIRE(custom.staging.total - check_total(custom) < custom.block_bytes);
   for (bool mla : {true, false}) {
     auto tiny = profile(mla, R"(,"staging_gib":1)");
-    REQUIRE(tiny.write_slots() && tiny.private_for(0) && (!mla || tiny.mla_slots));
+    REQUIRE(tiny.staging.writes && tiny.private_for(0) &&
+            (!mla || tiny.staging.mla_slots));
     check_total(tiny);
   }
   for (auto bad : {R"(,"mla_balanced_reads":false)",
@@ -414,12 +400,10 @@ void layouts() {
   auto dir = tmp.path / "files";
   auto config = tmp.path / "io.json";
   auto model = tmp.path / "config.json";
-  auto load = [&](unsigned tp, uint64_t bytes,
-                  const char* size = R"(,"capacity":2)") {
+  auto load = [&](unsigned tp, const char* size = R"(,"capacity":2)") {
     std::ofstream(config)
         << R"({"backend":"io_uring","storage_path":)" << dir
         << R"(,"model_config":)" << model
-        << (bytes ? ",\"block_bytes\":" + std::to_string(bytes) : "")
         << R"(,"ranks":)" << tp
         << size << R"(,"cores":)" << (tp == 1 ? "[0]" : "[0,1]")
         << R"(,"snapshot_core":2,"read_priority":true,"auto_calibrate":false})";
@@ -431,38 +415,63 @@ void layouts() {
     REQUIRE(rejected);
   };
   std::ofstream(model) << R"({"num_hidden_layers":48,"num_attention_heads":40,"hidden_size":5120,"num_key_value_heads":8})";
-  REQUIRE(load(2, 0).block_bytes == 24 * MiB);
-  auto p = load(1, 48 * MiB);
-  auto q = load(2, 24 * MiB);
+  // Generated profiles supply model_config instead of an explicit block size.
+  auto inferred = load(2, R"(,"capacity_gib":1,"chunk_sizing":{
+      "control_us":0.25,"ssd_gib_s":8,"h2d_gib_s":16,
+      "dseq_kib":128,"ssd_count":2,"stripe_kib":128})");
+  REQUIRE(inferred.block_bytes == 24 * MiB);
+  {
+    file::Fd fd(open(config.c_str(), O_RDONLY), "open calibration output");
+    REQUIRE(!file::validate_probe(inferred, fd).empty());
+  }
+  auto p = load(1);
+  auto q = load(2);
   REQUIRE(p.pages() && p.storage_identity() == q.storage_identity());
-  auto one = load(1, 48 * MiB, R"(,"capacity_gib":1)");
+  auto one = load(1, R"(,"capacity_gib":1)");
   REQUIRE(one.capacity == 21);
-  REQUIRE(one.storage_identity() == load(2, 24 * MiB, R"(,"capacity":21)").storage_identity());
-  REQUIRE(load(2, 24 * MiB, R"(,"capacity_gib":512)").capacity == 10922);
+  REQUIRE(one.storage_identity() ==
+          load(2, R"(,"capacity":21)").storage_identity());
+  REQUIRE(load(2, R"(,"capacity_gib":512)").capacity == 10922);
   for (auto invalid : {"", R"(,"capacity":2,"capacity_gib":1)",
                        R"(,"capacity_gib":0)", R"(,"capacity_gib":-1)",
                        R"(,"capacity_gib":true)", R"(,"capacity_gib":0.5)",
                        R"(,"capacity_gib":2147483648)", R"(,"capacity_gib":17179869184)"})
-    reject([&] { load(1, 48 * MiB, invalid); });
-  reject([&] { load(1, 7962624); });
-  reject([&] { load(1, 47 * MiB); });
+    reject([&] { load(1, invalid); });
   std::ofstream(model) << R"({"num_hidden_layers":48,"num_attention_heads":40,"head_dim":256,"num_key_value_heads":4})";
-  reject([&] { load(1, 48 * MiB); });  // Same size, different KV shape.
+  auto wide = load(1);
+  REQUIRE(wide.storage_identity() != p.storage_identity());
+  REQUIRE(wide.storage_identity() == load(2).storage_identity());
+  std::ofstream(model)
+      << R"({"text_config":{"num_hidden_layers":16,"num_attention_heads":8,"hidden_size":768,"kv_lora_rank":null,"head_dim":null}})";
+  auto mha = load(2);
+  REQUIRE(mha.kv_heads == 8 && mha.head_dim == 96 &&
+          mha.block_bytes == 6 * MiB);
+  wide.validate_view(false, 48, 4, 2048, 0);
+  reject([&] { wide.validate_view(false, 48, 8, 2048, 0); });
+  reject([&] { wide.validate_view(false, 24, 4, 4096, 4096); });
+  std::ofstream(model)
+      << R"({"num_hidden_layers":16,"num_attention_heads":8,"head_dim":128,"num_key_value_heads":1})";
+  reject([&] { load(2); });  // Replicated GQA heads are unsupported.
   std::ofstream(model) << R"({"text_config":{"num_hidden_layers":27,"kv_lora_rank":512,"qk_rope_head_dim":64}})";
-  REQUIRE(load(1, 7962624, R"(,"capacity_gib":512)").capacity == 69042);
-  REQUIRE(load(2, 7962624, R"(,"capacity_gib":512)").capacity == 69042);
-  REQUIRE(load(2, 0).block_bytes == 7962624);
-  auto mla = load(1, 7962624);
-  REQUIRE(mla.single_mla() && load(2, 7962624).storage_identity() == mla.storage_identity());
-  reject([&] { load(2, 24 * MiB); });
+  REQUIRE(load(1, R"(,"capacity_gib":512)").capacity == 69042);
+  REQUIRE(load(2, R"(,"capacity_gib":512)").capacity == 69042);
+  REQUIRE(load(2).block_bytes == 7962624);
+  auto mla = load(1);
+  REQUIRE(mla.single_mla() &&
+          load(2).storage_identity() == mla.storage_identity());
+  std::ofstream(model)
+      << R"({"num_hidden_layers":27,"kv_lora_rank":448,"qk_rope_head_dim":128})";
+  auto split = load(2);
+  REQUIRE(split.block_bytes == mla.block_bytes);
+  REQUIRE(split.storage_identity() != mla.storage_identity());
+  split.validate_view(true, 27, 0, 1152, 0);
+  split.validate_view(true, 27, 1, 896, 256);
+  reject([&] { split.validate_view(true, 27, 1, 1024, 128); });
   fs::create_directory(dir);
   std::ofstream(dir / "data.bin") << "untouched";
-  for (bool marked : {false, true}) {
-    if (marked) std::ofstream(dir / "layout.v3") << "old format";
-    reject([&] { open_snapshot_device(mla, "reject-old"); });
-    REQUIRE(!fs::exists(dir / "layout") && !fs::exists(dir / "metadata"));
-    REQUIRE(fs::file_size(dir / "data.bin") == 9);
-  }
+  reject([&] { open_snapshot_device(mla, "unmarked"); });
+  REQUIRE(!fs::exists(dir / "layout") && !fs::exists(dir / "metadata"));
+  REQUIRE(fs::file_size(dir / "data.bin") == 9);
 }
 int main() try {
   layouts();

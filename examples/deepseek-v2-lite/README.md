@@ -19,15 +19,14 @@ echo "$work"
 ```
 
 For two GPUs, copy `benchmark-tp2.json` instead. In the copy, set
-`model_root` to the parent directory of `deepseek-V2-Lite-16b`, or set
-`engine.model` to the absolute path of your local weights. Check the
+`io.model_config` to the absolute path of the model’s `config.json`. Check the
 [GPU IDs and CPU placement](../../benchmarks/README.md#choose-a-workload).
 With TP=2, check [shared staging memory](../../docs/configuration.md#set-the-host-memory-budget) before starting.
 
 ## 2. Preview a workload
 
 ```bash
-bash "$ex/run-vllm.sh" --config "$work/input.json" --workload vllm --dry-run
+bash "$ex/run-vllm.sh" --config "$work/input.json" --workload vllm_benchmark --dry-run
 bash "$ex/run-vllm.sh" --config "$work/input.json" --workload sharegpt --dry-run
 ```
 
@@ -42,7 +41,7 @@ add `--system lmcache` or `--system mooncake` and use a mounted SSD.
 for the selected system. The following command runs the offline workload with CascadeKV and io_uring.
 
 ```bash
-bash "$ex/run-vllm.sh" --config "$work/input.json" --workload vllm --output "$work/run-1"
+bash "$ex/run-vllm.sh" --config "$work/input.json" --workload vllm_benchmark --output "$work/run-1"
 cat "$work/run-1/summary.json"
 cat "$work/run-1/bandwidth.json"
 ```

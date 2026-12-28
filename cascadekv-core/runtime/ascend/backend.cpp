@@ -15,6 +15,18 @@ void Layout::init(const Geometry& g) {
   bytes = uint64_t(g.layers) * (g.width + g.value_width) * kBlock;
 }
 
+void Layout::configure(const Geometry& g, const ckv::KVLayout& kv) {
+  if (kv.pages()) {
+    planes.tp = kv.ranks;
+    planes.rank = g.rank;
+  }
+}
+
+int Layout::restore_stream(Stream* stream, const Geometry&,
+                           const ckv::WorkerPlan&, const void*) {
+  return create_stream(stream);
+}
+
 Queue* Layout::open(const Geometry& g, const uint64_t* streams,
                     const uint64_t*) const {
   return start_queue({&planes}, g.device, kBatch, kMaxDepth, streams, nullptr);
@@ -22,7 +34,7 @@ Queue* Layout::open(const Geometry& g, const uint64_t* streams,
 
 int Layout::save(const Geometry&, const Op&, const int64_t* map, void* dst,
                  bool snapshot, Stream stream) const {
-  Mapping mapping;
+  ascend::Mapping mapping;
   auto block = mapping.prepare(dst, map, kBlock, 0);
   auto kind =
       snapshot ? ACL_MEMCPY_DEVICE_TO_DEVICE : ACL_MEMCPY_DEVICE_TO_HOST;
@@ -30,7 +42,7 @@ int Layout::save(const Geometry&, const Op&, const int64_t* map, void* dst,
 }
 
 int Transfer::submit(Block* b, const TransferRange* ranges, int count,
-                     Stream stream, void*, Event*) const {
+                     Stream stream, void*) const {
   for (int i = 0; i < count; ++i) {
     int rc = ascend::copy(*layout, b[i], ranges[i].offset, ranges[i].bytes,
                           ACL_MEMCPY_HOST_TO_DEVICE, stream);

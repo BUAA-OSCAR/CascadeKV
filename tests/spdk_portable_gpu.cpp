@@ -2,6 +2,7 @@
 // Single GPU, no SSD. Replay the SPDK shard ranges into permuted vLLM pages.
 #include "cuda/backend.h"
 #include "ckv/profile.h"
+#include "ckv/shard.h"
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -52,7 +53,7 @@ int main() try {
           check(io.offset + io.length <= size);
           TransferBlock block{src + io.source, slots, 256, 0, 0, writer};
           TransferRange range{pos, n};
-          gpu(transfer.submit(&block, &range, 1, stream, nullptr, nullptr));
+          gpu(transfer.submit(&block, &range, 1, stream, nullptr));
           pos += n;
         }
         gpu(cudaStreamSynchronize(stream));
@@ -90,7 +91,8 @@ int main() try {
       size_t n = std::min<size_t>(1 << 20, bytes - pos);
       TransferBlock block{src, slots, 256, 0, 0};
       TransferRange range{pos, n};
-      gpu(transfer.submit(&block, &range, 1, stream, batch ? nullptr : dst + bytes, nullptr));
+      gpu(transfer.submit(&block, &range, 1, stream,
+                          batch ? nullptr : dst + bytes));
       pos += n;
     }
     gpu(cudaStreamSynchronize(stream));

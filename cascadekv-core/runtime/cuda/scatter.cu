@@ -33,8 +33,7 @@ __global__ void ScatterRows(const uint4* src, PageMap map, int tokens, int skip,
     return;
   }
   auto* in = src + (start - first);
-  // BF16 MLA has 576 elements per row. Issue independent vector loads
-  // before storing, avoiding three dependent iterations on the common path.
+  // Unroll the common 72-vector row. Other widths use the same mapping.
   if (words == 72) {
     uint4 a = in[lane], b = in[lane + 32];
     uint4 c{};
@@ -50,8 +49,7 @@ __global__ void ScatterRows(const uint4* src, PageMap map, int tokens, int skip,
 
 int ScatterMla(const uint64_t* ptrs, MlaBlock* blocks, int64_t count,
                int64_t layers, int64_t width, int device, void* stream_ptr,
-               void* scratch, int64_t scratch_bytes, cudaEvent_t* marks,
-               const MlaRange* ranges) {
+               void* scratch, int64_t scratch_bytes, const MlaRange* ranges) {
   if (layers > 64 || width > 65536 || width % 16 ||
       reinterpret_cast<uintptr_t>(scratch) % 16)
     return cudaErrorInvalidValue;
@@ -77,19 +75,11 @@ int ScatterMla(const uint64_t* ptrs, MlaBlock* blocks, int64_t count,
     std::memcpy(mapping.slots, block.slots, block.tokens * sizeof(int64_t));
     // Same-stream ordering protects the scratch slot across blocks. Each
     // active load stream has a separate slot, even with multiple batches.
-    if (marks) {
-      status = cudaEventRecord(marks[3 * i + 0], stream);
-      if (status != cudaSuccess) return status;
-    }
     auto [offset, bytes] = ranges[i];
     auto src = static_cast<const char*>(block.host) + offset;
     status =
         cudaMemcpyAsync(scratch, src, bytes, cudaMemcpyHostToDevice, stream);
     if (status != cudaSuccess) return status;
-    if (marks) {
-      status = cudaEventRecord(marks[3 * i + 1], stream);
-      if (status != cudaSuccess) return status;
-    }
     int layer_bytes = block.tokens * width;
     int base = offset / layer_bytes, last = (offset + bytes - 1) / layer_bytes;
     ScatterRows<<<dim3((block.tokens + 7) / 8, last - base + 1), 256, 0,
@@ -98,10 +88,6 @@ int ScatterMla(const uint64_t* ptrs, MlaBlock* blocks, int64_t count,
                             offset / 16, (offset + bytes) / 16);
     status = cudaGetLastError();
     if (status != cudaSuccess) return status;
-    if (marks) {
-      status = cudaEventRecord(marks[3 * i + 2], stream);
-      if (status != cudaSuccess) return status;
-    }
     block.copies = 1;
   }
   return cudaSuccess;

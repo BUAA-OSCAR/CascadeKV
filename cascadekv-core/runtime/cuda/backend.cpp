@@ -3,6 +3,7 @@
 #include "cuda/cross_layer.h"
 #include "cuda/mla.h"
 #include "cuda/page_layout.h"
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -10,7 +11,7 @@
 namespace cascadekv {
 namespace device {
 void Layout::init(const Geometry& g) {
-  mla = g.pools.size() > 1;
+  mla = g.mla || g.pools.size() > 1;
   if (g.pools.empty() || (mla && int(g.pools.size()) != g.layers))
     throw std::invalid_argument("bad KV pools");
 
@@ -18,10 +19,36 @@ void Layout::init(const Geometry& g) {
   scratch = mla;
 }
 
+void Layout::configure(const Geometry& g, const ckv::KVLayout& kv) {
+  if (g.width % 16)
+    throw std::invalid_argument("CUDA KV rows must be 16-byte aligned");
+  if (kv.single_mla() && (g.layers > 64 || g.width > 65536))
+    throw std::invalid_argument(
+        "CUDA MLA supports up to 64 layers and 64 KiB per row");
+}
+
+int Layout::restore_stream(Stream* stream, const Geometry& g,
+                           const ckv::WorkerPlan& plan, const void* probe) {
+  int priority = 0;
+  int rc = mla && plan.mla_restore_high_priority
+               ? create_high_priority_stream(stream, &priority)
+               : create_stream(stream);
+  if (rc || !mla || !probe) return rc;
+  if (plan.mla_batch_dma) {
+    rc = probe_mla_dma(probe, *stream);
+    if (rc) return rc;
+  }
+  std::fprintf(
+      stderr,
+      "CascadeKV rank %d MLA restore=%s priority=%d scratch_bytes=%lu\n",
+      g.rank, scratch ? "scatter" : "batch_dma", priority,
+      scratch ? 2 * bytes : 0);
+  return 0;
+}
+
 // Decide once before opening the queue. Never replay an in-flight restore.
 int Layout::probe_mla_dma(const void* pinned, Stream stream) {
   scratch = true;
-#if CUDART_VERSION >= 13000
   if (!pinned || !stream) return cudaErrorInvalidValue;
   void* tmp = nullptr;
   auto rc = cudaMalloc(&tmp, 32);
@@ -46,7 +73,6 @@ int Layout::probe_mla_dma(const void* pinned, Stream stream) {
   if (rc != cudaSuccess) return rc;
   if (released != cudaSuccess) return released;
   scratch = unsupported;
-#endif
   return cudaSuccess;
 }
 
@@ -66,11 +92,9 @@ Queue* Layout::open(const Geometry& g, const uint64_t* stream_ids,
     op.capacity = int64_t(g.blocks) * g.page;
     op.device = g.device;
     op.mla_batch_dma = true;
-    const char* trace = std::getenv("CASCADEKV_DEVICE_TRACE");
-    op.trace = trace && std::strcmp(trace, "1") == 0;
     return start_queue(op, g.device, 4, 4, stream_ids, nullptr);
   }
-  if (pages) {
+  if (!mla) {
     Transfer op{};
     op.page_tp = g.ranks;
     op.rank = g.rank;
@@ -83,13 +107,9 @@ Queue* Layout::open(const Geometry& g, const uint64_t* stream_ids,
     op.device = g.device;
     return start_queue(op, g.device, kBatch, cross_depth, stream_ids, nullptr);
   }
-  return mla ? cascadekv_mla_queue_create_pipelined(
-                   g.pools.data(), g.layers, g.width,
-                   int64_t(g.blocks) * g.page, g.device, 4, stream_ids,
-                   scratch_ids, bytes, 4)
-             : cascadekv_cross_queue_create_pipelined(
-                   reinterpret_cast<void*>(g.pools[0]), g.layers, g.width,
-                   g.blocks, g.device, 4, stream_ids, g.page, 1, cross_depth);
+  return cascadekv_mla_queue_create_pipelined(
+      g.pools.data(), g.layers, g.width, int64_t(g.blocks) * g.page, g.device,
+      4, stream_ids, scratch_ids, bytes, 4);
 }
 
 int Layout::save(const Geometry& g, const Op& op, const int64_t* map,
@@ -120,7 +140,7 @@ int Layout::save(const Geometry& g, const Op& op, const int64_t* map,
 }
 
 int Transfer::submit(TransferBlock* b, const TransferRange* ranges, int count,
-                     Stream stream, void* scratch, Event* marks) const {
+                     Stream stream, void* scratch) const {
   if (pool) {
     // The pool already spans all layers. Reuse the page-major planner
     // and place one event after all the copies in this batch.
@@ -129,7 +149,7 @@ int Transfer::submit(TransferBlock* b, const TransferRange* ranges, int count,
     for (int i = 0; i < count; ++i) {
       if (page_tp && b[i].writer_tp && int(b[i].writer_tp) != page_tp) {
         int rc = restore_pages(pool, b[i], ranges[i], page_tokens, page_tp,
-                               rank, capacity, device, stream);
+                               rank, capacity, layers, width, device, stream);
         if (rc) return rc;
         continue;
       }
@@ -150,10 +170,8 @@ int Transfer::submit(TransferBlock* b, const TransferRange* ranges, int count,
   }
 
   auto launch = [&](int i, int n) {
-    return RestoreMlaTimed(ptrs, b + i, n, layers, width, capacity, device,
-                           stream, scratch, scratch_bytes,
-                           marks ? marks + i * 3 : nullptr, ranges + i,
-                           mla_batch_dma);
+    return RestoreMla(ptrs, b + i, n, layers, width, capacity, device, stream,
+                      scratch, scratch_bytes, ranges + i, mla_batch_dma);
   };
   int rc = launch(0, count);
   if (rc == -1) {
@@ -190,8 +208,6 @@ static Queue* CreateQueue(void* pool, int64_t page_tokens, bool batched,
     op.capacity = capacity;
     op.device = device;
     op.scratch_bytes = bytes;
-    const char* trace = std::getenv("CASCADEKV_DEVICE_TRACE");
-    op.trace = scratch && trace && std::strcmp(trace, "1") == 0;
     return device::start_queue(op, device, batch, depth, streams,
                                pool ? nullptr : scratch);
   } catch (...) {

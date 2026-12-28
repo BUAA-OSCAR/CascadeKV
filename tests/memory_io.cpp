@@ -33,6 +33,7 @@ void release(void* data) {
 
 struct ckv_io {
   ckv_layout layout{};
+  ckv::KVLayout kv;
   char* staging = nullptr;
   size_t size = 0;
 #ifdef CKV_MALLOC_BDEV
@@ -50,6 +51,7 @@ struct ckv_io {
 
   int submit(bool write, uintptr_t block, uint64_t region, uint64_t offset,
              uint64_t pos, uint64_t n, uint64_t* id) {
+    block = kv.physical(block);
     const bool window = region == CKV_WRITE_REGION;
     auto* host = window ? static_cast<char*>(layout.write_base) : staging;
     auto limit = window ? layout.write_bytes : size;
@@ -80,25 +82,18 @@ struct ckv_io {
 int ckv_open(const char* path, uint32_t rank, uint32_t ranks, const char*,
              ckv_io_t** out) {
   auto cfg = ckv::Profile::load(path);
-  if (rank >= ranks || cfg.ranks != ranks || cfg.replicated ||
+  if (rank >= ranks || cfg.ranks != ranks || cfg.primary_only() ||
       cfg.devices != std::vector<std::string>{"ffff:ff:1f.7"})
     return -EINVAL;
   auto io = std::make_unique<ckv_io>();
+  io->kv = cfg;
   auto& m = io->layout;
   m.io_unit_size = 4096;
   m.block_bytes = cfg.block_bytes;
   m.chunk_bytes = cfg.chunk_bytes();
   m.read_qd = cfg.read_qd;
-  m.mla_restore_high_priority = cfg.mla_restore_high_priority;
-  m.mla_batch_dma = cfg.mla_batch_dma;
-  m.kbudget_bytes = cfg.kbudget_bytes;
-  m.single_mla = cfg.single_mla();
-  m.pages = cfg.pages();
-  // Each worker has a private test device. Keep the global extent and
-  // staging IDs from ckv-meta so rank-local I/O uses the normal mapping.
   m.capacity_bytes = cfg.extent_count() * cfg.block_bytes;
-  m.private_staging = cfg.private_staging;
-  m.write_bytes = cfg.write_slots() * cfg.block_bytes * ranks;
+  m.write_bytes = cfg.write_bytes();
 #ifdef CKV_MALLOC_BDEV
   io->disk.init(cfg, rank);
 #else

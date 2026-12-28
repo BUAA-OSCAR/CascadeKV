@@ -5,8 +5,8 @@
 #include "copy.h"
 
 namespace cascadekv::device {
-using Mapping = ascend::Mapping;
 using Block = ascend::Block;
+using Mapping = ascend::Mapping;
 
 struct Layout {
   ascend::Layout planes;
@@ -14,6 +14,9 @@ struct Layout {
   uint64_t bytes = 0;
   static constexpr bool scratch = false;
   void init(const Geometry& g);
+  void configure(const Geometry&, const ckv::KVLayout&);
+  int restore_stream(Stream*, const Geometry&, const ckv::WorkerPlan&,
+                     const void* probe);
   Queue* open(const Geometry& g, const uint64_t* streams,
               const uint64_t*) const;
   int save(const Geometry&, const Op&, const int64_t* map, void* dst,
@@ -25,7 +28,6 @@ struct Transfer {
   uint64_t token_bytes() const {
     return (layout->width[0] + layout->width[1]) * (layout->pools.size() / 2);
   }
-  static constexpr bool trace = false;
-  int submit(Block*, const TransferRange*, int, Stream, void*, Event*) const;
+  int submit(Block*, const TransferRange*, int, Stream, void*) const;
 };
 }  // namespace cascadekv::device

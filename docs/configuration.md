@@ -60,32 +60,36 @@ give Qwen2.5-14B the same 1,024 blocks. Set only one of these fields.
 
 ### Choose a model
 
-For a new CUDA pool, set `model_config` in `io.json` to the absolute path
-of the model's `config.json`. The [service generator](../examples/prepare.py)
-and [benchmark runner](../benchmarks/README.md) set this for you. CascadeKV reads the model structure and TP size to
-calculate how much KV data each GPU stores. The connector checks the live
-model before using the cache.
+Set `model_config` in `io.json` to the absolute path of
+the model’s `config.json`. The [service generator](../examples/prepare.py)
+and [benchmark runner](../benchmarks/README.md) set this for you.
+CascadeKV reads the layer count and attention dimensions from the model
+or its `text_config` and checks the registered tensors at startup.
 
-| Model | Layout on SSD | Supported TP |
+Use one uniform BF16 KVCache group with `stage` set to `full`. The
+bundled templates cover TP=1 and TP=2. For a larger TP group, provide
+a matching `benchmark-tp<N>.json` with one I/O core per rank.
+
+| Attention | Layout on SSD | Supported TP |
 | --- | --- | --- |
-| Qwen2.5-14B | One block containing all KV head shards in page order | 1, 2, 4, 8 |
-| DeepSeek-V2-Lite | One copy of the compressed MLA data | 1, 2 |
+| GQA or MHA | One block with consecutive KV head shards | 1, 2, 4, 8 with whole KV heads per rank |
+| MLA | One copy of the compressed KV and RoPE components | 1, 2 |
 
-Use BF16 weights and KV data with `stage` set to `full`. On SPDK, choose
-this layout **before creating the pool**. Existing fixed-TP SPDK pools
-keep their original profile. The two backends have different disk formats.
+For GQA, the head width comes from `head_dim` or `hidden_size / num_attention_heads`.
+MLA uses `kv_lora_rank` and `qk_rope_head_dim`. CUDA requires 16-byte
+aligned rows and supports up to 64 MLA layers. See [Ascend](ascend.md)
+for its tensor layout. Hybrid or quantized KVCache groups are unsupported.
 
 ### Reuse a pool across TP sizes
 
-Use a persistent pool on the same backend. Keep the model, weights,
-namespace, hash seed, page size and SSD capacity unchanged. For MLA,
+Use the same storage backend and accelerator family. Keep the model,
+weights, namespace, hash seed, page size and SSD capacity unchanged. For MLA,
 also keep `max_num_batched_tokens` fixed.
 
 1. Wait for a snapshot, stop vLLM, then stop `ckv-meta`.
-2. Use the same `model_config`. When adapting a fixed-size template,
-   omit the fixed size and replication settings listed below.
-   Change `ranks`, `cores`, `CUDA_VISIBLE_DEVICES` and the vLLM TP size
-   together. See [CPU and GPU placement](#assign-gpus-and-cpus).
+2. Keep `model_config` unchanged. Update `ranks`, `cores`,
+   `CUDA_VISIBLE_DEVICES` and the vLLM TP size together.
+   See [CPU and GPU placement](#assign-gpus-and-cpus).
 3. Recalibrate for the new TP size. On SPDK, use a new profile filename
    to avoid loading the previous profile's calibration file.
 4. Reopen the same pool and repeat the [io_uring](io_uring.md#5-restart-and-check-the-cache-hit)
@@ -93,24 +97,15 @@ also keep `max_num_batched_tokens` fixed.
    Compare output with a cold run at the target TP. BF16 results can
    vary with TP.
 
-<details>
-<summary>Adapting a service template</summary>
-
-With `model_config` set, remove `block_bytes` and `replicated_mla` from
-the copied template. CascadeKV can infer both. Keep the original
-configuration for existing fixed-TP SPDK pools.
-
-</details>
-
-For Qwen, each snapshot records the TP that wrote each block. Moving
-from one GPU to two lets both workers share a host buffer and copy their
-own KV heads with CUDA 2D transfers. In the reverse direction one worker
-reads adjacent shards and merges their rows. If the shared buffers fill
-up, vLLM can reuse a shorter prefix and compute the rest.
+Each GQA or MHA block records the TP that wrote it. When increasing TP, workers
+share the source shard and copy their own heads. When decreasing TP,
+each worker merges adjacent shards. At the original TP, the worker
+copies the shard directly. If shared buffers fill up, vLLM can reuse
+a shorter prefix and compute the rest.
 
 ### Control MLA transfers
 
-Both CUDA backends use the same `io.json` settings for DeepSeek.
+Both storage backends use the same CUDA settings for MLA.
 Keep the defaults unless you are comparing transfer methods.
 
 | Setting | Default | Effect |
@@ -131,7 +126,9 @@ for vLLM, the storage driver and the OS.
 
 For Qwen2.5-14B with the same TP on save and restore, workers split
 the remaining space evenly. Alignment and whole blocks can leave a
-small part of the budget unused.
+small part of the budget unused. When a pool contains blocks written at
+a smaller TP size, the service reserves space for shared reads before
+dividing the remaining memory among workers.
 
 | GPUs | Total | Shared writes | Private per worker |
 | ---: | ---: | ---: | ---: |

@@ -38,13 +38,12 @@ inline bool valid(Header h) {
 // Same committed payload, padding and CRC as recovery. Never repair the
 // mirrors, create a snapshot, or need a vLLM fingerprint during a probe.
 template <class Read>
-std::vector<char> payload(const Header& h, uint32_t capacity, uint32_t shards,
-                          Read read) {
+std::vector<char> payload(const Header& h, uint32_t capacity, Read read) {
   if (h.count > capacity || !h.identity_len || h.identity_len > sizeof(h.identity))
     throw std::runtime_error("invalid snapshot geometry");
-  std::vector<char> bytes(Snapshot::bank_size(h.count, shards));
-  const auto offset = 2 * Snapshot::page +
-                      (h.generation % 2) * Snapshot::bank_size(capacity, shards);
+  std::vector<char> bytes(Snapshot::bank_size(h.count));
+  const auto offset =
+      2 * Snapshot::page + (h.generation % 2) * Snapshot::bank_size(capacity);
   if (!bytes.empty()) read(offset, bytes.data(), bytes.size());
   if (crc(bytes.data(), bytes.size()) != h.payload_crc)
     throw std::runtime_error("SPDK snapshot checksum mismatch");
@@ -54,8 +53,7 @@ std::vector<char> payload(const Header& h, uint32_t capacity, uint32_t shards,
 // An empty result permits temporary use of uncommitted data blobs only
 // under the primary's startup lock. A populated pool is always read-only.
 template <class Read>
-std::vector<uint64_t> probe_ids(uint32_t capacity, uint32_t shards,
-                                size_t limit, Read read) {
+std::vector<uint64_t> probe_ids(uint32_t capacity, size_t limit, Read read) {
   Header heads[2]{}, zero{};
   read(0, heads, sizeof(heads));
   const Header* best = nullptr;
@@ -70,16 +68,14 @@ std::vector<uint64_t> probe_ids(uint32_t capacity, uint32_t shards,
   }
   if (!best->count && std::memcmp(heads, heads + 1, sizeof(Header)))
     throw std::runtime_error("recover snapshot mirrors before calibrating an empty pool");
-  auto bytes = payload(*best, capacity, shards, read);
+  auto bytes = payload(*best, capacity, read);
   std::vector<uint64_t> ids;
-  const size_t stride = sizeof(Record) + shards * sizeof(uint64_t);
+  const size_t stride = Snapshot::stride();
   for (size_t i = 0; i < best->count && ids.size() < limit; ++i) {
     auto src = bytes.data() + i * stride + sizeof(Record);
-    for (size_t j = 0; j < shards && ids.size() < limit; ++j) {
-      uint64_t id;
-      std::memcpy(&id, src + j * sizeof(id), sizeof(id));
-      ids.push_back(id);
-    }
+    uint64_t id;
+    std::memcpy(&id, src, sizeof(id));
+    ids.push_back(id);
   }
   return ids;
 }

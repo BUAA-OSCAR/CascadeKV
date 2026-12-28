@@ -41,7 +41,7 @@ std::string probe(const Profile& cfg) {
     throw std::runtime_error("automatic calibration failed, check the visible GPU, "
                              "I/O CPU, scratch mount and ckv-calibrate diagnostics");
   check(lseek(output, 0, SEEK_SET), "rewind calibration");
-  return cfg.validate_probe(output);
+  return validate_probe(cfg, output);
 }
 
 void publish_calibration(int root, const std::string& name, const std::string& record) {
@@ -177,7 +177,8 @@ Pool::Pool(const Profile& cfg, const std::string& name, bool owner)
     remaining -= blocks;
   }
   if (fresh) check(fsync(data), "sync blob directory");
-  if (!calibration.empty()) publish_calibration(root, cfg.calibration_name(), calibration);
+  if (!calibration.empty())
+    publish_calibration(root, calibration_name(cfg), calibration);
   // Probe DIO on hosts with older statx headers. Metadata and workers
   // use the same 4 KiB address and offset alignment.
   if (owner) {
@@ -188,7 +189,7 @@ Pool::Pool(const Profile& cfg, const std::string& name, bool owner)
   }
   // A stable, pool-specific name lets the next exclusive metadata owner
   // reclaim staging after a crash. The extra page fences stale clients.
-  const auto length = stage_bytes(cfg);
+  const auto length = cfg.write_bytes();
   const auto total = split_offset(cfg, cfg.shared_reads() ? cfg.capacity : 0);
   auto flags = O_RDWR | (owner ? O_CREAT : 0);
   stage.fd = shm_open(stage_name.c_str(), flags, 0600);

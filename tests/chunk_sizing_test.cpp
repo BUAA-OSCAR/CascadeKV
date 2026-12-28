@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "model_fixture.h"
 #include "ckv/profile.h"
 #include <fstream>
 #include <cstdio>
@@ -72,33 +73,34 @@ int main() try {
   expect(select_chunk_size(48 * MiB, p).bytes == MiB / 2);
   p.ssd_count = 3;
   expect(select_chunk_size(48 * MiB, p).bytes == 768 * 1024);
-  char path[] = "/tmp/ckv-paper-XXXXXX";
+  char path[] = "/tmp/ckv-sizing-XXXXXX";
   int fd = mkstemp(path);
   expect(fd >= 0);
   close(fd);
-  auto uncalibrated = [&](uint64_t bytes, int qd, const char* extra) {
-    std::ofstream(path) << R"({"backend":"io_uring","storage_path":"/tmp/test",)"
-        << R"("cores":[0],"ranks":1,"capacity":1,"snapshot_core":1,)"
-        << R"("read_priority":true,"block_bytes":)" << bytes
-        << R"(,"read_qd":)" << qd << extra << "}";
-    return Profile::load(path);
-  };
+  TestModel model;
+  auto uncalibrated =
+      [&](bool latent, int qd, const char* extra) {
+        std::ofstream(path)
+            << R"({"backend":"io_uring","storage_path":"/tmp/test",)"
+            << R"("cores":[0],"ranks":1,"capacity":1,"snapshot_core":1,)"
+            << R"("read_priority":true,"model_config":)"
+            << (latent ? model.mla(27, 512, 64) : model.gqa(48, 8, 128))
+            << R"(,"read_qd":)" << qd << extra << "}";
+        return Profile::load(path);
+      };
   for (auto qd : {1, 32, 128}) {
-    auto full = uncalibrated(48 * MiB, qd, "");
+    auto full = uncalibrated(false, qd, "");
     expect(full.chunk_bytes() == MiB && full.block_bytes / full.chunk_bytes() == 48);
-    expect(uncalibrated(48 * MiB, qd, R"(,"chunk_sizing":{})").chunk_bytes() == MiB);
-    auto mla = uncalibrated(7776 * 1024, qd, "");
+    expect(uncalibrated(false, qd, R"(,"chunk_sizing":{})").chunk_bytes() ==
+           MiB);
+    auto mla = uncalibrated(true, qd, "");
     expect(mla.chunk_bytes() == MiB && mla.block_bytes % MiB == 608 * 1024);
-    for (auto unsupported : {MiB / 2, 1024 * MiB}) {
-      bool rejected = false;
-      try { uncalibrated(unsupported, qd, ""); }
-      catch (const std::invalid_argument&) { rejected = true; }
-      expect(rejected);
-    }
   }
-  auto bare = uncalibrated(48 * MiB, 32, R"(,"chunk_sizing":{"method":"paper"})");
+  auto bare =
+      uncalibrated(false, 32, R"(,"chunk_sizing":{"method":"calibrated"})");
   expect(bare.chunk_bytes() == MiB);
-  auto inferred = uncalibrated(48 * MiB, 32,
+  auto inferred = uncalibrated(
+      false, 32,
       R"(,"chunk_sizing":{"control_us":0.25,"ssd_gib_s":8,"h2d_gib_s":16,)"
       R"("dseq_kib":128,"ssd_count":2,"stripe_kib":128})");
   expect(inferred.chunk_bytes() == MiB / 2);
@@ -109,24 +111,26 @@ int main() try {
                      R"(,"chunk_sizing":null)"}) {
     bool rejected = false;
     try {
-      uncalibrated(48 * MiB, 32, extra);
+      uncalibrated(false, 32, extra);
     } catch (const std::invalid_argument&) {
       rejected = true;
     }
     expect(rejected);
   }
   auto load = [&](int qd, const char* fields) {
-    std::ofstream(path) << R"({"backend":"io_uring","storage_path":"/tmp/test",)"
+    std::ofstream(path)
+        << R"({"backend":"io_uring","storage_path":"/tmp/test",)"
         << R"("cores":[0],"ranks":1,"capacity":1,"snapshot_core":1,)"
-        << R"("read_priority":true,"block_bytes":7962624,"read_qd":)" << qd
-        << R"(,"chunk_sizing":{"method":"paper","ssd_count":2,"stripe_kib":128,)"
+        << R"("read_priority":true,"model_config":)" << model.mla(27, 512, 64)
+        << R"(,"read_qd":)" << qd
+        << R"(,"chunk_sizing":{"method":"calibrated","ssd_count":2,"stripe_kib":128,)"
         << R"("ssd_gib_s":22,"h2d_gib_s":24,"dseq_kib":128,)" << fields << "}}";
     return Profile::load(path);
   };
   auto a = load(1, R"("control_us":20)");
   auto b = load(128, R"("control_us":20)");
   expect(a.chunk_bytes() == 2 * MiB && a.chunk_bytes() == b.chunk_bytes());
-  expect(a.slot_bytes() % a.chunk_bytes() == 1632 * 1024);
+  expect(a.block_bytes % a.chunk_bytes() == 1632 * 1024);
   expect(a.storage_identity() == b.storage_identity());
   auto limited = load(32, R"("control_us":20,"dseq_max_kib":512)");
   expect(limited.chunk_bytes() == MiB);
@@ -140,7 +144,7 @@ int main() try {
     expect(invalid);
   }
   for (auto s : {R"("ignore":1)", R"("control_us":0)", R"("control_us":null)",
-                 R"("control_us":20,"seq_kib":1024)", R"("control_us":"20")"}) {
+                 R"("control_us":"20")"}) {
     bool bad = false;
     try {
       load(32, s);

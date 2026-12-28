@@ -21,7 +21,6 @@ bool initialize_pool(const Profile& cfg, uint64_t pages, void* buffer,
                      size_t bytes, Read read) {
   if (!pages || !buffer || bytes < 4096)
     throw std::invalid_argument("invalid Blobstore verification range");
-  if (cfg.recreate_blobstore) return true;  // Explicit destructive AE override.
   read(0, 1);
   const bool exists = std::memcmp(buffer, "SPDKBLOB", 8) == 0;
   if (cfg.create_blobstore && exists)

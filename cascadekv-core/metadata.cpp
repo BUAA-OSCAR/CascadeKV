@@ -25,8 +25,11 @@ struct Descriptor {
     msg.msg_controllen = sizeof(control);
   }
   int receive(int socket) {
-    if (recvmsg(socket, &msg, MSG_CMSG_CLOEXEC) != 1)
-      throw std::runtime_error("missing metadata descriptor");
+    auto n = TEMP_FAILURE_RETRY(recvmsg(socket, &msg, MSG_CMSG_CLOEXEC));
+    if (n < 0)
+      throw std::system_error(errno, std::generic_category(),
+                              "receive metadata descriptor");
+    if (n != 1) throw std::runtime_error("missing metadata descriptor");
     auto* h = CMSG_FIRSTHDR(&msg);
     if (!h || h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS ||
         h->cmsg_len != CMSG_LEN(sizeof(int)))
@@ -41,7 +44,7 @@ struct Descriptor {
     h->cmsg_type = SCM_RIGHTS;
     h->cmsg_len = CMSG_LEN(sizeof(fd));
     std::memcpy(CMSG_DATA(h), &fd, sizeof(fd));
-    return sendmsg(socket, &msg, MSG_NOSIGNAL) == 1;
+    return TEMP_FAILURE_RETRY(sendmsg(socket, &msg, MSG_NOSIGNAL)) == 1;
   }
 };
 }  // namespace
@@ -56,11 +59,9 @@ int SharedTable::share(int socket) const {
   return -1;
 }
 SharedTable::SharedTable(uint32_t windows, uint32_t shards, uint32_t capacity,
-                         int socket, uint32_t disk_shards)
-    : windows_(windows), shards_(shards), capacity_(capacity),
-      disk_shards_(disk_shards ? disk_shards : shards) {
-  bytes_ = sizeof(uint64_t) *
-           (size_t(windows) * shards + size_t(capacity) * (1 + disk_shards_));
+                         int socket)
+    : windows_(windows), shards_(shards), capacity_(capacity) {
+  bytes_ = sizeof(uint64_t) * (size_t(windows) * shards + size_t(capacity) * 2);
   const auto bytes = bytes_;
   fd_ = socket < 0 ? memfd_create("ckv-stages", MFD_CLOEXEC)
                    : Descriptor{}.receive(socket);
@@ -89,34 +90,29 @@ SharedTable::~SharedTable() {
 static_assert(__atomic_always_lock_free(sizeof(uint64_t), nullptr));
 // Publication precedes the reserve reply. A writer or a read lease pins
 // the entire mapping until completion, including every chunk in the plan.
-void SharedTable::map(uint32_t slot, uint64_t generation,
-                      const std::vector<uint64_t>& extents) {
-  if (slot >= capacity_ || !generation || extents.size() != disk_shards_)
+void SharedTable::map(uint32_t slot, uint64_t generation, uint64_t extent) {
+  if (slot >= capacity_ || !generation || !extent)
     throw std::logic_error("invalid storage mapping");
   auto row = mapping(slot);
-  std::copy(extents.begin(), extents.end(), row + 1);
+  row[1] = extent;
   __atomic_store_n(row, generation, __ATOMIC_RELEASE);
 }
-void SharedTable::unmap(uint32_t slot) {
-  __atomic_store_n(mapping(slot), 0, __ATOMIC_RELEASE);
-}
-void SharedTable::copy(uint32_t slot, std::vector<uint64_t>& extents) const {
+uint64_t SharedTable::unmap(uint32_t slot) {
   auto row = mapping(slot);
-  extents.assign(row + 1, row + disk_shards_ + 1);
+  __atomic_store_n(row, 0, __ATOMIC_RELEASE);
+  return row[1];
 }
-uint64_t SharedTable::resolve(uint32_t slot, uint64_t generation,
-                              int rank) const {
-  if (slot >= capacity_ || rank < 0 ||
-      (shards_ > 1 && unsigned(rank) >= shards_) || !generation)
+uint64_t SharedTable::resolve(uint32_t slot, uint64_t generation) const {
+  if (slot >= capacity_ || !generation)
     throw std::out_of_range("invalid storage lookup");
   auto row = mapping(slot);
   if (__atomic_load_n(row, __ATOMIC_ACQUIRE) != generation)
     throw std::runtime_error("stale storage mapping");
-  return row[1 + (disk_shards_ == 1 ? 0 : rank)];
+  return row[1];
 }
 uint64_t Metadata::extent(uint32_t slot, uint64_t generation) const {
   if (!publication_) throw std::logic_error("only workers resolve extents");
-  return publication_->resolve(slot, generation, rank_);
+  return publication_->resolve(slot, generation);
 }
 void SharedTable::stage(int rank, uint32_t window, uint64_t version) {
   if (rank < 0 || rank >= int(shards_) || !window || window > windows_ ||
@@ -165,17 +161,18 @@ Metadata::Metadata(const std::string& socket_path, const std::string& profile,
                                  std::to_string(piece), protocol}) +
                                cfg.identity());
     pool_ = "shared-" + std::to_string(join.at(0).generation);
-#ifdef CKV_URING
-    if (cfg.pages() && cfg.staging_total) {
-      page_private_ = join[0].lease;
-      if (!page_private_ || page_private_ > cfg.private_staging ||
-          page_private_ % cfg.block_bytes)
-        throw std::runtime_error("invalid page staging budget");
-    }
-#endif
     if (rank >= 0) {
+      plan_ = {cfg, cfg.private_for(rank), cfg.mla_restore_high_priority,
+               cfg.mla_batch_dma};
+      if (cfg.pages() && cfg.staging.total) {
+        plan_.private_bytes = join[0].lease;
+        if (!plan_.private_bytes ||
+            plan_.private_bytes > cfg.staging.private_bytes ||
+            plan_.private_bytes % cfg.block_bytes)
+          throw std::runtime_error("invalid page staging budget");
+      }
       publication_ = std::make_unique<SharedTable>(join[0].stage, cfg.shards(),
-                                                   cfg.capacity, fd_, cfg.disk_shards());
+                                                   cfg.capacity, fd_);
       completions_ = Descriptor{}.receive(fd_);
       if (setsockopt(completions_, SOL_SOCKET, SO_RCVTIMEO, &limit,
                      sizeof(limit)) ||

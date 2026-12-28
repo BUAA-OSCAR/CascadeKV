@@ -24,12 +24,8 @@
     }                                              \
   } while (false)
 
-#if CUDART_VERSION >= 13000
 #include "cuda/backend.h"
 #include "uring_mock.h"
-#else
-#include "fake_cuda.h"
-#endif
 
 constexpr uint64_t block = 8ull << 20;
 constexpr int tokens = 256;
@@ -46,8 +42,7 @@ struct ckv_io {
 constexpr uint64_t mla_bytes = 7776ull << 10;
 static std::atomic<bool> tail_seen{false};
 int ScatterMla(const uint64_t*, MlaBlock* jobs, int64_t count, int64_t, int64_t,
-               int, void*, void*, int64_t, cudaEvent_t*,
-               const MlaRange* ranges) {
+               int, void*, void*, int64_t, const MlaRange* ranges) {
   if (count == 4) return cudaSuccess;  // Disjoint chunks share one batch.
   if (!ranges || count != 1 || jobs->skip != 37) return cudaErrorInvalidValue;
   auto [offset, bytes] = ranges[0];
@@ -117,17 +112,12 @@ int main() {
                        : cascadekv_lane_create_serial(&client, slots, 2);
     CHECK(lane);
     int expected_peak = parts ? std::min(qd, 2 * parts) : 1;
-    // A 4 MiB budget allows only two 2 MiB reads even with QD 8.
-    // Finishing both blocks requires returning credits after GPU retirement.
-    if (parts == 4) {
-      set_read_budget(lane, 4ull << 20);
-      expected_peak = 2;
-    }
     for (bool short_read : {false, true}) {
       client.short_read = short_read;
       std::fill(gpu.begin(), gpu.end(), 0);
-      auto* req = cascadekv_lane_split(parts, lane, q, items, 2, map.data(),
-                                       map.size(), 4096, block, page);
+      items[0].skip = page;
+      auto* req = cascadekv_lane_restore(parts, lane, q, items, 2, map.data(),
+                                         map.size());
       CHECK(req && cascadekv_lane_slot(lane, -1) == -1);
       std::vector<ckv::Ticket> done;
       while (cascadekv_lane_busy(lane)) {
@@ -144,10 +134,7 @@ int main() {
         CHECK(
             std::all_of(gpu.begin(), gpu.end(), [](auto b) { return b == 0; }));
       }
-      Summary summary{};
-      CHECK(cascadekv_lane_finish(lane, req, nullptr, nullptr, nullptr,
-                                  &summary, 0) == expected);
-      CHECK(summary.bytes == 2 * block);
+      CHECK(cascadekv_lane_finish(lane, req, nullptr, 0) == expected);
       if (short_read) {
         CHECK(
             std::all_of(gpu.begin(), gpu.end(), [](auto b) { return b == 0; }));
@@ -173,8 +160,8 @@ int main() {
   std::fill_n(batch, 4, MlaBlock{host.data(), map.data(), tokens, 37, 0});
   MlaRange ranges[] = {{3072, 1024}, {0, 1024}, {2048, 1024}, {1024, 1024}};
   auto submit = [&] {
-    return RestoreMlaTimed(layers, batch, 4, 27, 1152, tokens, 0, gpu.data(),
-                           host.data(), block, nullptr, ranges);
+    return RestoreMla(layers, batch, 4, 27, 1152, tokens, 0, gpu.data(),
+                      host.data(), block, ranges);
   };
   CHECK(submit() == cudaSuccess);
   ranges[3].bytes += 16;
@@ -198,11 +185,10 @@ int main() {
     CHECK(cascadekv_lane_drive(lane, other, 0) == 0);
   }
   Row rows[2];
-  CHECK(!cascadekv_lane_finish(lane, req, rows, nullptr, nullptr, nullptr, 0));
+  CHECK(!cascadekv_lane_finish(lane, req, rows, 0));
   CHECK(tail_seen && rows[1].gpu.start < rows[0].burst);
   cascadekv_lane_destroy(lane);
-  cascadekv_mla_queue_destroy(q);
-#if CUDART_VERSION >= 13000
+  cascadekv_queue_destroy(q);
   {
     cascadekv::device::Layout layout{};
     auto stream = reinterpret_cast<cudaStream_t>(&layout);
@@ -232,8 +218,8 @@ int main() {
       uint64_t segments = 0;
       for (int j = 7; j >= 0; --j) {
         MlaRange r{j * chunk, std::min(chunk, mla_bytes - j * chunk)};
-        CHECK(RestoreMlaTimed(layers, &b, 1, 27, width, tokens, 0, gpu.data(),
-                              nullptr, 0, nullptr, &r, true) == cudaSuccess);
+        CHECK(RestoreMla(layers, &b, 1, 27, width, tokens, 0, gpu.data(),
+                         nullptr, 0, &r, true) == cudaSuccess);
         segments += b.copies;
       }
       if (!skip) CHECK(segments == (fragmented ? 439 : 34));
@@ -248,6 +234,5 @@ int main() {
         }
     }
   }
-#endif
   return 0;
 }

@@ -16,6 +16,7 @@ struct Geometry {
   std::string metadata_socket, fingerprint;
   int value_width = 0;
   bool mla = false;
+  int heads = 0;
 };
 class Worker {
  public:

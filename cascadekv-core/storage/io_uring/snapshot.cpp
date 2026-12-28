@@ -51,7 +51,7 @@ struct FileDevice final : SnapshotDevice {
         core(cfg.snapshot_core),
         stride(cfg.disk_bytes()),
         count(cfg.extent_count()),
-        bank_bytes(Snapshot::bank_size(cfg.capacity, cfg.disk_shards())) {
+        bank_bytes(Snapshot::bank_size(cfg.capacity)) {
     retire_threshold =
         std::max(1u, (cfg.capacity - Slots::target(cfg.capacity)) / 2);
     if (pool.fresh)
@@ -89,8 +89,10 @@ struct FileDevice final : SnapshotDevice {
     // No new lease can start until the metadata owner returns. Punching
     // also clears the ready words before the next acquire of this extent.
     auto off = file::split_offset(profile, profile.physical(ref) - 1);
-    check(TEMP_FAILURE_RETRY(fallocate(pool.stage, FALLOC_FL_KEEP_SIZE |
-          FALLOC_FL_PUNCH_HOLE, off, file::split_span(profile))), "release shared read staging");
+    check(TEMP_FAILURE_RETRY(
+              fallocate(pool.stage, FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE,
+                        off, split_span(profile))),
+          "release shared read staging");
   }
   void start_checkpoint() override {
     cpu_set_t mask;
@@ -144,7 +146,7 @@ std::unique_ptr<SnapshotDevice> open_snapshot_device(Profile& cfg,
   std::fprintf(stderr, "CascadeKV io_uring layout=%s ranks=%u block_bytes=%lu disk_bytes=%lu\n",
                cfg.pages() ? "page" : "mla", cfg.ranks, cfg.block_bytes, cfg.disk_bytes());
   if (!cfg.calibration_input.empty()) {
-    cfg.load_pool_calibration();
+    file::load_pool_calibration(cfg);
     if (!cfg.sizing.ssd_count)
       throw std::runtime_error("missing published calibration");
     std::fprintf(stderr, "CascadeKV calibrated pool chunk_bytes=%lu\n", cfg.chunk_bytes());
@@ -160,15 +162,13 @@ std::unique_ptr<SnapshotDevice> open_snapshot_device(Profile& cfg,
   return device;
 }
 
-Snapshot::Snapshot(SnapshotDevice& d, uint32_t n, uint32_t copies,
-                   std::string id)
-    : device(d), capacity(n), shards(copies), identity(std::move(id)) {
-  if (!n || !copies || copies > 64 || identity.empty() ||
-      identity.size() > sizeof(Header::identity))
+Snapshot::Snapshot(SnapshotDevice& d, uint32_t n, std::string id)
+    : device(d), capacity(n), identity(std::move(id)) {
+  if (!n || identity.empty() || identity.size() > sizeof(Header::identity))
     throw std::invalid_argument("invalid snapshot geometry");
 }
 
-std::vector<IndexRow> Snapshot::load(const std::string&) {
+std::vector<IndexRow> Snapshot::load() {
   broken = true;
   generation = 0;
   std::vector<IndexRow> best;
@@ -210,18 +210,13 @@ std::vector<IndexRow> Snapshot::load(const std::string&) {
           !keys.emplace(r.key, r.length).second)
         throw std::runtime_error("bad checkpoint record");
       taken[r.slot] = true;
-      rows.push_back({r.slot,
-                      r.version,
-                      {r.key, r.length},
-                      std::vector<uint64_t>(shards)});
-      src += sizeof(r);
-      for (auto& id : rows.back().extents) {
-        std::memcpy(&id, src, sizeof(id));
-        device.runtime_id(id);
-        if (!refs.emplace(static_cast<FileDevice&>(device).profile.physical(id)).second)
-          throw std::runtime_error("duplicate extent");
-        src += sizeof(id);
-      }
+      uint64_t id;
+      std::memcpy(&id, src + sizeof(r), sizeof(id));
+      device.runtime_id(id);
+      if (!refs.emplace(static_cast<FileDevice&>(device).profile.physical(id))
+               .second)
+        throw std::runtime_error("duplicate extent");
+      rows.push_back({r.slot, r.version, {r.key, r.length}, id});
     }
     if (h.generation > generation) {
       generation = h.generation;
@@ -249,25 +244,19 @@ void Snapshot::save(const std::vector<IndexRow>& rows) {
   for (size_t i = 0; i < rows.size(); ++i) {
     const auto& row = rows[i];
     if (!row.version || row.version == UINT64_MAX || row.slot >= capacity ||
-        row.key.empty() || row.key.size() > sizeof(Record::key) ||
-        row.extents.size() != shards)
+        row.key.empty() || row.key.size() > sizeof(Record::key) || !row.extent)
       throw std::runtime_error("bad snapshot row");
     Record r{row.version, row.slot, uint32_t(row.key.size()), {}};
     std::memcpy(r.key, row.key.data(), row.key.size());
     auto* dst = bytes.data() + i * stride();
     std::memcpy(dst, &r, sizeof(r));
-    dst += sizeof(r);
-    for (auto ref : row.extents) {
-      auto tagged = device.persistent_id(ref);
-      auto id = d.profile.physical(tagged);
-      if (next[id - 1])
-        throw std::runtime_error("duplicate extent in snapshot");
-      next[id - 1] = row.version;
-      if (d.durable.empty() || d.durable[id - 1] != row.version)
-        sync[file::locate(id, d.stride).file] = true;
-      std::memcpy(dst, &tagged, sizeof(tagged));
-      dst += sizeof(id);
-    }
+    auto tagged = device.persistent_id(row.extent);
+    auto id = d.profile.physical(tagged);
+    if (next[id - 1]) throw std::runtime_error("duplicate extent in snapshot");
+    next[id - 1] = row.version;
+    if (d.durable.empty() || d.durable[id - 1] != row.version)
+      sync[file::locate(id, d.stride).file] = true;
+    std::memcpy(dst + sizeof(r), &tagged, sizeof(tagged));
   }
   Header h{magic,
            generation + 1,

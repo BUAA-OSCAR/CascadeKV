@@ -284,7 +284,7 @@ def phase_times(workload, timing):
     return result
 
 
-def summarize(rows, workload="vllm", timing=None):
+def summarize(rows, workload="vllm_benchmark", timing=None):
     times = phase_times(workload, timing)
     phases = {"all": rows}
     if workload == "sharegpt":

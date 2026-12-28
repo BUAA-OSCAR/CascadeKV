@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "model_fixture.h"
 #include "index.h"
 #include <sys/wait.h>
 #include <unistd.h>
@@ -14,8 +15,10 @@ struct TestPool {
   inline static const char* executable = nullptr;
   std::string root, cfg, socket;
   int capacity, ranks;
+  TestModel model;
   pid_t child = -1;
-  TestPool(int capacity, int ranks) : capacity(capacity), ranks(ranks) {
+  TestPool(int capacity, int ranks, bool mla = false)
+      : capacity(capacity), ranks(ranks) {
     auto dir =
         (std::filesystem::temp_directory_path() / "ckv-test-XXXXXX").string();
     if (!mkdtemp(dir.data())) throw std::runtime_error("test directory");
@@ -26,7 +29,9 @@ struct TestPool {
         << R"({"allow_raw_nvme":true,"devices":["ffff:ff:1f.7"],"cores":[0)"
         << (ranks == 2 ? ",1" : "") << R"(],"snapshot_core":2,"ranks":)"
         << ranks << R"(,"capacity":)" << capacity
-        << R"(,"offset_mib":1,"shm_id":1,"block_bytes":8388608,"read_priority":true,"replicated_mla":false})";
+        << R"(,"offset_mib":1,"shm_id":1,"read_priority":true,"model_config":)"
+        << (mla ? model.mla(32, 448, 64) : model.gqa(16, 4 * ranks, 128))
+        << R"(})";
     child = fork();
     if (!child) {
       execl(executable, executable, cfg.c_str(), socket.c_str(), nullptr);

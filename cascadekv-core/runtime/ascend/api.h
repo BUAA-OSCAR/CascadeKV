@@ -58,8 +58,4 @@ inline int to_host(void* dst, const void* src, size_t n, Stream s) {
   return aclrtMemcpyAsync(dst, n, src, n, ACL_MEMCPY_DEVICE_TO_HOST, s);
 }
 
-inline int create_timer(Event*) {
-  return pending;
-}
-inline void measure(Event*, int64_t&, int64_t&) {}
 }  // namespace cascadekv::device

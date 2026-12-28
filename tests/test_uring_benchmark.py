@@ -16,15 +16,15 @@ sys.path.insert(
 )
 import replay
 import bandwidth
-from benchmark import configure, resolve_capacity, select_storage, meta_command
+from benchmark import configure, select_storage, meta_command
 
 
 class Capacity(unittest.TestCase):
     def test_templates(self):
         root = Path(__file__).resolve().parents[1] / "examples"
-        for name, model, count in (
-            ("qwen2.5-14b", "qwen2.5", 21845),
-            ("deepseek-v2-lite", "deepseek", 138084),
+        for name, model in (
+            ("qwen2.5-14b", "qwen2.5"),
+            ("deepseek-v2-lite", "deepseek"),
         ):
             for filename in ("benchmark.json", "benchmark-tp2.json"):
                 cfg = replay.read(root / name / filename)
@@ -32,10 +32,9 @@ class Capacity(unittest.TestCase):
                 opts = engine["kv_transfer_config"]["kv_connector_extra_config"]
                 self.assertEqual(cfg["io"]["capacity_gib"], 1024)
                 self.assertEqual(io["staging_gib"], {1: 22, 2: 50}[io["ranks"]])
-                self.assertEqual(io["capacity"], count)
-                self.assertEqual(opts["capacity"], count)
-                self.assertNotIn("capacity_gib", io)
-                self.assertIn("capacity_gib", cfg["io"])
+                self.assertEqual(io["capacity_gib"], 1024)
+                self.assertNotIn("capacity", opts)
+                self.assertNotIn("block_bytes", io)
 
     def test_identical_workload(self):
         root = Path(__file__).resolve().parents[1]
@@ -52,7 +51,7 @@ class Capacity(unittest.TestCase):
                 self.assertNotIn("storage_path", b)
                 self.assertNotIn("chunk_sizing", b)
                 self.assertEqual(b["backend"], "spdk")
-                for key in ("capacity", "ranks", "read_qd", "staging_gib", "cores"):
+                for key in ("capacity_gib", "ranks", "read_qd", "staging_gib", "cores"):
                     self.assertEqual(a[key], b[key])
                 with self.assertRaises(ValueError):
                     meta_command("meta", "p", "s", b, False)
@@ -84,16 +83,11 @@ class Capacity(unittest.TestCase):
                 self.assertNotIn("storage_path", raw["io"])
                 self.assertIn("storage_path", files["io"])
 
-    def test_sizes(self):
-        for invalid in ({}, {"capacity": 1, "capacity_gib": 1}, {"capacity": False}):
-            with self.assertRaises(ValueError):
-                resolve_capacity(invalid, 48 << 20)
-        for gib in (0, -1, True, 0.5, "1", 2**34):
-            with self.assertRaises(ValueError):
-                resolve_capacity({"capacity_gib": gib}, 48 << 20)
-        legacy = {"capacity": 7}
-        resolve_capacity(legacy, 48 << 20)
-        self.assertEqual(legacy, {"capacity": 7})
+        custom = preview("--model", "/weights/llama", "--config",
+                         root / "examples/qwen2.5-14b/benchmark.json")
+        self.assertEqual(custom["io"]["model_config"], "/weights/llama/config.json")
+        self.assertEqual(custom["workload"], "vllm_benchmark")
+        self.assertNotIn("block_bytes", custom["io"])
 
 
 class Bandwidth(unittest.TestCase):
@@ -125,17 +119,17 @@ class Bandwidth(unittest.TestCase):
 
     def test_single_rank_and_missing_rank(self):
         self.emit("rank-0", (100, 10, 20, 30, 40), (40, 50, 60, 60, 70))
-        row = bandwidth.measure(self.root, "cascadekv", "vllm", 1)[0]
+        row = bandwidth.measure(self.root, "cascadekv", "vllm_benchmark", 1)[0]
         self.assertEqual(row["read_bytes"], 140)
         self.assertEqual(row["ssd_active_s"], 20e-9)
         self.assertEqual(row["either_active_s"], 40e-9)
         with self.assertRaises(FileNotFoundError):
-            bandwidth.measure(self.root, "cascadekv", "vllm", 2)[0]
+            bandwidth.measure(self.root, "cascadekv", "vllm_benchmark", 2)[0]
 
     def test_two_ranks_and_shared_fence(self):
         self.emit("rank-0", (100, 10, 30, 50, 70), (100, 15, 20, 50, 70))
         self.emit("rank-1", (100, 20, 40, 45, 60), (100, 55, 65, 80, 90))
-        row = bandwidth.measure(self.root, "cascadekv", "vllm", 2)[0]
+        row = bandwidth.measure(self.root, "cascadekv", "vllm_benchmark", 2)[0]
         self.assertEqual(row["read_bytes"], 400)
         self.assertEqual(row["ssd_active_s"], 40e-9)
         self.assertEqual(row["gpu_active_s"], 35e-9)
@@ -202,7 +196,7 @@ class Bandwidth(unittest.TestCase):
         ):
             with patch.object(replay.time, "monotonic_ns", side_effect=[10, 2_500_000_010]):
                 rows, timing = replay.offline({})
-        self.assertEqual(replay.phase_times("vllm", timing)["all"],
+        self.assertEqual(replay.phase_times("vllm_benchmark", timing)["all"],
                          {"total_time_s": 2.5, "workload_time_s": 2.5})
         self.assertEqual([row["prefill_ms"] for row in rows], [250] * 3)
         self.assertEqual([row["ttft_ms"] for row in rows], [2250] * 3)
@@ -257,7 +251,7 @@ class Examples(unittest.TestCase):
                 else:
                     self.assertEqual(profile["max_local_disk_size"] * ranks, 1024)
         runner = Path(__file__).resolve().parents[1] / "benchmarks/benchmark.py"
-        for workload in ("vllm", "sharegpt"):
+        for workload in ("vllm_benchmark", "sharegpt"):
             engines = []
             for system in ("cascadekv", "lmcache", "mooncake"):
                 command = [sys.executable, "-B", runner, "--dry-run", "--workload",
@@ -341,7 +335,7 @@ class Examples(unittest.TestCase):
             for p in paths:
                 p.mkdir()
                 replay.write(p / "run.json", dict(system=p.name, backend=p.name, model="m",
-                             workload="vllm", gpus="0", numa_node=0))
+                             workload="vllm_benchmark", gpus="0", numa_node=0))
                 replay.write(p / "engine.json", dict(kv_transfer_config={}, async_scheduling=False,
                              enable_prefix_caching=True))
                 replay.write(p / "benchmark.json", dict(io=dict(cores=[0], snapshot_core=1)))

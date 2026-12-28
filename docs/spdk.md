@@ -4,7 +4,7 @@ Use this backend when you can give CascadeKV exclusive access to an
 NVMe SSD. If your SSD holds a mounted filesystem, use the
 [io_uring quickstart](io_uring.md#quickstart) to keep it mounted.
 
-[Quickstart](#quickstart) · [Configuration](#configuration) · [Offline calibration](configuration.md#offline-calibration) · [Benchmarks](#benchmarks) · [Verify](#verify) · [Recovery](#recovery-and-kv-layouts) · [Ascend NPU](#ascend-npu)
+[Quickstart](#quickstart) · [Configuration](#configuration) · [Offline calibration](configuration.md#offline-calibration) · [Benchmarks](#benchmarks) · [Verify](#verify) · [Recovery](#recovery-and-kv-layouts)
 
 ## Quickstart
 
@@ -75,7 +75,11 @@ python3 examples/prepare.py "$ex" --model-dir "$MODEL" --spdk --output "$conf"
 
 Keep the printed directory for terminal 2 and future restarts. The
 generator writes `io.json` and `connector.json` with matching absolute
-paths and leaves raw access disabled. Edit the generated `io.json`.
+paths and leaves raw access disabled.
+
+#### Select the SSD and CPU cores
+
+Edit the generated `io.json`.
 
 | Setting | What to set |
 | --- | --- |
@@ -165,11 +169,10 @@ For faster startup, [calibrate offline](configuration.md#offline-calibration).
 
 Use a dedicated NVMe range for each pool. The generated profile sets
 `model_config` so a new pool can [change TP](configuration.md#reuse-a-pool-across-tp-sizes).
-Keep the original configuration for existing fixed-TP pools.
 
 ### Staging memory
 
-SPDK uses 2 MiB huge pages. For replicated MLA, it reserves shared
+SPDK uses 2 MiB huge pages. For TP=2 MLA, it reserves shared
 read slots and completion flags, then splits the remaining space
 between workers. Allow extra huge pages for SPDK itself.
 
@@ -216,32 +219,13 @@ Keep the original device order, offset, capacity and
 ### Supported KV layouts
 
 With [model detection](configuration.md#choose-a-model), SPDK stores
-all shards of one Qwen block in a single Blobstore blob. For DeepSeek,
-it stores one copy of the compressed KV data. The snapshot includes
-the writer TP for each Qwen block.
-
-Without `model_config`, SPDK keeps the fixed-TP format. Reopen those
-pools with their original profile. Adding a model path to an existing
-fixed-TP profile cannot convert its data.
+all shards of each GQA block in a single Blobstore blob and records
+the writer TP in the snapshot. For MLA, it stores one copy of the
+compressed KV data.
 
 ### How shared MLA restores work
 
-At TP=2, the detected DeepSeek layout lets rank 0 write a single copy.
+At TP=2, rank 0 writes one copy of each MLA block.
 The first worker to claim a chunk reads it into a shared huge page.
 Both workers can then [copy it to their GPUs](configuration.md#control-mla-transfers).
 When shared slots are busy, workers can read independently.
-
-## Ascend NPU
-
-Use vLLM-Ascend 0.18.0 with matching PyTorch, `torch_npu` and CANN.
-Source the CANN environment. For NVMe storage, follow step 1 and replace
-the pip install command with the following.
-
-```bash
-CMAKE_ARGS="-DCASCADEKV_ASCEND=ON" python -m pip install .
-```
-
-Use a separate fixed-TP storage pool for Ascend. The connector supports
-contiguous FP16 or BF16 tensor pairs for GQA and MLA. Quantized and NZ
-layouts are unsupported. Start with `--enforce-eager --block-size 128`
-and a fixed numeric `PYTHONHASHSEED`.

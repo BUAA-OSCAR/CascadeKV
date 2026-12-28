@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // No CUDA, SPDK environment, disks or NVMe access required.
+#include "model_fixture.h"
 #include "blob.h"
 #include "ckv/flight.h"
 #include "../cascadekv-core/storage/calibration.h"
@@ -24,56 +25,63 @@ void lifecycle() {
   int fd = mkstemp(path);
   check(fd >= 0);
   close(fd);
-  auto budget = [&](bool replicated, const char* extra = "", uint64_t bytes = 8 * MiB) {
-    std::ofstream(path) << R"({"devices":["ffff:ff:1f.7"],"cores":[0,1],)"
-        << R"("snapshot_core":2,"ranks":2,"capacity_gib":1,"shm_id":1,)"
-        << R"("block_bytes":)" << bytes << R"(,"offset_mib":1,"allow_raw_nvme":true,)"
-        << R"("read_priority":false,"replicated_mla":)"
-        << (replicated ? "true" : "false") << extra << "}";
-    return Profile::load(path);
-  };
+  TestModel model;
+  auto budget =
+      [&](bool replicated, const char* extra = "", uint64_t bytes = 8 * MiB) {
+        std::ofstream(path)
+            << R"({"devices":["ffff:ff:1f.7"],"cores":[0,1],)"
+            << R"("snapshot_core":2,"ranks":2,"capacity_gib":1,"shm_id":1,)"
+            << R"("model_config":)"
+            << (replicated ? model.mla(bytes / 16384, 24, 8)
+                           : model.gqa(bytes / 16384, 2, 16))
+            << R"(,"offset_mib":1,"allow_raw_nvme":true,"read_priority":false)"
+            << extra << "}";
+        return Profile::load(path);
+      };
   check(budget(false).capacity == 64);
   check(budget(true).capacity == 128);
-  auto legacy = budget(false);
+  auto unbounded = budget(false);
   auto small = budget(false, R"(,"staging_gib":1)");
-  check(!legacy.staging_total && !legacy.private_staging && legacy.write_slots() == 64);
-  check(small.storage_identity() == legacy.storage_identity());
-  check(small.identity() != legacy.identity());
-  check(small.write_slots() == 32 && small.private_staging == 256 * MiB);
-  check(budget(true).mla_slots == 128);
+  check(!unbounded.staging.total && !unbounded.staging.private_bytes &&
+        unbounded.staging.writes == 64);
+  check(small.storage_identity() == unbounded.storage_identity());
+  check(small.identity() != unbounded.identity());
+  check(small.staging.writes == 32 && small.staging.private_bytes == 256 * MiB);
+  check(budget(true).staging.mla_slots == 128);
   for (auto bytes : std::array<uint64_t, 3>{8 * MiB, 7776 * 1024, 24 * MiB}) {
     for (bool mla : {false, true}) {
       auto p = budget(mla, R"(,"staging_gib":1)", bytes);
       auto charge = [](uint64_t n) { return (n + staging_page - 1) / staging_page * staging_page; };
-      auto written = charge(p.write_slots() * p.shards() * bytes);
-      auto shared = charge(p.mla_slots * (bytes + fence_count(bytes) * sizeof(ReadFence)));
-      auto priv = charge(p.private_staging) * p.ranks;
-      check(p.staging_total == (1ull << 30) && written && bool(shared) == mla);
-      check(priv && !(p.private_staging % bytes));
-      check(written + shared + priv <= p.staging_total);
+      auto written = charge(p.staging.writes * p.shards() * bytes);
+      auto shared = charge(p.staging.mla_slots *
+                           (bytes + fence_count(bytes) * sizeof(ReadFence)));
+      auto priv = charge(p.staging.private_bytes) * p.ranks;
+      check(p.staging.total == (1ull << 30) && written && bool(shared) == mla);
+      check(priv && !(p.staging.private_bytes % bytes));
+      check(written + shared + priv <= p.staging.total);
     }
   }
   reject([&] { budget(false, R"(,"staging_gib":0)"); });
   reject([&] { budget(false, R"(,"staging_gib":true)"); });
   reject([&] { budget(false, R"(,"staging_gib":1)", 512 * MiB); });
   reject([&] { budget(true, R"(,"staging_gib":1)", 256 * MiB); });
-  std::ofstream(path) << R"({"devices":["ffff:ff:1f.7"],"cores":[0],"snapshot_core":1,"ranks":1,"capacity":4,"shm_id":1,"block_bytes":8388608,"offset_mib":1,"allow_raw_nvme":true,"read_priority":true,"auto_calibrate":true})";
+  std::ofstream(path)
+      << R"({"devices":["ffff:ff:1f.7"],"cores":[0],"snapshot_core":1,"ranks":1,"capacity":4,"shm_id":1,"model_config":)"
+      << model.gqa(16, 4, 128)
+      << R"(,"offset_mib":1,"allow_raw_nvme":true,"read_priority":true,"auto_calibrate":true})";
   char name[] = "ckv-meta", socket[] = "/tmp/meta.sock";
-  char create[] = "--create-blobstore", reset[] = "--recreate-blobstore";
+  char create[] = "--create-blobstore";
   char automatic[] = "--auto-calibrate";
   char* args[] = {name, create, path, socket};
   auto fresh = Profile::service(4, args);
-  args[1] = reset;
-  auto ae = Profile::service(4, args);
   args[1] = automatic;
   auto probe = Profile::service(4, args);
   char* normal[] = {name, path, socket};
   auto load = Profile::service(3, normal);
   unlink(path);
-  check(!probe.calibration_file.empty() && !probe.create_blobstore && !probe.recreate_blobstore);
-  check(!load.calibration_file.empty() && !load.create_blobstore && !load.recreate_blobstore);
-  check(fresh.create_blobstore && !fresh.recreate_blobstore);
-  check(!ae.create_blobstore && ae.recreate_blobstore);
+  check(!probe.calibration_file.empty() && !probe.create_blobstore);
+  check(!load.calibration_file.empty() && !load.create_blobstore);
+  check(fresh.create_blobstore);
   check(fresh.storage_identity() == load.storage_identity());
 
   std::array<char, 4096 * 5> media{};
@@ -99,7 +107,6 @@ void lifecycle() {
   check(!init(load) && reads == 1);
   reject([&] { init(fresh); });
   check(reads == 1);
-  check(init(ae) && !reads);
   reject([&] {
     initialize_pool(fresh, 5, buf.data(), buf.size(), [](auto, auto) {
       throw std::runtime_error("simulated superblock read failure");

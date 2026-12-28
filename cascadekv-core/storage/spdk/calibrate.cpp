@@ -14,8 +14,10 @@ void calibrate(Profile& p, ckv_io_t* io, BlobPool& blobs,
                const BlobAddress* map, const Plan& plan) {
   auto max_blocks = std::min(p.extent_count(),
       std::max<uint64_t>(1, pool / p.block_bytes));
-  auto ids = spdk_snapshot::probe_ids(p.capacity, p.disk_shards(), max_blocks,
-      [&](auto off, auto* dst, auto n) { blobs.checkpoint(false, off, dst, n); });
+  auto ids = spdk_snapshot::probe_ids(p.capacity, max_blocks,
+                                      [&](auto off, auto* dst, auto n) {
+                                        blobs.checkpoint(false, off, dst, n);
+                                      });
   std::vector<uint64_t> blocks;
   for (auto id : ids) {
     auto end = map + p.extent_count();

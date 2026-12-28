@@ -22,7 +22,7 @@ constexpr uint64_t page = 4096;
 constexpr size_t buffer_bytes = 1u << 20;
 constexpr size_t batch = 32;
 uint64_t index_size(const Profile& p) {
-  return Snapshot::reserved(p.capacity, p.disk_shards(), stripe);
+  return Snapshot::reserved(p.capacity, stripe);
 }
 uint64_t index_clusters(const Profile& p) {
   return (index_size(p) + p.disk_bytes() - 1) / p.disk_bytes();

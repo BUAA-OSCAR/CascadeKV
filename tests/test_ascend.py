@@ -28,13 +28,17 @@ class AscendTest(unittest.TestCase):
         root = Path(tmp.name)
         widths = (512, 64) if mla else (512, 512)
         layers = 10
-        block_bytes = 256 * layers * sum(widths) * 2
+        shape = dict(num_hidden_layers=layers, num_attention_heads=1)
+        if mla:
+            shape.update(kv_lora_rank=widths[0], qk_rope_head_dim=widths[1])
+        else:
+            shape.update(head_dim=widths[0])
         stack = ExitStack()
         self.addCleanup(stack.close)
         transfer = stack.enter_context(
             storage(
                 root,
-                block_bytes,
+                shape,
                 4,
                 async_restore=asynchronous,
                 stage=stage,
@@ -51,7 +55,7 @@ class AscendTest(unittest.TestCase):
                 use_mla=mla,
                 model="ascend-test",
                 revision=None,
-                dtype="bfloat16",
+                dtype=torch.bfloat16,
                 enforce_eager=True,
             ),
             cache_config=NS(cache_dtype="auto", prefix_caching_hash_algo="sha256"),
@@ -151,6 +155,7 @@ class AscendTest(unittest.TestCase):
         from cascadekv.connector import CascadeKVConnector
 
         c = object.__new__(CascadeKVConnector)
+        c._mla = False
         tensor = torch.empty(4, 128, 1, 64, dtype=torch.float16, device="npu")
         with self.assertRaisesRegex(ValueError, "uniform unquantized"):
             c.register_kv_caches({"layer": (tensor, tensor[:2])})

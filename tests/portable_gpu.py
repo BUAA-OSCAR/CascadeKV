@@ -16,10 +16,15 @@ def run(build, layout):
         pool = root / "pool"
         path = root / "io.json"
         mla = layout == "mla"
+        model = root / "config.json"
+        shape = (dict(num_hidden_layers=27, kv_lora_rank=512, qk_rope_head_dim=64)
+                 if mla else dict(num_hidden_layers=48, num_attention_heads=40,
+                                  num_key_value_heads=8, head_dim=128))
+        model.write_text(json.dumps(shape))
 
         def session(tp, phase, key, calibrated=False, scatter=False):
             config = dict(backend="io_uring", storage_path=str(pool), capacity=4, ranks=tp,
-                          block_bytes=7962624 if mla else (48 << 20) // tp,
+                          model_config=str(model),
                           cores=cores[:tp], snapshot_core=cores[tp],
                           auto_calibrate=False, read_priority=True)
             if scatter:

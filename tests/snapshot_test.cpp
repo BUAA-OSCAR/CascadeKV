@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "model_fixture.h"
 #include "ckv/snapshot.h"
 #include "snapshot_format.h"
 
@@ -32,7 +33,7 @@ struct Disk : SnapshotDevice {
     return id - (1ull << 32);
   }
   std::vector<char> data =
-      std::vector<char>(Snapshot::reserved(capacity, 2, stripe));
+      std::vector<char>(Snapshot::reserved(capacity, stripe));
   int fail = -1;
   void transfer(bool write, uint64_t offset, void* p, size_t n) override {
     check(offset % 4096 == 0 && n % 4096 == 0 && offset + n <= data.size());
@@ -51,11 +52,14 @@ struct Disk : SnapshotDevice {
   }
 };
 void config() {
+  TestModel model;
   auto path = std::filesystem::temp_directory_path() /
               ("ckv-profile-" + std::to_string(getpid()) + ".json");
   auto profile = [&](const char* extra) {
     std::ofstream(path)
-        << R"({"devices":["ffff:ff:1f.7"],"cores":[1],"ranks":1,"capacity":8,"shm_id":2,"block_bytes":4096,"offset_mib":4,"allow_raw_nvme":true,"replicated_mla":false,"read_priority":true,)"
+        << R"({"devices":["ffff:ff:1f.7"],"cores":[1],"ranks":1,"capacity":8,"shm_id":2,"model_config":)"
+        << model.gqa(1, 1, 4)
+        << R"(,"offset_mib":4,"allow_raw_nvme":true,"read_priority":true,)"
         << extra << "}";
     return Profile::load(path.c_str());
   };
@@ -74,7 +78,6 @@ void config() {
   reject([&] { profile(R"("snapshot_core":2,"index_path":"/tmp/map")"); });
   reject([&] { profile(R"("snapshot_core":2,"snapshot_interval_ms":0)"); });
   reject([&] { profile(R"("snapshot_core":null)"); });
-  reject([&] { profile(R"("snapshot_core":2,"recreate_blobstore":true)"); });
   reject([&] { profile(R"("snapshot_interval_ms":5000)"); });
   reject([&] { profile(R"("snapshot_core":2,"index_path":null)"); });
   unlink(path.c_str());
@@ -85,39 +88,30 @@ int main() {
   const std::string key("a\0z", 3);
   Disk disk;
   auto probe = [&](Disk& target) {
-    return spdk_snapshot::probe_ids(capacity, 2, 32,
-        [&](auto off, auto* dst, auto n) { target.transfer(false, off, dst, n); });
+    return spdk_snapshot::probe_ids(capacity, 32,
+                                    [&](auto off, auto* dst, auto n) {
+                                      target.transfer(false, off, dst, n);
+                                    });
   };
   check(probe(disk).empty());
-  Snapshot db(disk, capacity, 2, "model");
+  Snapshot db(disk, capacity, "model");
   check(db.load().empty());
   check(probe(disk).empty());
-  db.save({{3, 7, key, {17, 6}}});
+  db.save({{3, 7, key, 17}});
   auto original = disk.data;
-  check(probe(disk) == std::vector<uint64_t>({(1ull << 32) + 17, (1ull << 32) + 6}));
+  check(probe(disk) == std::vector<uint64_t>({(1ull << 32) + 17}));
   check(original == disk.data);
-  reject([&] { Snapshot(disk, capacity, 2, "other").load(); });
+  reject([&] { Snapshot(disk, capacity, "other").load(); });
   check(original == disk.data);
-  for (int step : {0, 1}) {
-    Disk legacy = disk;
-    Snapshot migrated(legacy, capacity, 2, "new");
-    legacy.fail = step;
-    reject([&] { migrated.load("model"); });
-    check(migrated.load("model").at(0).key == key);
-    check(Snapshot(legacy, capacity, 2, "new").load().at(0).key == key);
-  }
   std::vector<IndexRow> next;
   for (uint32_t i = capacity; i > 0; --i)
-    next.push_back({i - 1,
-                    i + 7,
-                    std::to_string(i) + std::string(114, 'z'),
-                    {i, i + capacity}});
+    next.push_back(
+        {i - 1, i + 7, std::to_string(i) + std::string(114, 'z'), i});
   for (int step = 0; step < 3; ++step) {
     Disk broken = disk;
-    Snapshot writer(broken, capacity, 2, "model");
+    Snapshot writer(broken, capacity, "model");
     auto restored = writer.load().at(0);
-    check(restored.key == key &&
-          restored.extents == std::vector<uint64_t>({17, 6}));
+    check(restored.key == key && restored.extent == 17);
     broken.fail = step;
     reject([&] { writer.save(next); });
     auto image = broken.data;
@@ -132,15 +126,15 @@ int main() {
     check(!std::memcmp(broken.data.data(), broken.data.data() + Snapshot::page,
                        Snapshot::page));
     writer.save({});
-    check(Snapshot(broken, capacity, 2, "model").load().empty());
+    check(Snapshot(broken, capacity, "model").load().empty());
   }
   db.save(next);
   check(probe(disk).size() == 32);
-  disk.data[2 * Snapshot::page + Snapshot::bank_size(capacity, 2)] ^= 1;
-  reject([&] { Snapshot(disk, capacity, 2, "model").load(); });
+  disk.data[2 * Snapshot::page + Snapshot::bank_size(capacity)] ^= 1;
+  reject([&] { Snapshot(disk, capacity, "model").load(); });
   reject([&] { probe(disk); });
   disk.data[0] ^= 1;
   disk.data[Snapshot::page] ^= 1;
   reject([&] { probe(disk); });
-  reject([&] { Snapshot(disk, capacity, 2, "model").load(); });
+  reject([&] { Snapshot(disk, capacity, "model").load(); });
 }

@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Restore [1,L,T,H] CPU blocks into vLLM's independent [B,P,H] MLA layers.
 #include "cuda/mla.h"
-#if CUDART_VERSION >= 13000
 #include "cuda/mla_dma.h"
-#endif
 
 #include <cuda_runtime_api.h>
 
@@ -16,15 +14,11 @@
 
 // A negative return value requests ordered single-block submission. No CUDA
 // work has been issued in that case. Positive values are CUDA error codes.
-int RestoreMlaTimed(const uint64_t* ptrs, MlaBlock* blocks, int64_t count,
-                    int64_t layers, int64_t width, int64_t capacity, int device,
-                    void* stream_ptr, void* scratch, int64_t scratch_bytes,
-                    cudaEvent_t* marks, const MlaRange* ranges,
-                    bool batch_dma) {
+int RestoreMla(const uint64_t* ptrs, MlaBlock* blocks, int64_t count,
+               int64_t layers, int64_t width, int64_t capacity, int device,
+               void* stream_ptr, void* scratch, int64_t scratch_bytes,
+               const MlaRange* ranges, bool batch_dma) {
   constexpr auto limit = std::numeric_limits<int64_t>::max();
-#if CUDART_VERSION < 13000
-  if (batch_dma) return cudaErrorNotSupported;
-#endif
   if ((!scratch && !batch_dma) || !ranges || !ptrs || !blocks ||
       !stream_ptr || count <= 0 ||
       layers <= 0 || width <= 0 || capacity <= 0 || capacity > limit / width)
@@ -63,13 +57,11 @@ int RestoreMlaTimed(const uint64_t* ptrs, MlaBlock* blocks, int64_t count,
     // Page aliases between requests must not enter an unordered CUDA batch.
     if (std::adjacent_find(slots.begin(), slots.end()) != slots.end())
       return count == 1 ? cudaErrorInvalidValue : -1;
-#if CUDART_VERSION >= 13000
     if (batch_dma)
       return RestoreMlaDma(ptrs, blocks, count, layers, width, device,
-                           static_cast<cudaStream_t>(stream_ptr), marks, ranges);
-#endif
+                           static_cast<cudaStream_t>(stream_ptr), ranges);
     return ScatterMla(ptrs, blocks, count, layers, width, device, stream_ptr,
-                      scratch, scratch_bytes, marks, ranges);
+                      scratch, scratch_bytes, ranges);
   } catch (const std::bad_alloc&) {
     return cudaErrorMemoryAllocation;
   } catch (const std::length_error&) {

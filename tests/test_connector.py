@@ -2,6 +2,7 @@
 
 import json
 import os
+import runpy
 import subprocess
 import tempfile
 import time
@@ -27,6 +28,8 @@ class ConnectorTest(unittest.TestCase):
         )
         io = root / "io.json"
         socket = root / "meta.sock"
+        model = root / "config.json"
+        model.write_text(json.dumps(dict(num_hidden_layers=16, num_attention_heads=8, head_dim=128)))
         io.write_text(
             json.dumps(
                 dict(
@@ -37,10 +40,9 @@ class ConnectorTest(unittest.TestCase):
                     ranks=2,
                     capacity=2,
                     shm_id=1,
-                    block_bytes=8388608,
+                    model_config=str(model),
                     offset_mib=1,
                     read_priority=True,
-                    replicated_mla=False,
                 )
             )
         )
@@ -88,7 +90,7 @@ class ConnectorTest(unittest.TestCase):
                 use_mla=mla,
                 model="test",
                 revision=None,
-                dtype="bfloat16",
+                dtype="torch.bfloat16",
                 enforce_eager=True,
             ),
             cache_config=NS(cache_dtype="auto", prefix_caching_hash_algo="sha256"),
@@ -104,7 +106,8 @@ class ConnectorTest(unittest.TestCase):
         return connector
 
     def test_capacity_from_profile(self):
-        self.assertEqual(self.connector(worker=True)._capacity, 2)
+        worker = self.connector(worker=True)
+        self.assertEqual(worker._capacity, 2)
         self.assertEqual(self.connector(worker=True, capacity=2)._capacity, 2)
         with self.assertRaisesRegex(ValueError, "capacity differs"):
             self.connector(worker=True, capacity=3)
@@ -126,16 +129,30 @@ class ConnectorTest(unittest.TestCase):
     def test_spdk_profiles(self):
         # Parsing the sample must never open a real device.
         examples = Path(__file__).resolve().parents[1] / "examples"
+        prepare = runpy.run_path(str(examples / "prepare.py"))["prepare"]
+        root = Path(self.options["io_config"]).parent
+        model = dict(
+            num_hidden_layers=48,
+            num_attention_heads=40,
+            num_key_value_heads=8,
+            hidden_size=5120,
+        )
+        (root / "config.json").write_text(json.dumps(model))
         for tp, staging in ((1, 22), (2, 50)):
-            example = examples / f"qwen2.5-14b-tp{tp}"
-            profile = json.loads((example / "io.json").read_text())
+            output = root / f"tp{tp}"
+            prepare(examples / "qwen2.5-14b", tp, root, output)
+            sample = output / "io.json"
+            profile = json.loads(sample.read_text())
             self.assertFalse(profile["allow_raw_nvme"])
             self.assertEqual(profile["capacity_gib"], 1024)
             self.assertEqual(profile["staging_gib"], staging)
             profile.update(allow_raw_nvme=True, devices=["ffff:ff:1f.7"])
-            sample = Path(self.options["io_config"]).with_name(f"tp{tp}.json")
             sample.write_text(json.dumps(profile))
-            self.assertEqual(native.profile_info(str(sample)), ("", 21845))
+            self.assertEqual(native.profile_info(str(sample)), ("page", 21845))
+            self.assertEqual(
+                native.profile_geometry(str(sample)),
+                (tp, (48 << 20) // tp, 21845, 21, tp),
+            )
 
     def test_shutdown_after_flush_failure(self):
         connector = self.connector(worker=True)

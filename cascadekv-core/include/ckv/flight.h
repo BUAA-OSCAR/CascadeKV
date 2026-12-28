@@ -18,6 +18,9 @@ inline uint32_t stage_count(uint32_t capacity, uint64_t bytes,
 inline uint64_t flight_id(uint64_t serial, uint32_t slot) {
   return (serial << 8) | slot;
 }
+inline uint32_t mla_slot(uint64_t id) {
+  return id & 0xffffu;
+}
 inline uint32_t window_index(uint64_t id) {
   return id & 255;
 }

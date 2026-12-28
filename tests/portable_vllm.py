@@ -40,9 +40,7 @@ def run():
     if len(args.cores) < max(args.tp) + 1:
         parser.error("supply one core per rank plus one snapshot core")
     model_config = (Path(args.model) / "config.json").resolve()
-    config = json.loads(model_config.read_text())
-    mla = bool(config.get("text_config", config).get("kv_lora_rank"))
-    layout = "mla" if mla else "page"
+    from cascadekv import _cascadekv as native
     meta = Path(os.environ["CKV_PREFIX"]) / "bin/ckv-meta"
     # An SSD may be mounted noexec. Keep JIT libraries and sockets off it.
     with (tempfile.TemporaryDirectory(prefix="ckv-ipc-") as tmp,
@@ -54,7 +52,7 @@ def run():
             sock = root / f"s{i}"
             io = dict(backend="io_uring", model_config=str(model_config),
                       storage_path=str(Path(disk).resolve() / "pool"), capacity=8, ranks=tp,
-                      block_bytes=7962624 if mla else (48 << 20) // tp,
+                      staging_gib=1,
                       cores=args.cores[:tp], snapshot_core=args.cores[-1],
                       read_priority=True, auto_calibrate=False,
                       snapshot_interval_ms=300)
@@ -62,8 +60,10 @@ def run():
                 io["chunk_sizing"] = dict(ssd_gib_s=8, h2d_gib_s=16,
                     control_us=0.25, dseq_kib=128, ssd_count=2, stripe_kib=128)
             profile.write_text(json.dumps(io))
+            layout, _ = native.profile_info(str(profile))
+            _, block_bytes, _, _, writers = native.profile_geometry(str(profile))
             extra = dict(io_config=str(profile), metadata_socket=str(sock),
-                         cache_namespace=layout, capacity=8, staging_gib=1,
+                         cache_namespace=layout,
                          stage="full", async_restore=True)
             connector = dict(kv_connector="CascadeKVConnector",
                              kv_connector_module_path="cascadekv.connector",
@@ -91,13 +91,12 @@ def run():
                 read = sum(int(row.split(",")[1]) for row in rows if row.startswith("R,"))
                 print("RESTART", layout, i, tp, rank, read, data, flush=True)
                 total_read += read
-                if mla and i:
+                if layout == "mla" and i:
                     joined = sum(int(r.split(",")[1]) for r in rows if r.startswith("J,"))
                     gpu = sum(int(r.split(",")[1]) for r in rows if r.startswith("G,"))
                     print("MLA_RESTORE", rank, "read", read, "joined", joined, "gpu", gpu, flush=True)
-                    assert read + joined == gpu == 2 * io["block_bytes"]
-            block_bytes = io["block_bytes"] if mla else 48 << 20
-            assert total_read == (2 * block_bytes if i else 0)
+                    assert read + joined == gpu == 2 * block_bytes
+            assert total_read == (2 * block_bytes * writers if i else 0)
             if data["cached"] is not None:
                 assert data["cached"] == (512 if i else 0)
             if first is None:

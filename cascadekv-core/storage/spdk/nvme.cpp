@@ -2,6 +2,7 @@
 #include "ckv/io.h"
 #include "ckv/flight.h"
 #include "ckv/profile.h"
+#include "ckv/shard.h"
 
 #include <spdk/env.h>
 #include <spdk/nvme.h>
@@ -214,7 +215,7 @@ struct ckv_io final : ckv::BlobDisk {
     if (!spdk_process_is_primary()) peers->shared();
     if (spdk_nvme_probe(nullptr, this, probe, attach, nullptr))
       throw std::runtime_error("NVMe probe failed");
-    write_bytes = cfg.write_slots() * cfg.block_bytes * cfg.shards();
+    write_bytes = cfg.write_bytes();
     if (!offline && write_bytes) write_base = map_zone(writes, write_bytes);
     auto needed = ckv::BlobPool::size(cfg);
     for (auto& d : drives) {
@@ -275,13 +276,10 @@ struct ckv_io final : ckv::BlobDisk {
 #endif
       read_bytes.store(0);
     }
-    if (!offline && cfg.replicated) init_shared(cfg.mla_slots);
+    if (!offline && cfg.primary_only()) init_shared(cfg.staging.mla_slots);
     if (!metadata && cfg.pages()) {
       auto n = __atomic_load_n(split_count(), __ATOMIC_ACQUIRE);
-      auto plan = cfg.split_plan(n);
-      if (plan.slots != n) throw std::runtime_error("invalid page split budget");
-      cfg.private_staging = plan.private_bytes;
-      if (n) init_shared(plan.slots);
+      if (n) init_shared(n);
     }
     fprintf(stderr, "CascadeKV NVMe %s rank %d, %zu SSDs, %s\n",
             spdk_process_is_primary() ? "primary" : "secondary", rank,
@@ -358,7 +356,7 @@ struct ckv_io final : ckv::BlobDisk {
     size_t limit = staging ? write_bytes : pooled ? shared_bytes : size;
     if (staging &&
         (pos || bytes != cfg.block_bytes || offset % bytes ||
-         (!cfg.replicated && offset / bytes % cfg.ranks != uint64_t(rank))))
+         (!cfg.primary_only() && offset / bytes % cfg.ranks != uint64_t(rank))))
       return -EINVAL;
     if (!base || !block || block > cfg.extent_count() || !id || !bytes ||
         ((pos | offset | bytes) & 4095) || offset >= limit ||
@@ -383,7 +381,7 @@ struct ckv_io final : ckv::BlobDisk {
     if (seq >= CKV_MLA_WAITER - 1) return -EOVERFLOW;
     if (active.size() >= CKV_MAX_INFLIGHT) return -EAGAIN;
     // Only a confirmed empty pool permits primary scratch writes.
-    if (cfg.replicated && write && rank > 0) return -EPERM;
+    if (cfg.primary_only() && write && rank > 0) return -EPERM;
     const auto start = addresses[block - 1].logical;
     active.push_back({++seq, start + range.offset, range.length, bytes,
                       (staging  ? write_base
@@ -564,19 +562,13 @@ extern "C" int ckv_get_layout(ckv_io_t* c, ckv_layout* m) {
   *m = {c->cfg.block_bytes,
         4096,
         c->cfg.block_bytes * c->cfg.capacity,
-        c->cfg.replicated,
         c->cfg.cores[c->rank],
         c->shared,
         c->shared_bytes,
         c->cfg.chunk_bytes(),
         c->write_base,
         c->write_bytes,
-        c->cfg.read_qd,
-        c->cfg.private_staging,
-        c->cfg.mla_restore_high_priority,
-        c->cfg.mla_batch_dma,
-        c->cfg.kbudget_bytes,
-        c->cfg.single_mla(), c->cfg.pages()};
+        c->cfg.read_qd};
   return 0;
 }
 extern "C" int ckv_alloc(ckv_io_t* c, uint64_t bytes, void** host,

@@ -9,7 +9,7 @@
 #include <vector>
 
 namespace cascadekv {
-constexpr int kBlock = 256;
+constexpr int kBlock = ckv::KVLayout::tokens;
 constexpr int kReaders = 6;
 struct Op {
   uint64_t version;

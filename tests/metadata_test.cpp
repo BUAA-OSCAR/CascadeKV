@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "model_fixture.h"
 #include "index.h"
 #include "ckv/flight.h"
 #include "ckv/profile.h"
@@ -8,6 +9,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <algorithm>
 #include <filesystem>
 #include <thread>
 #include <chrono>
@@ -50,13 +52,14 @@ struct Server {
 };
 void exercise(const char* exe, const std::string& path, bool replicated,
               int capacity = 1) {
+  TestModel model;
   auto cfg = path + "/io.json", socket = path + "/meta", a = path + "/a",
        b = path + "/b";
   std::ofstream(cfg)
       << R"({"allow_raw_nvme":true,"snapshot_core":2,"devices":["ffff:ff:1f.7"],"cores":[0,1],"ranks":2,"capacity":)"
       << capacity << R"(,"offset_mib":1,"shm_id":)" << getpid()
-      << R"(,"block_bytes":7962624,"read_priority":true,"replicated_mla":)"
-      << (replicated ? "true" : "false") << "}";
+      << R"(,"read_priority":true,"model_config":)"
+      << (replicated ? model.mla(27, 512, 64) : model.gqa(16, 8, 128)) << "}";
   Server server{fork()};
   if (!server.pid) {
     execl(exe, exe, cfg.c_str(), socket.c_str(), nullptr);
@@ -130,7 +133,7 @@ void exercise(const char* exe, const std::string& path, bool replicated,
   auto key = std::string("x\0x", 3);
   auto op = write(key).at(0);
   auto a0 = w0.extent(op.slot, op.version), a1 = w1.extent(op.slot, op.version);
-  REQUIRE(a0 && a1 && (a0 == a1) == replicated);
+  REQUIRE(a0 && a0 == a1 && (a0 >> 32) == (replicated ? 0u : 2u));
   REQUIRE(r0.extent(op.slot, op.version) == a0 &&
           r1.extent(op.slot, op.version) == a1);
   Ticket t{op.version, 0, op.slot};
@@ -272,7 +275,7 @@ void portable(const char* exe, const std::string& path, bool mla) {
       f << "]}";
     }
     auto p = Profile::load(cfg.c_str());
-    REQUIRE(p.disk_shards() == 1 && p.single_mla() == mla);
+    REQUIRE(p.single_mla() == mla);
     REQUIRE(p.mla_batch_dma == keys.empty() && p.mla_restore_high_priority == keys.empty());
     REQUIRE(p.disk_bytes() == (mla ? 7962624u : 48u << 20));
     if (identity.empty()) identity = p.storage_identity();
@@ -290,6 +293,16 @@ void portable(const char* exe, const std::string& path, bool mla) {
     std::vector<std::unique_ptr<Metadata>> ranks;
     for (unsigned i=0; i<tp; ++i)
       ranks.emplace_back(new Metadata(socket, cfg, "engine", "portable", i, tp, 8));
+    auto splits = std::count_if(writers.begin(), writers.end(),
+                                [tp](unsigned writer) { return writer < tp; });
+    auto expected = p.staging.split_plan(p, splits);
+    for (const auto& rank : ranks) {
+      const auto& plan = rank->plan();
+      REQUIRE(plan.kv.ranks == tp && plan.kv.format == p.format);
+      REQUIRE(plan.private_bytes == expected.private_bytes);
+      REQUIRE(plan.mla_batch_dma == p.mla_batch_dma);
+      REQUIRE(plan.mla_restore_high_priority == p.mla_restore_high_priority);
+    }
     if (!keys.empty()) {
       auto hits = scheduler.acquire(keys);
       REQUIRE(hits.size() == keys.size());
@@ -313,13 +326,14 @@ void portable(const char* exe, const std::string& path, bool mla) {
 }
 
 void recovery(const char* exe, const std::string& path) {
+  TestModel model;
   auto cfg = path + "/persistent.json";
   auto key = std::string("a\0b", 3);
   for (int pass = 0; pass < 3; ++pass) {
     std::ofstream(cfg)
         << R"({"allow_raw_nvme":true,"snapshot_core":2,"devices":["ffff:ff:1f.7"],"cores":[0,1],"ranks":2,"capacity":8,"offset_mib":1,"shm_id":)"
-        << getpid() + pass << R"(,"block_bytes":1048576,"read_priority":)"
-        << (pass ? "false" : "true") << R"(,"replicated_mla":false})";
+        << getpid() + pass << R"(,"model_config":)" << model.gqa(8, 2, 128)
+        << R"(,"read_priority":)" << (pass ? "false" : "true") << R"(})";
     auto socket = path + "/restart" + std::to_string(pass);
     Server server{fork()};
     if (!server.pid) {
@@ -368,14 +382,15 @@ void recovery(const char* exe, const std::string& path) {
   }
 }
 void snapshot_recovery(const char* exe, const std::string& path) {
+  TestModel model;
   auto cfg = path + "/snap.json";
   for (int pass = 0; pass < 5; ++pass) {
     // Use a short timer to test periodic capture and delayed slot reuse.
     // For other boots, only a clean shutdown can produce a checkpoint.
     std::ofstream out(cfg);
     out << R"({"allow_raw_nvme":true,"snapshot_core":2,"devices":["ffff:ff:1f.7"],"cores":[0,1],"ranks":2,"capacity":8,"offset_mib":1,"shm_id":)"
-        << getpid()
-        << R"(,"block_bytes":1048576,"read_priority":true,"replicated_mla":false)";
+        << getpid() << R"(,"model_config":)" << model.gqa(8, 2, 128)
+        << R"(,"read_priority":true)";
     if (pass != 4)
       out << R"(,"snapshot_interval_ms":)"
           << (pass == 0 || pass == 3 ? 50 : 60000);
@@ -473,11 +488,9 @@ int main(int argc, char** argv) try {
   layout.ranks = 2;
   layout.block_bytes = 24ull << 20;
   layout.capacity = 8;
-  REQUIRE(layout.extent_count() == 16);
   auto unaligned = locate(7776 * 1024, stripe, 4);
   REQUIRE(unaligned.device == 0 && unaligned.offset == 2016 * 1024 &&
           unaligned.length == 32 * 1024);
-  layout.replicated = true;
   REQUIRE(layout.extent_count() == 8);
   auto pattern =
       (std::filesystem::temp_directory_path() / "ckv-test-XXXXXX").string();
@@ -490,14 +503,71 @@ int main(int argc, char** argv) try {
   recovery(argv[1], pattern);
   snapshot_recovery(argv[1], pattern);
   auto profile = pattern + "/depth.json";
+  TestModel fixture;
   auto load = [&](std::string value, const char* device = "ffff:ff:1f.7") {
     std::ofstream(profile)
         << R"({"allow_raw_nvme":true,"snapshot_core":2,"devices":[")" << device
-        << R"("],"cores":[0],"ranks":1,"capacity":1,"offset_mib":1,"shm_id":1,"block_bytes":7962624,"read_priority":true,"replicated_mla":false)"
+        << R"("],"cores":[0],"ranks":1,"capacity":1,"offset_mib":1,"shm_id":1,"model_config":)"
+        << fixture.mla(27, 512, 64) << R"(,"read_priority":true)"
         << (value.empty() ? "" : R"(,"read_qd":)" + value) << "}";
     return Profile::load(profile.c_str());
   };
   REQUIRE(load("").read_qd == 4);
+  // The SPDK budget covers the group. Changing it only affects live joins.
+  const auto shape_path = fixture.path;
+  auto staged = [&](uint32_t ranks, const std::string& extra = "") {
+    std::ofstream(profile)
+        << R"({"allow_raw_nvme":true,"snapshot_core":2,"devices":["ffff:ff:1f.7"],"cores":[0)"
+        << (ranks == 2 ? ",1" : "") << R"(],"ranks":)" << ranks
+        << R"(,"capacity":4096,"offset_mib":1,"shm_id":1,"read_priority":true,"model_config":)"
+        << shape_path << extra << "}";
+    return Profile::load(profile.c_str());
+  };
+  constexpr uint64_t mib = 1ull << 20;
+  fixture.gqa(48, 8, 128);
+  auto q1 = staged(1, R"(,"staging_gib":50)");
+  auto q2 = staged(2, R"(,"staging_gib":50)");
+  REQUIRE(q1.write_bytes() == 1008 * mib &&
+          q2.write_bytes() == q1.write_bytes());
+  REQUIRE(q2.private_for(0) == 1045 * 24 * mib &&
+          q2.private_for(0) == q2.private_for(1));
+  REQUIRE(q1.private_for(0) + q1.write_bytes() <= q1.staging.total);
+  REQUIRE(q2.private_for(0) * 2 + q2.staging.shared_bytes <= q2.staging.total);
+  REQUIRE(q1.storage_identity() == q2.storage_identity());
+  // Identical sizes do not imply the same KV head layout.
+  std::ofstream(shape_path)
+      << R"({"num_hidden_layers":32,"num_attention_heads":24,"num_key_value_heads":8,"head_dim":96})";
+  auto gqa = staged(1);
+  auto two = staged(2);
+  REQUIRE(gqa.pages() && gqa.storage_identity() == two.storage_identity());
+  REQUIRE(two.valid_writer(8));
+  two.validate_view(false, 32, 4, 768, 768);
+  std::ofstream(shape_path)
+      << R"({"num_hidden_layers":32,"num_attention_heads":24,"num_key_value_heads":4,"head_dim":192})";
+  auto wide = staged(2);
+  REQUIRE(!wide.valid_writer(8) &&
+          wide.storage_identity() != two.storage_identity());
+  std::ofstream(shape_path)
+      << R"({"num_hidden_layers":32,"kv_lora_rank":448,"qk_rope_head_dim":64})";
+  auto mla = staged(2);
+  REQUIRE(mla.primary_only());
+  REQUIRE(mla.storage_identity() == staged(1).storage_identity());
+  mla.validate_view(true, 32, 1, 896, 128);
+  fixture.mla(27, 512, 64);
+  auto replica = staged(2, R"(,"staging_gib":50,"mla_batch_dma":false)");
+  REQUIRE(!replica.mla_batch_dma);
+  auto pages = [](uint64_t n) {
+    return (n + 2 * mib - 1) / (2 * mib) * (2 * mib);
+  };
+  auto windows = window_count(replica.capacity, replica.block_bytes);
+  auto fences = (replica.block_bytes + stripe - 1) / stripe * sizeof(ReadFence);
+  REQUIRE(pages(replica.private_for(0)) * 2 + pages(replica.write_bytes()) +
+              pages(windows * (replica.block_bytes + fences)) <=
+          replica.staging.total);
+  auto tiny = staged(2, R"(,"staging_gib":1)");
+  REQUIRE(tiny.staging.mla_slots && tiny.staging.mla_slots < windows);
+  REQUIRE(tiny.staging.shared_bytes + 2 * pages(tiny.private_for(0)) <=
+          tiny.staging.total);
   for (auto bad : {"0000:aa:20.0", "0000:aa:00.8", "0000:AA:00.0",
                    "0000:00:0.0", "0000:aa-00.0", "0000:aa:00.0x"})
     reject([&] { load("", bad); });
@@ -556,20 +626,17 @@ int main(int argc, char** argv) try {
   config += R"(,"auto_calibrate":true})";
   std::ofstream(profile) << config;
   auto automatic = Profile::load(profile.c_str());
-  REQUIRE(!automatic.calibration_file.empty() && !automatic.recreate_blobstore &&
-          !automatic.create_blobstore);
-  auto fresh = Profile::load(profile.c_str(), true);
-  REQUIRE(!fresh.calibration_file.empty());
-  fresh.sizing.dseq_kib = 128;
-  fresh.sizing.dseq_max_kib = 512;
-  save_calibration(fresh);
+  REQUIRE(!automatic.calibration_file.empty() && !automatic.create_blobstore);
+  automatic.sizing.dseq_kib = 128;
+  automatic.sizing.dseq_max_kib = 512;
+  save_calibration(automatic);
   auto cached = Profile::load(profile.c_str());
   REQUIRE(cached.calibration_file.empty());
   REQUIRE(cached.chunk_bytes() == 512u << 10);
-  REQUIRE(cached.storage_identity() == fresh.storage_identity());
+  REQUIRE(cached.storage_identity() == automatic.storage_identity());
   config.at(config.find(",\"auto_calibrate") - 1) = '2';  // change read_qd
   std::ofstream(profile) << config;
-  reject([&] { Profile::load(profile.c_str(), true); });
+  reject([&] { Profile::load(profile.c_str()); });
   std::filesystem::remove_all(pattern);
 } catch (const std::exception& e) {
   std::cerr << e.what() << "\n";
