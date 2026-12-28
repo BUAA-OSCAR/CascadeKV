@@ -63,12 +63,12 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
   }();
   base.pop_back();
   REQUIRE(cfg.mla_restore_high_priority);
-  REQUIRE(cfg.mla_batch_dma);
-  std::ofstream(config) << base << R"(,"mla_batch_dma":false})";
-  auto scatter = Profile::load(config.c_str());
-  REQUIRE(!scatter.mla_batch_dma);
-  REQUIRE(scatter.identity() != cfg.identity());
-  REQUIRE(scatter.storage_identity() == cfg.storage_identity());
+  REQUIRE(!cfg.mla_batch_dma);
+  std::ofstream(config) << base << R"(,"mla_batch_dma":true})";
+  auto batch = Profile::load(config.c_str());
+  REQUIRE(batch.mla_batch_dma);
+  REQUIRE(batch.identity() != cfg.identity());
+  REQUIRE(batch.storage_identity() == cfg.storage_identity());
   auto with_priority = [&](const char* value) {
     std::ofstream(config) << base << R"(,"mla_restore_high_priority":)"
                           << value << "}";

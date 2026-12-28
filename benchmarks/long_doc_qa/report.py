@@ -165,6 +165,16 @@ def analyze(d, primary):
     return r
 
 
+def mla_restore(log):
+    match = re.search(
+        r"MLA restore=(scatter|batch_dma)\b[^\n]*?\bstreams=(\d+) depth=(\d+)\b", log
+    )
+    if not match:
+        raise ValueError("Missing MLA restore mode and queue settings in engine.log")
+    mode, streams, depth = match.groups()
+    return f"{mode}, streams={streams}, depth={depth}"
+
+
 def verify(d, require_status):
     if require_status and d.with_suffix(".rc").read_text().strip() != "0":
         raise ValueError(f"failed run: {d}")
@@ -239,8 +249,7 @@ def verify(d, require_status):
         assert io["backend"] == "io_uring" and io["read_qd"] == 32
         r["read_qd"] = 32
         if m == "deepseek":
-            assert "MLA restore=batch_dma" in log and "streams=1 depth=8" in log
-            r["restore"] = "batch_dma, streams=1, depth=8"
+            r["restore"] = mla_restore(log)
     if b == "lm":
         conf = get(d / "lmcache.yaml")
         assert (

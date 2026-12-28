@@ -115,14 +115,14 @@ Keep the defaults unless you are comparing transfer methods.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `mla_batch_dma` | `true` | Probe batched copies at startup. If supported, copy ready chunks from pinned host memory directly into GPU cache pages. Set `false` to use a temporary GPU buffer and a scatter kernel. |
+| `mla_batch_dma` | `false` | By default, copy each ready chunk to a temporary GPU buffer and scatter it into KV pages with a CUDA kernel. Set `true` to try direct batched copies from pinned host memory into GPU pages. |
 | `mla_restore_high_priority` | `true` | Request high priority for active CUDA restore streams. This can reduce scatter scheduling delays. SSD read priority is [configured separately](#schedule-io). |
 
-Look for `MLA restore=batch_dma` or `MLA restore=scatter` in the worker
-log. Batch DMA uses one restore stream per rank with eight in-flight
-slots. With one rank per GPU, TP=4 uses four restore streams in total.
-If batch copies are disabled or unsupported, scatter uses two streams per
-rank with four slots each. Both paths honor the configured priority.
+Check the worker log for the active mode. `MLA restore=scatter` uses
+two streams per rank with four slots each. `MLA restore=batch_dma` uses
+one stream with eight slots. Both modes support asynchronous restore.
+If the startup probe reports that batch DMA is unsupported, CascadeKV
+uses scatter. A failure during inference requires a restart.
 
 ### Set the host memory budget
 

@@ -760,8 +760,8 @@ void bandwidth_trace(const char* directory = nullptr, size_t size = 5 << 20) {
   chunk_bytes = block / 2;
 }
 
-void protect_overlapping_snapshot(bool mla) {
-  TestPool pool(2, 1, mla);
+void protect_overlapping_snapshot(bool mla, bool batch_dma = false) {
+  TestPool pool(2, 1, mla, batch_dma);
   auto scheduler = pool.client("page-wait", -1);
   std::vector<unsigned char> gpu(3 * block, 7);
   const int layers = mla ? 32 : 16;
@@ -794,9 +794,10 @@ void protect_overlapping_snapshot(bool mla) {
   collision.skip = 240;
   worker.submit({collision}, {{"conflict", 1}});
   // Never enqueue snapshot protection on the default stream.
-  CHECK(waits.size() == (mla ? 3u : 4u));
+  // Only opt-in MLA batch DMA uses a single restore stream.
+  CHECK(waits.size() == (batch_dma ? 3u : 4u));
   CHECK(waits[2].first && waits[2].second == ready);
-  if (!mla)
+  if (!batch_dma)
     CHECK(waits[3].first && waits[3].second == ready &&
           waits[2].first != waits[3].first);
   hold_dma = false;
@@ -857,6 +858,7 @@ int main(int argc, char** argv) {
   completions();
   protect_overlapping_snapshot(false);
   protect_overlapping_snapshot(true);
+  protect_overlapping_snapshot(true, true);
   borrowed();
   windowed_restore();
   early_reuse();

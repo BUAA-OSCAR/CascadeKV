@@ -18,7 +18,7 @@ struct Profile : StorageOptions, KVLayout {
     return staging.writes * block_bytes * shards();
   }
   bool mla_restore_high_priority = true;
-  bool mla_batch_dma = true;
+  bool mla_batch_dma = false;
   std::vector<int> cores;
   bool priority;
   int snapshot_core = -1;

@@ -36,7 +36,7 @@ experiment used OpenAI Python 2.8.0 and pandas 3.1.2.
 
 | `--system` | Server environment | Storage and host pool |
 | --- | --- | --- |
-| `cascadekv` | vLLM 0.18.0 and an installed CascadeKV io_uring build under `CKV_PREFIX` | QD 32, 48 GiB staging, asynchronous restore. DeepSeek uses batch DMA with one stream and depth 8. |
+| `cascadekv` | vLLM 0.18.0 and an installed CascadeKV io_uring build under `CKV_PREFIX` | QD 32, 48 GiB staging, asynchronous restore. DeepSeek defaults to high-priority CUDA scatter. The report records the restore mode used by the worker. |
 | `lmcache` | vLLM 0.18.0 with LMCache 0.4.3 | LocalDisk, direct I/O requested, 48 GiB CPU pool |
 | `fast_file` | SGLang with HiCache FastFile (tested with 1.0.1) | 32 read workers, write_through, wait_complete, 39 GiB host pool. The wrapper preserves the fractional decimal GB setting and allows for the allocator's 10 GiB reserve. |
 
