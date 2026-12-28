@@ -45,7 +45,7 @@ struct FileDevice final : SnapshotDevice {
   // Published extents are immutable. A changed version identifies a new
   // write, even if the physical slot has been reused.
   std::vector<uint64_t> durable;
-  FileDevice(const Profile& cfg, const std::string& name)
+  FileDevice(Profile& cfg, const std::string& name)
       : pool(cfg, name, true),
         profile(cfg),
         core(cfg.snapshot_core),
@@ -59,6 +59,7 @@ struct FileDevice final : SnapshotDevice {
     meta.fd =
         openat(pool.root, "metadata", O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     check(meta, "open metadata");
+    pool.access.directory(meta);
     for (auto path : {"snapshot_A.dat", "snapshot_B.dat"}) {
       int flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW;
       if (pool.fresh) flags |= O_CREAT | O_EXCL;
@@ -69,10 +70,7 @@ struct FileDevice final : SnapshotDevice {
               "allocate checkpoint");
         check(fdatasync(fd), "sync checkpoint");
       }
-      struct stat st{};
-      check(fstat(fd, &st), path);
-      if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid())
-        throw std::runtime_error("invalid checkpoint file");
+      pool.access.regular(fd, path);
     }
     if (pool.fresh) {
       // A service may shut down before the first model joins. Distinguish
@@ -146,7 +144,7 @@ std::unique_ptr<SnapshotDevice> open_snapshot_device(Profile& cfg,
   std::fprintf(stderr, "CascadeKV io_uring layout=%s ranks=%u block_bytes=%lu disk_bytes=%lu\n",
                cfg.pages() ? "page" : "mla", cfg.ranks, cfg.block_bytes, cfg.disk_bytes());
   if (!cfg.calibration_input.empty()) {
-    file::load_pool_calibration(cfg);
+    file::load_pool_calibration(cfg, device->pool.root, device->pool.access);
     if (!cfg.sizing.ssd_count)
       throw std::runtime_error("missing published calibration");
     std::fprintf(stderr, "CascadeKV calibrated pool chunk_bytes=%lu\n", cfg.chunk_bytes());

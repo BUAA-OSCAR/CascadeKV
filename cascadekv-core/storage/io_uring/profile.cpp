@@ -80,30 +80,35 @@ void Profile::load_storage(Config cfg, const char*) {
       "\nTo calibrate offline, run ckv-calibrate io.json > io.calibrated.json"
       "\nFor the 1 MiB fallback, omit chunk_sizing and set auto_calibrate to false.");
   }
-  if (!sizing.ssd_count) file::load_pool_calibration(*this);
+  file::Fd root;
+  root.fd = open(storage_path.c_str(), O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (root.fd < 0 && errno == ENOENT) return;
+  file::check(root, "open pool directory");
+  file::PoolFiles files(root, *this);
+  files.read_layout(root, *this, false);
+  if (!sizing.ssd_count) file::load_pool_calibration(*this, root, files);
 }
 
 std::string file::calibration_name(const Profile& cfg) {
   // Bound the filename even for 64 workers. Only the owner CPU probes.
   std::string placement = std::to_string(cfg.cores.at(0)) + "-";
-  return "calibration-" + placement + std::to_string(cfg.ranks) + "-" +
+  return (cfg.nfs ? "calibration-nfs-" : "calibration-") + placement +
+         std::to_string(cfg.ranks) + "-" +
          std::to_string(cfg.block_bytes) + "-" + std::to_string(cfg.read_qd) +
          ".json";
 }
 
-void file::load_pool_calibration(Profile& cfg) {
-  const auto cache = cfg.storage_path + "/" + calibration_name(cfg);
+void file::load_pool_calibration(Profile& cfg, int root, const PoolFiles& files) {
+  const auto cache = calibration_name(cfg);
   file::Fd saved;
   saved.fd =
-      open(cache.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+      openat(root, cache.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
   if (saved.fd < 0) {
     if (errno != ENOENT) file::check(-1, "open pool calibration");
     return;
   }
-  struct stat st{};
-  file::check(fstat(saved, &st), "stat pool calibration");
-  if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
-      st.st_size <= 0 || st.st_size > 8192)
+  auto st = files.regular(saved, "pool calibration");
+  if (st.st_size <= 0 || st.st_size > 8192)
     throw std::runtime_error("invalid pool calibration file");
   Json record(json_object_from_fd(saved), json_object_put);
   Config params{record.get()};
@@ -138,9 +143,11 @@ Profile Profile::service(int argc, char** argv) {
 std::string Profile::storage_identity() const {
   auto layout = shape_id();
   return std::string("uring/") + layout + "/" + std::to_string(capacity) +
-         "/" + std::to_string(disk_bytes()) + "/" + storage_path;
+         "/" + std::to_string(disk_bytes()) + "/" +
+         (pool_uuid.empty() ? storage_path : "uuid:" + pool_uuid);
 }
 std::string Profile::session_suffix() const {
-  return {};
+  // A detached copy shares its UUID, never its live worker session.
+  return pool_uuid.empty() ? "" : "|path/" + storage_path;
 }
 }  // namespace ckv

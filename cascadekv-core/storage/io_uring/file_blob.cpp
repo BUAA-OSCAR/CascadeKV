@@ -66,48 +66,17 @@ int directory(const std::string& path, bool create) {
   return open(path.c_str(), O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
 }
 
-// Check the layout marker before publishing measurements to an existing pool.
-// The snapshot still validates the model fingerprint independently.
-void check_format(int root, const Profile& cfg, bool fresh) {
-  constexpr char name[] = "layout";
-  int flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
-  Fd fd;
-  fd.fd = openat(root, name, flags | (fresh ? O_EXCL | O_CREAT | O_WRONLY : O_RDONLY), 0600);
-  if (!fresh && fd.fd < 0 && errno == ENOENT)
-    throw std::runtime_error("missing pool layout marker; use a new empty storage_path");
-  check(fd, "open pool layout marker");
-  auto id = cfg.storage_identity();
-  if (fresh) {
-    if (TEMP_FAILURE_RETRY(write(fd, id.data(), id.size())) != ssize_t(id.size()))
-      throw std::runtime_error("cannot write layout");
-    check(fdatasync(fd), "sync layout");
-    check(fsync(root), "sync layout directory");
-    return;
-  }
-  struct stat st{};
-  check(fstat(fd, &st), "stat layout");
-  std::string saved(id.size(), '\0');
-  if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
-      st.st_size != off_t(id.size()) ||
-      TEMP_FAILURE_RETRY(read(fd, saved.data(), saved.size())) != st.st_size ||
-      saved != id)
-    throw std::runtime_error("incompatible KV geometry or pool layout");
-}
-
 void allocate(int fd, uint64_t bytes) {
-  int rc = posix_fallocate(fd, 0, bytes);
-  if (rc)
-    throw std::system_error(rc, std::generic_category(),
-                            "preallocate data blob");
+  // Some filesystems can size a direct-I/O file but cannot reserve extents.
+  // Only unsupported operations may defer allocation to the first write.
+  if (TEMP_FAILURE_RETRY(fallocate(fd, 0, 0, bytes)) < 0) {
+    if (errno != EOPNOTSUPP && errno != ENOSYS)
+      throw std::system_error(errno, std::generic_category(), "preallocate data blob");
+    check(TEMP_FAILURE_RETRY(ftruncate(fd, bytes)), "size data blob");
+  }
   check(fdatasync(fd), "sync new blob");
 }
-void validate(int fd, const std::string& path, uint64_t length) {
-  struct stat st {};
-  check(fstat(fd, &st), path);
-  if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid() ||
-      uint64_t(st.st_size) != length)
-    throw std::runtime_error("unexpected file geometry or ownership: " + path);
-}
+
 void validate_direct(int fd, const std::string& path) {
 #ifdef STATX_DIOALIGN
   struct statx x {};
@@ -123,15 +92,16 @@ void validate_direct(int fd, const std::string& path) {
 }
 }  // namespace
 
-Pool::Pool(const Profile& cfg, const std::string& name, bool owner)
-    : root(directory(cfg.storage_path, owner), cfg.storage_path) {
+Pool::Pool(Profile& cfg, const std::string& name, bool owner)
+    : root(directory(cfg.storage_path, owner), cfg.storage_path),
+      access(root, cfg) {
   if (name.empty() || name.size() > 128 || name.find('/') != std::string::npos)
     throw std::invalid_argument("bad pool name");
   std::string calibration;
   if (owner) {
     check(flock(root, LOCK_EX | LOCK_NB), "pool already open");
     fresh = std::filesystem::is_empty(cfg.storage_path);
-    if (!fresh) check_format(root, cfg, false);
+    if (!fresh) access.read_layout(root, cfg, true);
     // Pools cache separate calibrations for different sessions.
     if (!cfg.calibration_input.empty()) {
       std::fprintf(stderr,
@@ -148,10 +118,12 @@ Pool::Pool(const Profile& cfg, const std::string& name, bool owner)
                    std::chrono::duration<double>(elapsed).count());
     }
   }
-  if (fresh || !owner) check_format(root, cfg, fresh);
+  if (fresh) access.create_layout(root, cfg);
+  if (!owner) access.read_layout(root, cfg, true);
   auto path = cfg.storage_path + "/data";
   data.fd = directory(path, fresh);
   check(data, path);
+  access.directory(data);
   struct stat key {};
   check(fstat(root, &key), "identify pool");
   stage_name = "/ckv-uring-" + std::to_string(geteuid()) + "-" +
@@ -172,7 +144,8 @@ Pool::Pool(const Profile& cfg, const std::string& name, bool owner)
     if (fresh) flags |= O_CREAT | O_EXCL;
     files.emplace_back(openat(data, file, flags, 0600), file);
     if (fresh) allocate(files.back(), bytes);
-    validate(files.back(), file, bytes);
+    if (uint64_t(access.regular(files.back(), file).st_size) != bytes)
+      throw std::runtime_error(std::string("unexpected blob length: ") + file);
     validate_direct(files.back(), file);
     remaining -= blocks;
   }
@@ -216,7 +189,11 @@ Pool::Pool(const Profile& cfg, const std::string& name, bool owner)
     check(flock(data, LOCK_SH | LOCK_NB), "publish file pool");
     created_stage = true;
   } else {
-    validate(stage, stage_name, total);
+    struct stat st{};
+    check(fstat(stage, &st), stage_name);
+    if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid() ||
+        uint64_t(st.st_size) != total)
+      throw std::runtime_error("invalid shared staging");
     char token[129]{};
     if (pread(stage, token, sizeof(token), length) != ssize_t(sizeof(token)) ||
         std::string_view(token, name.size() + 1) !=

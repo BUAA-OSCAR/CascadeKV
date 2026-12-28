@@ -1,10 +1,9 @@
 # CascadeKV with io_uring
 
-Store the KV cache in files on a mounted SSD. Use a writable directory
-on ext4, XFS, F2FS or Btrfs. Keep the drive mounted and use your normal
-Linux account.
+Store the KV cache in a dedicated directory on a mounted filesystem.
+The quickstart uses a local SSD.
 
-[Quickstart](#quickstart) · [Configuration](#configuration) · [Offline calibration](configuration.md#offline-calibration) · [Benchmarks](#benchmarks) · [Verify](#verify) · [Recovery](#recovery-and-kv-layouts)
+[Quickstart](#quickstart) · [Configuration](#configuration) · [Offline calibration](configuration.md#offline-calibration) · [Benchmarks](#benchmarks) · [Verify](#verify) · [Recovery](#recovery-and-kv-layouts) · [Migration](#move-a-kv-cache-pool)
 
 ## Quickstart
 
@@ -83,7 +82,7 @@ paths. Check `storage_path`, `cores` and `snapshot_core` in `io.json`.
 Use a different CPU for snapshots and each I/O worker.
 
 The one-GPU profile uses **22 GiB of staging memory**. On first launch,
-the service preallocates **1 TiB of KV storage**. Allow extra space for
+the service requests **1 TiB of KV storage**. Allow extra space for
 metadata. For a smaller test on a new pool, set `capacity_gib` to `48`
 and `staging_gib` to `1` before starting the service.
 
@@ -161,9 +160,9 @@ For faster startup, [calibrate offline](configuration.md#offline-calibration).
 
 ### Storage layout
 
-Use a mounted filesystem that supports 4 KiB-aligned direct I/O,
-preallocation and directory sync. We tested ext4, XFS, F2FS and Btrfs.
-Calibration supports a single SSD or an equal-size Linux MD RAID0.
+Use a mounted filesystem with 4 KiB-aligned direct I/O, locking and
+directory sync. We tested ext4, XFS, F2FS, Btrfs and NFSv4.1 over RDMA.
+Run only one `ckv-meta` per pool, on the same host as its workers.
 
 | Setting | What to set |
 | --- | --- |
@@ -174,7 +173,11 @@ The benchmark launcher chooses a temporary storage path. At the
 fits 21,845 blocks and DeepSeek-V2-Lite fits 138,084. Both counts stay
 the same at TP=1, 2, 4 and 8.
 
-The service preallocates files of about 1 GiB each. Leave room for
+The service tries to reserve space for each file (about 1 GiB) up front.
+If the filesystem lacks preallocation, CascadeKV sets the file length
+and allocates space as it writes. Check free space and quotas before
+filling the pool. A full filesystem or exceeded quota during preallocation
+still stops pool creation. Leave room for
 metadata and the filesystem. The benchmark checks for another 4 GiB of
 free space. To change the block count of a persistent pool, create a new
 pool and keep the original one intact.
@@ -226,8 +229,8 @@ python3 tests/uring_vllm.py /path/to/Qwen2.5-14B "$b/ckv-meta" "$TMPDIR"
 
 ### What survives a restart?
 
-Keep the entire pool directory, including the data files and calibration
-records. On restart, `ckv-meta` checks `metadata/snapshot_A.dat` and
+For a restart on the same system, keep the pool directory intact.
+On restart, `ckv-meta` checks `metadata/snapshot_A.dat` and
 `metadata/snapshot_B.dat` and loads the newest valid
 [prefix index](configuration.md#save-the-prefix-index).
 
@@ -235,11 +238,23 @@ Keep the [model and connector settings](configuration.md#connect-vllm-to-cascade
 stable, including the prefill token limit for MLA. See the
 [restart check](#5-restart-and-check-the-cache-hit) to verify recovery.
 
+### Move a KV cache pool
+
+You can move a KV cache pool to another directory, filesystem or host
+and reuse cached prefixes without recomputing them.
+
+1. Wait for a completed snapshot, then stop vLLM and `ckv-meta`.
+2. Copy the entire pool to an empty directory or remount it at the
+   destination. If the path changed, update `storage_path` in `io.json`.
+3. [Recalibrate on the destination](configuration.md#offline-calibration)
+   and use the new profile for both services. Restart them and
+   [verify a cache hit](#5-restart-and-check-the-cache-hit) with a
+   previously cached prompt before removing the source copy.
+
 ### Supported KV layouts
 
-CascadeKV selects the layout automatically. Keep the pool's `layout`
-file with the data and snapshots. If the layout is incompatible, the
-service refuses to open the pool and leaves its files intact.
+CascadeKV selects the layout automatically. If the layout is incompatible,
+the service refuses to open the pool and leaves its files intact.
 
 For a new model profile, follow [Choose a model](configuration.md#choose-a-model).
 To

@@ -3,13 +3,25 @@
 #include "ckv/profile.h"
 #include "ckv/flight.h"
 #include <unistd.h>
+#include <sys/stat.h>
 #include <string>
 #include <system_error>
 
 namespace ckv::file {
 std::string calibration_name(const Profile&);
 std::string validate_probe(const Profile&, int fd);
-void load_pool_calibration(Profile&);
+// Check file types and mount boundaries on open descriptors.
+struct PoolFiles {
+  PoolFiles(int root, Profile&);
+  void directory(int fd) const;
+  struct stat regular(int fd, const char* label) const;
+  void read_layout(int root, Profile&, bool required) const;
+  void create_layout(int root, Profile&) const;
+
+ private:
+  dev_t device;
+};
+void load_pool_calibration(Profile&, int root, const PoolFiles&);
 
 inline void check(int rc, const std::string& context) {
   if (rc < 0) throw std::system_error(errno, std::generic_category(), context);
@@ -49,11 +61,12 @@ inline uint64_t split_offset(const Profile& cfg, uint64_t index) {
 }
 struct Pool {
   Fd root, data;
+  PoolFiles access;
   std::vector<Fd> files;
   std::string stage_name;
   Fd stage;
   bool fresh = false, created_stage = false;
-  Pool(const Profile&, const std::string& name, bool owner);
+  Pool(Profile&, const std::string& name, bool owner);
   ~Pool();
 };
 }  // namespace ckv::file

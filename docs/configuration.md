@@ -277,6 +277,12 @@ size until it reaches the estimate. If the estimate falls between two
 sizes, it rounds up. If no size reaches the estimate, it uses the largest
 eligible size. A transfer never exceeds one KV block.
 
+With io_uring, the probe measures aggregate read bandwidth on the target
+filesystem by reading a prewritten temporary file with `O_DIRECT`. It
+doubles the I/O size from 32 KiB up to the smallest of 8 MiB, one KV
+block and the buffer budget per request. For blocks smaller than 32 KiB,
+it starts at the largest power of two that fits.
+
 One additional constraint keeps the choice within the SSD's fast range.
 By default, the probe considers consecutive sizes around the peak that
 reach at least 95% of the best measured mean read bandwidth.

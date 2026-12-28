@@ -4,12 +4,6 @@
 #include "../calibration.h"
 #include "../cuda_probe.h"
 #include <liburing.h>
-#include <linux/btrfs.h>
-#include <linux/magic.h>
-#include <sys/ioctl.h>
-#include <sys/stat.h>
-#include <sys/vfs.h>
-#include <sys/sysmacros.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <chrono>
@@ -17,9 +11,7 @@
 #include <cstdlib>
 #include <cerrno>
 #include <filesystem>
-#include <fstream>
 #include <string_view>
-#include <numeric>
 #include <system_error>
 
 namespace {
@@ -32,79 +24,6 @@ void require(bool ok, const char* error) {
 void check(int rc, const char* where) {
   if (rc < 0) throw std::system_error(-rc, std::generic_category(), where);
 }
-template <typename T>
-T value(const fs::path& path) {
-  T v;
-  if (!(std::ifstream(path) >> v))
-    throw std::runtime_error("cannot read " + path.string());
-  return v;
-}
-
-fs::path backing_device(int fd) {
-  struct stat s{};
-  check(fstat(fd, &s) ? -errno : 0, "fstat");
-  if (major(s.st_dev) != 0)
-    return fs::canonical(fs::path("/sys/dev/block") /
-                         (std::to_string(major(s.st_dev)) + ":" +
-                          std::to_string(minor(s.st_dev))));
-
-  // Btrfs gives each subvolume an anonymous device number. Resolve the
-  // filesystem UUID to its single backing device before inspecting MD.
-  struct statfs type{};
-  check(fstatfs(fd, &type) ? -errno : 0, "fstatfs");
-  require(type.f_type == BTRFS_SUPER_MAGIC, "unsupported anonymous filesystem");
-  struct btrfs_ioctl_fs_info_args info{};
-  check(ioctl(fd, BTRFS_IOC_FS_INFO, &info) ? -errno : 0, "BTRFS_IOC_FS_INFO");
-  require(info.num_devices == 1, "calibration requires single-device Btrfs");
-  constexpr char hex[] = "0123456789abcdef";
-  std::string id;
-  for (size_t i = 0; i < sizeof(info.fsid); ++i) {
-    if (i == 4 || i == 6 || i == 8 || i == 10) id += '-';
-    id += hex[info.fsid[i] >> 4];
-    id += hex[info.fsid[i] & 15];
-  }
-  fs::path dev;
-  for (const auto& entry :
-       fs::directory_iterator(fs::path("/sys/fs/btrfs") / id / "devices")) {
-    require(dev.empty(), "expected one Btrfs backing device");
-    dev = fs::canonical(entry.path());
-  }
-  require(!dev.empty(), "missing Btrfs backing device");
-  return dev;
-}
-
-struct Layout {
-  size_t stripe = 4096;
-  size_t members = 0;
-  void add(const fs::path& disk) {
-    auto base = fs::exists(disk / "partition") ? disk.parent_path() : disk;
-    require(fs::is_empty(base / "slaves") && fs::exists(base / "device") &&
-                !value<int>(base / "queue/rotational"),
-            "expected a direct SSD or Linux MD RAID0 of SSDs");
-    ++members;
-  }
-  explicit Layout(int fd) {
-    auto dev = backing_device(fd);
-    auto md = (fs::exists(dev / "partition") ? dev.parent_path() : dev) / "md";
-    if (!fs::exists(md)) {
-      add(dev);
-      return;
-    }
-    require(value<std::string>(md / "level") == "raid0", "expected RAID0");
-    stripe = value<size_t>(md / "chunk_size");
-    auto n = value<size_t>(md / "raid_disks");
-    require(
-        n && n <= 128 && stripe && stripe % 4096 == 0 && stripe <= 8 * MiB / n,
-        "unsupported stripe geometry");
-    for (size_t i = 0; i < n; ++i) {
-      auto slot = md / ("rd" + std::to_string(i));
-      require(
-          value<uint64_t>(slot / "size") == value<uint64_t>(md / "rd0/size"),
-          "unequal RAID0 zones need a manual profile");
-      add(fs::canonical(slot / "block"));
-    }
-  }
-};
 
 struct Scratch {
   int fd;
@@ -185,8 +104,13 @@ struct Ring {
 
 ckv::ChunkSizingInputs probe(Scratch& scratch, size_t block, unsigned qd,
                              const Options& options) {
-  Layout layout(scratch.fd);
-  Plan plan(layout.stripe, layout.members, block, qd, options);
+  // The shared sizing format treats the entire file path as one endpoint.
+  // For small KV blocks use the largest aligned power of two that fits.
+  size_t first = 32 * 1024;
+  while (first > block && first > 4096) first /= 2;
+  std::fprintf(stderr, "ckv-calibrate: aggregate O_DIRECT file reads from %zu KiB\n",
+               first / 1024);
+  Plan plan(first, 1, block, qd, options);
   ckv::CudaProbe g;
   g.init(options.gpu, plan.staging(), plan.reference);
   require(uintptr_t(g.host) % 4096 == 0, "unaligned pinned memory");

@@ -8,6 +8,7 @@ else()
   add_library(ckv_liburing ALIAS PkgConfig::URING)
 endif()
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+target_sources(ckv_control PRIVATE pool_format.cpp)
 target_sources(ckv_io PRIVATE uring.cpp file_blob.cpp)
 target_link_libraries(ckv_io PRIVATE ckv_liburing)
 target_link_libraries(ckv_snapshot PRIVATE ZLIB::ZLIB)
@@ -36,6 +37,10 @@ if(BUILD_TESTING)
     target_compile_definitions(uring_worker_test PRIVATE CKV_MOCK_GPU)
     target_link_libraries(uring_worker_test PRIVATE cascadekv CUDA::cudart)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME uring_relocate COMMAND ${Python3_EXECUTABLE}
+      ${CKV_TESTS}/uring_relocate.py $<TARGET_FILE:ckv-meta>
+      $<TARGET_FILE:uring_worker_test>)
+    set_tests_properties(uring_relocate PROPERTIES TIMEOUT 90)
     foreach(mode IN ITEMS fallback calibrated retune)
       add_test(NAME uring_worker_${mode} COMMAND ${Python3_EXECUTABLE}
         ${CKV_TESTS}/uring_worker.py $<TARGET_FILE:ckv-meta>
