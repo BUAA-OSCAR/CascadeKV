@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ckv/profile.h"
 #include "storage/calibration.h"
+#include <filesystem>
 #include <set>
 
 namespace ckv {
@@ -16,6 +17,19 @@ int64_t Config::number(const char* key, int64_t max, int64_t min) const {
   auto n = json_object_get_int64(field(key, json_type_int));
   if (n < min || n > max) throw std::invalid_argument(key);
   return n;
+}
+
+// The budget covers KV payload across all ranks, excluding filesystem or
+// Blobstore metadata. Keep the resolved block count as the on-disk identity.
+uint32_t Config::capacity_blocks(uint64_t logical_bytes) const {
+  if (has("capacity") == has("capacity_gib"))
+    throw std::invalid_argument("set exactly one of capacity or capacity_gib");
+  if (has("capacity")) return number("capacity", INT32_MAX);
+  const uint64_t gib = number("capacity_gib", UINT64_MAX >> 30);
+  const uint64_t blocks = (gib << 30) / logical_bytes;
+  if (blocks == 0 || blocks > INT32_MAX)
+    throw std::invalid_argument("capacity_gib must fit 1 to 2147483647 logical KV blocks");
+  return static_cast<uint32_t>(blocks);
 }
 
 ChunkSizingInputs Config::sizing(uint64_t members, uint64_t stripe_kib) const {
@@ -43,6 +57,50 @@ ChunkSizingInputs Config::sizing(uint64_t members, uint64_t stripe_kib) const {
           has("dseq_max_kib") ? kib("dseq_max_kib") : 0};
 }
 
+// ckv-meta starts before vLLM. Check the model when available, otherwise
+// accept only the unique block geometries supported by the CUDA paths.
+// The connector and worker independently check the live KV tensors.
+void Profile::resolve_kv(Config cfg) {
+  const auto tp = ranks = cfg.number("ranks", 64);
+  const uint64_t bytes = cfg.has("block_bytes") ? cfg.number("block_bytes", 1ll << 30) : 0;
+  if (bytes % 4096)
+    throw std::invalid_argument("block_bytes must be a multiple of 4096");
+  if (!bytes && !cfg.has("model_config"))
+    throw std::invalid_argument("provide model_config or use a matching model template");
+  constexpr uint64_t page_bytes = 256ull * 48 * 2 * 8 * 128 * 2;
+  constexpr uint64_t mla_bytes = 256ull * 27 * (512 + 64) * 2;
+  bool page = Profile::page_tp(tp) && (!bytes || bytes * tp == page_bytes);
+  bool mla = (tp == 1 || tp == 2) && (!bytes || bytes == mla_bytes);
+  if (cfg.has("model_config")) {
+    const std::filesystem::path path(cfg.text("model_config"));
+    if (!path.is_absolute())
+      throw std::invalid_argument("model_config must be an absolute path to config.json");
+    Json root(json_object_from_file(path.c_str()), json_object_put);
+    if (!root || !json_object_is_type(root.get(), json_type_object))
+      throw std::invalid_argument("cannot read model_config: " + path.string());
+    Config model{root.get()};
+    if (model.has("text_config")) model = {model.field("text_config", json_type_object)};
+    auto layers = model.number("num_hidden_layers", 65536);
+    if (model.has("kv_lora_rank")) {
+      page = false;
+      mla = mla && layers == 27 && model.number("kv_lora_rank", 65536) == 512 &&
+            model.number("qk_rope_head_dim", 65536) == 64;
+    } else {
+      mla = false;
+      auto heads = model.number("num_attention_heads", 65536);
+      const bool width = model.has("head_dim")
+          ? model.number("head_dim", 65536) == 128
+          : model.number("hidden_size", 1 << 24) == 128 * heads;
+      page = page && layers == 48 && width && heads % tp == 0 &&
+             model.number("num_key_value_heads", 65536) == 8;
+    }
+  }
+  format = page ? Format::Pages : mla ? Format::Mla : Format::Other;
+  if (format == Format::Other && cfg.has("model_config"))
+    throw std::invalid_argument("unsupported or mismatched KV structure, ranks or block_bytes");
+  block_bytes = bytes ? bytes : (page ? page_bytes / tp : mla_bytes);
+}
+
 Profile Profile::load(const char* path, bool fresh) {
   Json json(json_object_from_file(path), json_object_put);
   if (!json) throw std::invalid_argument("cannot open storage profile");
@@ -51,11 +109,14 @@ Profile Profile::load(const char* path, bool fresh) {
 
 Profile Profile::from_config(Config cfg, const char* path, bool fresh) {
   Profile p{};
-  p.ranks = cfg.number("ranks", 64);
-  p.capacity = cfg.number("capacity", INT32_MAX);
-  p.block_bytes = cfg.number("block_bytes", 1ll << 30);
-  if (p.block_bytes % 4096)
-    throw std::invalid_argument("block_bytes must be a multiple of 4096");
+  if (cfg.has("staging_gib"))
+    p.staging_total = uint64_t(cfg.number("staging_gib", 1024)) << 30;
+  p.resolve_kv(cfg);
+  if (cfg.has("kbudget_mib"))
+    p.kbudget_bytes = uint64_t(cfg.number("kbudget_mib", INT32_MAX, 0)) << 20;
+  if (cfg.has("mla_batch_dma")) p.mla_batch_dma = cfg.flag("mla_batch_dma");
+  if (cfg.has("mla_restore_high_priority"))
+    p.mla_restore_high_priority = cfg.flag("mla_restore_high_priority");
   if (cfg.has("read_qd")) p.read_qd = cfg.number("read_qd", max_qd);
   p.priority = cfg.flag("read_priority");
   p.replicated = cfg.has("replicated_mla") && cfg.flag("replicated_mla");
@@ -82,7 +143,9 @@ Profile Profile::from_config(Config cfg, const char* path, bool fresh) {
     p.cores.push_back(core);
   }
   p.load_storage(cfg, path, fresh);
-  p.chunk_bytes();
+  const auto chunk = p.chunk_bytes();
+  if (p.kbudget_bytes && p.kbudget_bytes < chunk)
+    throw std::invalid_argument("kbudget_mib must fit at least one chunk");
   return p;
 }
 

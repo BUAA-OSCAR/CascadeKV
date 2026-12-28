@@ -55,11 +55,14 @@ def main():
     if args.infer:
         infer(str(args.model.resolve()), args.infer)
         return
-    sample = Path(__file__).resolve().parents[1] / "examples/qwen2.5-14b-uring"
+    sample = Path(__file__).resolve().parents[1] / "examples/qwen2.5-14b"
     with tempfile.TemporaryDirectory(prefix="ckv-smoke-", dir=args.scratch) as temp:
         root = Path(temp).resolve()
         sock, profile, connector = root / "meta.sock", root / "io.json", root / "connector.json"
-        cfg = json.loads((sample / "io.json").read_text())
+        cfg = json.loads((sample / "benchmark.json").read_text())["io"]
+        # Keep the trace fixture small even when the service template changes.
+        cfg.pop("capacity_gib", None)
+        cfg.update(capacity=28, staging_gib=1)
         cfg["auto_calibrate"] = False  # Fixed 1 MiB trace assertions.
         cfg["storage_path"] = str(root / "pool")
         cfg["model_config"] = str(args.model.resolve() / "config.json")

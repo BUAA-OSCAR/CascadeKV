@@ -230,8 +230,10 @@ int main(int argc, char** argv) try {
           "expected io_uring");
   const auto qd = io.has("read_qd") ? io.number("read_qd", ckv::Profile::max_qd)
                                     : ckv::Profile::default_qd;
-  const auto block = io.number("block_bytes", 1ll << 30);
-  require(block % 4096 == 0, "invalid block_bytes");
+  ckv::Profile profile{};
+  profile.resolve_kv(io);
+  require(profile.format != ckv::Profile::Format::Other, "unsupported io_uring KV layout");
+  const auto block = profile.block_bytes;
   auto opts = options(argc, argv);
   Scratch scratch(dir);
   auto p = probe(scratch, block, qd, opts);

@@ -89,11 +89,16 @@ int ckv_open(const char* path, uint32_t rank, uint32_t ranks, const char*,
   m.block_bytes = cfg.block_bytes;
   m.chunk_bytes = cfg.chunk_bytes();
   m.read_qd = cfg.read_qd;
+  m.mla_restore_high_priority = cfg.mla_restore_high_priority;
+  m.mla_batch_dma = cfg.mla_batch_dma;
+  m.kbudget_bytes = cfg.kbudget_bytes;
+  m.single_mla = cfg.single_mla();
+  m.pages = cfg.pages();
   // Each worker has a private test device. Keep the global extent and
   // staging IDs from ckv-meta so rank-local I/O uses the normal mapping.
   m.capacity_bytes = cfg.extent_count() * cfg.block_bytes;
-  m.write_bytes = ckv::stage_count(cfg.capacity, cfg.block_bytes, ranks) *
-                  cfg.block_bytes * ranks;
+  m.private_staging = cfg.private_staging;
+  m.write_bytes = cfg.write_slots() * cfg.block_bytes * ranks;
 #ifdef CKV_MALLOC_BDEV
   io->disk.init(cfg, rank);
 #else

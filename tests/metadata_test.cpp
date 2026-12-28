@@ -247,6 +247,71 @@ void exercise(const char* exe, const std::string& path, bool replicated,
   reader.allocate("disk", {7}, 256);
   REQUIRE(!reader.finish_step().reads.at(0).stage);
 }
+// Real metadata RPC and SPDK snapshot codec over a private test image.
+void portable(const char* exe, const std::string& path, bool mla) {
+  auto cfg = path + (mla ? "/mla.json" : "/pages.json");
+  auto model = cfg + ".model";
+  std::ofstream(model) << (mla
+      ? R"({"text_config":{"num_hidden_layers":27,"kv_lora_rank":512,"qk_rope_head_dim":64}})"
+      : R"({"num_hidden_layers":48,"num_attention_heads":40,"hidden_size":5120,"num_key_value_heads":8})");
+  std::string identity;
+  std::vector<std::string> keys;
+  std::vector<unsigned> writers;
+  for (auto tp : mla ? std::vector<unsigned>{1,2,1}
+                     : std::vector<unsigned>{1,2,4,8,2,1}) {
+    auto socket = cfg + std::to_string(keys.size());
+    {
+      std::ofstream f(cfg);
+      f << R"({"devices":["ffff:ff:1f.7"],"allow_raw_nvme":true,"snapshot_core":9,)"
+        << R"("offset_mib":1,"shm_id":1,"read_priority":false,"capacity":8,)"
+        << R"("model_config":")" << model << R"(","staging_gib":1,"ranks":)" << tp
+        << R"(,"mla_batch_dma":)" << (keys.empty() ? "true" : "false")
+        << R"(,"mla_restore_high_priority":)" << (keys.empty() ? "true" : "false")
+        << R"(,"cores":[0)";
+      for (unsigned i=1; i<tp; ++i) f << "," << i;
+      f << "]}";
+    }
+    auto p = Profile::load(cfg.c_str());
+    REQUIRE(p.disk_shards() == 1 && p.single_mla() == mla);
+    REQUIRE(p.mla_batch_dma == keys.empty() && p.mla_restore_high_priority == keys.empty());
+    REQUIRE(p.disk_bytes() == (mla ? 7962624u : 48u << 20));
+    if (identity.empty()) identity = p.storage_identity();
+    REQUIRE(identity == p.storage_identity());
+    Server server{fork()};
+    if (!server.pid) {
+      if (setenv("CKV_TEST_MEDIA", (cfg + ".image").c_str(), 1)) _exit(1);
+      execl(exe, exe, cfg.c_str(), socket.c_str(), nullptr);
+      _exit(1);
+    }
+    REQUIRE(server.pid > 0);
+    for (int i = 0; i < 500 && access(socket.c_str(), F_OK); ++i)
+      std::this_thread::sleep_for(2ms);
+    Metadata scheduler(socket, cfg, "engine", "portable", -1, tp, 8);
+    std::vector<std::unique_ptr<Metadata>> ranks;
+    for (unsigned i=0; i<tp; ++i)
+      ranks.emplace_back(new Metadata(socket, cfg, "engine", "portable", i, tp, 8));
+    if (!keys.empty()) {
+      auto hits = scheduler.acquire(keys);
+      REQUIRE(hits.size() == keys.size());
+      for (size_t i=0; i<keys.size(); ++i) {
+        auto t = hits[i];
+        REQUIRE(bool(t.flight) == (mla ? tp > 1 : writers[i] < tp));
+        for (auto& rank : ranks)
+          REQUIRE((rank->extent(t.slot,t.generation) >> 32) == (mla ? 0 : writers[i]));
+      }
+      scheduler.cancel(hits);
+    }
+    keys.push_back("key" + std::to_string(keys.size()));
+    writers.push_back(tp);
+    auto w = scheduler.reserve({keys.back()}).at(0);
+    for (unsigned i=0; i<p.shards(); ++i) ranks[i]->commit(w);
+    auto hit = scheduler.acquire({keys.back()});
+    REQUIRE(hit.size() == 1);
+    scheduler.cancel(hit);
+    server.stop(SIGTERM);
+  }
+}
+
 void recovery(const char* exe, const std::string& path) {
   auto cfg = path + "/persistent.json";
   auto key = std::string("a\0b", 3);
@@ -420,6 +485,8 @@ int main(int argc, char** argv) try {
   for (bool replica : {false, true}) exercise(argv[1], pattern, replica);
   REQUIRE(window_count(100, 24u << 20) == 42);
   exercise(argv[1], pattern, true, 160);
+  portable(argv[1], pattern, false);
+  portable(argv[1], pattern, true);
   recovery(argv[1], pattern);
   snapshot_recovery(argv[1], pattern);
   auto profile = pattern + "/depth.json";

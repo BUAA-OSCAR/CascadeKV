@@ -33,12 +33,15 @@ PYBIND11_MODULE(_cascadekv, m) {
 #endif
   m.attr("OP_BYTES") = sizeof(Op);
   m.attr("BLOCK_TOKENS") = kBlock;
-#ifdef CKV_URING
+  m.def("profile_info", [](const std::string& path) {
+    const auto cfg = ckv::Profile::load(path.c_str());
+    const char* layout = cfg.pages() ? "page" : cfg.single_mla() ? "mla" : "";
+    return py::make_tuple(layout, cfg.capacity);
+  });
   m.def("portable_layout", [](const std::string& path) {
     auto cfg = ckv::Profile::load(path.c_str());
-    return cfg.pages() ? "page" : "mla";
+    return cfg.pages() ? "page" : cfg.single_mla() ? "mla" : "";
   });
-#endif
 #ifdef CKV_ASCEND
   m.attr("DEVICE") = "npu";
 #else

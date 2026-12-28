@@ -1,0 +1,68 @@
+# Run DeepSeek-V2-Lite with vLLM
+
+Use this directory for either CascadeKV storage backend and for
+comparisons with LMCache Disk or Mooncake SSD. Start in the repository
+root. A preview needs only Python 3.10+ and Bash.
+
+## 1. Choose a template
+
+| Template | Offline input tokens per request | CascadeKV staging memory | SSD budget |
+| --- | ---: | ---: | ---: |
+| [One GPU](benchmark.json) | 32,768 | 22 GiB | 1 TiB |
+| [Two GPUs](benchmark-tp2.json) | 100,000 | 50 GiB | 1 TiB |
+
+```bash
+ex=examples/deepseek-v2-lite
+work=$(mktemp -d "$HOME/ckv-bench-XXXXXX")
+cp "$ex/benchmark.json" "$work/input.json"
+echo "$work"
+```
+
+For two GPUs, copy `benchmark-tp2.json` instead. In the copy, set
+`model_root` to the parent directory of `deepseek-V2-Lite-16b`, or set
+`engine.model` to the absolute path of your local weights. Check the
+[GPU IDs and CPU placement](../../benchmarks/README.md#choose-a-workload).
+With TP=2, check [shared staging memory](../../docs/configuration.md#set-the-host-memory-budget) before starting.
+
+## 2. Preview a workload
+
+```bash
+bash "$ex/run-vllm.sh" --config "$work/input.json" --workload vllm --dry-run
+bash "$ex/run-vllm.sh" --config "$work/input.json" --workload sharegpt --dry-run
+```
+
+CascadeKV uses [io_uring](../../benchmarks/README.md#io_uring) by default.
+Set `scratch_mount` to a dedicated, mounted SSD. For [SPDK](../../benchmarks/README.md#spdk),
+add `--spdk-profile` with a verified device profile. For a baseline,
+add `--system lmcache` or `--system mooncake` and use a mounted SSD.
+
+## 3. Run and compare
+
+[Prepare the environment](../../benchmarks/README.md#prepare-the-environment)
+for the selected system. The following command runs the offline workload with CascadeKV and io_uring.
+
+```bash
+bash "$ex/run-vllm.sh" --config "$work/input.json" --workload vllm --output "$work/run-1"
+cat "$work/run-1/summary.json"
+cat "$work/run-1/bandwidth.json"
+```
+
+Expect 90 completed requests. Follow the [offline comparison](../../benchmarks/README.md#run-the-offline-benchmark)
+or [ShareGPT replay](../../benchmarks/README.md#run-sharegpt) to run
+the other systems and produce one CSV per workload.
+
+## Test cache reuse after a restart
+
+Use a persistent service and a fresh pool for this test. Follow the
+[io_uring](../../docs/io_uring.md#2-configure-the-cache) or
+[SPDK](../../docs/spdk.md#2-configure-the-cache) quickstart. Set
+`ex=examples/deepseek-v2-lite` and `MODEL` to your DeepSeek-V2-Lite weights.
+The [configuration generator](../prepare.py) uses the same templates.
+It defaults to one GPU. For TP=2, pass `--tp 2`, select two GPUs and
+set `--tensor-parallel-size 2` when starting vLLM.
+
+1. Send the 513-token request and wait for `CascadeKV snapshot blocks=2`.
+2. Stop vLLM, then `ckv-meta`. Restart both with the same profiles,
+   omitting the creation flag on SPDK.
+3. Check for `CascadeKV recovered 2 committed blocks`. Repeat the request
+   and verify that `vllm:external_prefix_cache_hits_total` increases.

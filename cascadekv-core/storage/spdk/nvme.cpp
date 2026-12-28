@@ -32,7 +32,7 @@ void calibrate(Profile&, ckv_io_t*, BlobPool&, const BlobAddress*,
 }
 
 namespace {
-constexpr size_t huge = 2ull << 20;
+constexpr size_t huge = ckv::staging_page;
 struct Drive {
   spdk_nvme_ctrlr* ctrl = nullptr;
   spdk_nvme_ns* ns = nullptr;
@@ -115,13 +115,18 @@ struct ckv_io final : ckv::BlobDisk {
   size_t shared_bytes = 0;
   ckv::ReadFence* fences = nullptr;
   uint64_t piece = 0, fence_stride = 0;
-  void init_shared() {
-    auto count = ckv::window_count(cfg.capacity, cfg.block_bytes);
-    shared_bytes = cfg.block_bytes * count;
+  // Primary publishes this count after recovering the writer TP tags,
+  // before the first worker is allowed to join the pool.
+  uint64_t* split_count() {
+    return reinterpret_cast<uint64_t*>(addresses + cfg.extent_count());
+  }
+  void init_shared(uint32_t count) {
+    shared_bytes = cfg.disk_bytes() * count;
     piece = cfg.chunk_bytes();
     // Every non-tail piece spans at least one stripe. Keep the shared
     // layout independent of any particular engine's calibrated size.
-    fence_stride = 1 + (cfg.block_bytes - 1) / ckv::stripe;
+    fence_stride = cfg.pages() ? cfg.disk_bytes() / 4096
+                               : ckv::fence_count(cfg.block_bytes);
     auto len = shared_bytes + sizeof(ckv::ReadFence) * count * fence_stride;
     shared = map_zone(zone, len);
     fences = reinterpret_cast<ckv::ReadFence*>(shared + shared_bytes);
@@ -209,9 +214,7 @@ struct ckv_io final : ckv::BlobDisk {
     if (!spdk_process_is_primary()) peers->shared();
     if (spdk_nvme_probe(nullptr, this, probe, attach, nullptr))
       throw std::runtime_error("NVMe probe failed");
-    auto shards = cfg.replicated ? 1u : cfg.ranks;
-    write_bytes = ckv::stage_count(cfg.capacity, cfg.block_bytes, shards) *
-                  cfg.block_bytes * shards;
+    write_bytes = cfg.write_slots() * cfg.block_bytes * cfg.shards();
     if (!offline && write_bytes) write_base = map_zone(writes, write_bytes);
     auto needed = ckv::BlobPool::size(cfg);
     for (auto& d : drives) {
@@ -248,7 +251,7 @@ struct ckv_io final : ckv::BlobDisk {
         throw std::runtime_error("cannot allocate NVMe queues");
     }
     addresses = reinterpret_cast<ckv::BlobAddress*>(
-        map_zone(address_zone, cfg.extent_count() * sizeof(*addresses)));
+        map_zone(address_zone, cfg.extent_count() * sizeof(*addresses) + sizeof(uint64_t)));
     if (spdk_process_is_primary()) {
       blobs = ckv::BlobPool::open(cfg, *this, addresses);
 #ifdef CKV_CUDA_CALIBRATION
@@ -272,7 +275,14 @@ struct ckv_io final : ckv::BlobDisk {
 #endif
       read_bytes.store(0);
     }
-    if (!offline && cfg.replicated) init_shared();
+    if (!offline && cfg.replicated) init_shared(cfg.mla_slots);
+    if (!metadata && cfg.pages()) {
+      auto n = __atomic_load_n(split_count(), __ATOMIC_ACQUIRE);
+      auto plan = cfg.split_plan(n);
+      if (plan.slots != n) throw std::runtime_error("invalid page split budget");
+      cfg.private_staging = plan.private_bytes;
+      if (n) init_shared(plan.slots);
+    }
     fprintf(stderr, "CascadeKV NVMe %s rank %d, %zu SSDs, %s\n",
             spdk_process_is_primary() ? "primary" : "secondary", rank,
             drives.size(), cfg.priority ? "WRR 8:1" : "RR");
@@ -335,6 +345,14 @@ struct ckv_io final : ckv::BlobDisk {
   }
   int submit(bool write, uint64_t block, uint64_t region, uint64_t offset,
              uint64_t pos, uint64_t bytes, uint64_t* id) {
+    // The calibration primary addresses untagged physical blobs directly.
+    const bool page = cfg.pages() && rank >= 0;
+    const auto writer = page ? uint32_t(block >> 32) : cfg.ranks;
+    if (page) {
+      if (!ckv::Profile::page_tp(writer) || (write && writer != cfg.ranks))
+        return -EINVAL;
+      block = cfg.physical(block);
+    }
     bool staging = write && region == CKV_WRITE_REGION;
     bool pooled = region != 1 && !staging;
     size_t limit = staging ? write_bytes : pooled ? shared_bytes : size;
@@ -347,19 +365,27 @@ struct ckv_io final : ckv::BlobDisk {
         bytes > limit - offset || pos >= cfg.block_bytes ||
         bytes > cfg.block_bytes - pos)
       return -EINVAL;
-    if (pooled &&
-        (!shared || write || region < 256 ||
-         offset != ckv::window_index(region) * cfg.block_bytes + pos ||
-         pos % piece ||
-         (bytes != cfg.block_bytes &&
-          bytes != std::min(piece, cfg.block_bytes - pos))))
-      return -EINVAL;
+    const auto range = page ? ckv::page_range(cfg.block_bytes, cfg.ranks, rank,
+                                              writer, pos, bytes)
+                            : ckv::PageRange{pos, bytes, 0};
+    if (page && pooled != (writer < cfg.ranks)) return -EINVAL;
+    const uint64_t slot = ckv::window_index(region);
+    if (pooled) {
+      const auto window = slot * cfg.disk_bytes();
+      if (!shared || write || region < 256 || !piece ||
+          offset != window + range.source + pos || pos % piece ||
+          (bytes != cfg.block_bytes && bytes != std::min(piece, cfg.block_bytes - pos)) ||
+          window + range.offset + range.length > shared_bytes)
+        return -EINVAL;
+      offset = window + range.offset;
+    }
     if (failed) return -EIO;
+    if (seq >= CKV_MLA_WAITER - 1) return -EOVERFLOW;
     if (active.size() >= CKV_MAX_INFLIGHT) return -EAGAIN;
     // Only a confirmed empty pool permits primary scratch writes.
     if (cfg.replicated && write && rank > 0) return -EPERM;
     const auto start = addresses[block - 1].logical;
-    active.push_back({++seq, start + pos, bytes, bytes,
+    active.push_back({++seq, start + range.offset, range.length, bytes,
                       (staging  ? write_base
                        : pooled ? shared
                                 : static_cast<char*>(base)) +
@@ -371,9 +397,11 @@ struct ckv_io final : ckv::BlobDisk {
       c.flight = region;
       // Whole-block CPU barriers use flag zero. Registration prevents
       // mixing a whole-block writer and chunk writers in one window.
-      c.fence = &fences[ckv::window_index(region) * fence_stride + pos / piece];
+      const auto flag = page ? range.offset / 4096 : pos / piece;
+      c.fence = &fences[slot * fence_stride + flag];
       if (!c.fence->claim(region)) {
         c.joined = true;
+        *id = c.id |= CKV_MLA_WAITER;
         c.deadline = spdk_get_ticks() + 30 * spdk_get_ticks_hz();
         return 0;
       }
@@ -477,6 +505,10 @@ class NvmeSnapshot final : public SnapshotDevice {
     io.init(cfg, -1, pool.c_str());
     cfg.sizing = io.cfg.sizing;
   }
+  void prepare_splits(uint32_t count) override {
+    if (count) io.init_shared(count);
+    __atomic_store_n(io.split_count(), uint64_t(count), __ATOMIC_RELEASE);
+  }
   uint64_t persistent_id(uint64_t ref) const override {
     if (!ref || ref > io.cfg.extent_count())
       throw std::runtime_error("invalid blob reference");
@@ -539,7 +571,12 @@ extern "C" int ckv_get_layout(ckv_io_t* c, ckv_layout* m) {
         c->cfg.chunk_bytes(),
         c->write_base,
         c->write_bytes,
-        c->cfg.read_qd};
+        c->cfg.read_qd,
+        c->cfg.private_staging,
+        c->cfg.mla_restore_high_priority,
+        c->cfg.mla_batch_dma,
+        c->cfg.kbudget_bytes,
+        c->cfg.single_mla(), c->cfg.pages()};
   return 0;
 }
 extern "C" int ckv_alloc(ckv_io_t* c, uint64_t bytes, void** host,

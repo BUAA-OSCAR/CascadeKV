@@ -55,11 +55,15 @@ class CascadeKVConnector(DeviceAdapter, KVConnectorBase_V1):
         model = vllm_config.model_config
         # Only verified, canonical file formats can share a prefix across TP.
         # The metadata join still checks the live rank count and chunk size.
-        self._portable = (
-            native.portable_layout(self._profile)
-            if hasattr(native, "portable_layout") else ""
-        )
-        if hasattr(native, "portable_layout") and "staging_gib" in self._options:
+        self._portable, self._capacity = native.profile_info(self._profile)
+        if "capacity_gib" in self._options:
+            raise ValueError("Set capacity_gib only in the I/O profile")
+        if "capacity" in self._options and int(self._options["capacity"]) != self._capacity:
+            raise ValueError(
+                "Connector capacity differs from the I/O profile. "
+                "Remove capacity from kv_connector_extra_config."
+            )
+        if "staging_gib" in self._options:
             with open(self._profile, encoding="utf-8") as profile:
                 if "staging_gib" in json.load(profile):
                     raise ValueError(
@@ -90,7 +94,7 @@ class CascadeKVConnector(DeviceAdapter, KVConnectorBase_V1):
                          and config.kv_lora_rank == 512
                          and config.qk_rope_head_dim == 64)
             if not valid:
-                raise ValueError("Model KV structure does not match the io_uring profile")
+                raise ValueError("Model KV structure does not match the CascadeKV profile")
         layout = (
             namespace,
             seed,
@@ -123,7 +127,6 @@ class CascadeKVConnector(DeviceAdapter, KVConnectorBase_V1):
         if stage not in native.Stage.__members__:
             raise ValueError("stage must be base, cc, cc_scheduler or full")
         self._stage = native.Stage.__members__[stage]
-        self._capacity = int(self._options.get("capacity", 16384))
         engine = sha256(self._kv_transfer_config.engine_id.encode()).hexdigest()
         self._path = f"/dev/shm/cascadekv-{getuid()}-{engine}"
         self._worker = self._index = None

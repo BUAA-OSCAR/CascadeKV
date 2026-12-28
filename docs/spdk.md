@@ -1,0 +1,247 @@
+# CascadeKV with SPDK
+
+Use this backend when you can give CascadeKV exclusive access to an
+NVMe SSD. If your SSD holds a mounted filesystem, use the
+[io_uring quickstart](io_uring.md#quickstart) to keep it mounted.
+
+[Quickstart](#quickstart) · [Configuration](#configuration) · [Offline calibration](configuration.md#offline-calibration) · [Benchmarks](#benchmarks) · [Verify](#verify) · [Recovery](#recovery-and-kv-layouts) · [Ascend NPU](#ascend-npu)
+
+## Quickstart
+
+Run **Qwen2.5-14B on one GPU** with vLLM 0.18.0 and the CascadeKV
+metadata service (`ckv-meta`). Send a 513-token prompt, restart both
+services and repeat the request to verify that vLLM reuses the prefix.
+
+You need local BF16 weights and enough GPU memory for the model and a
+4,096-token context. The commands use GPU 0. Run them from the repository
+root in Bash, using the same Python environment in each terminal.
+
+### 1. Build and install
+
+> [!WARNING]
+> Creating an SPDK pool can destroy existing data. Use a dedicated test
+> SSD. Check its PCI address, confirm it is unmounted and make sure no
+> other application is using it before binding it to SPDK.
+
+Use Linux, Python 3.10+ with development headers, a C++17 compiler,
+CMake 3.22+, CUDA Toolkit 13, pkg-config and curl. Install the json-c
+development package and the [SPDK build dependencies](https://spdk.io/doc/getting_started.html).
+
+If you already have the repository, skip the clone and change to its root.
+
+```bash
+git clone https://github.com/BUAA-OSCAR/CascadeKV.git
+cd CascadeKV
+```
+
+Build the SPDK submodule from the repository root.
+
+```bash
+git submodule update --init --recursive
+(cd spdk && ./configure --with-shared && make -j8)
+```
+
+#### Set up your shell
+
+Run these exports in both service terminals.
+
+```bash
+export SPDK_ROOT="$PWD/spdk"
+export LD_LIBRARY_PATH="$SPDK_ROOT/build/lib:$SPDK_ROOT/dpdk/build/lib:$SPDK_ROOT/isa-l/.libs:$SPDK_ROOT/isa-l-crypto/.libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
+
+Install the connector once in the active environment. For a specific
+target GPU, see [CUDA architecture](configuration.md#choose-the-gpu-architecture).
+
+```bash
+python -m pip install '.[vllm]'
+command -v ckv-meta
+```
+
+### 2. Configure the cache
+
+**Terminal 1.** Follow the [SPDK setup guide](https://spdk.io/doc/system_configuration.html)
+to reserve huge pages and grant your account access to the selected SSD.
+Use the same account for both services.
+
+Generate the service configuration from the model template.
+
+```bash
+ex=examples/qwen2.5-14b
+MODEL=/path/to/Qwen2.5-14B
+conf=$(mktemp -d "$HOME/ckv-XXXXXX")
+python3 examples/prepare.py "$ex" --model-dir "$MODEL" --spdk --output "$conf"
+```
+
+Keep the printed directory for terminal 2 and future restarts. The
+generator writes `io.json` and `connector.json` with matching absolute
+paths and leaves raw access disabled. Edit the generated `io.json`.
+
+| Setting | What to set |
+| --- | --- |
+| `devices` | Replace `YOUR_NVME_BDF` with the verified PCI address of your SSD, for example `0000:5e:00.0`. |
+| `cores`, `snapshot_core` | Choose two available CPU IDs. Use one for I/O and the other for snapshots. |
+| `capacity_gib` | The template reserves 1 TiB of KV data. Check that the device also has room for the 1 GiB offset and Blobstore metadata. |
+| `allow_raw_nvme` | Set to `true` only after confirming that the selected range can be erased. |
+
+The one-GPU profile uses **22 GiB of staging memory**. Reserve enough
+2 MiB huge pages for the budget and SPDK overhead. For a smaller test
+on a new pool, set `capacity_gib` to `48` and `staging_gib` to `1`
+before creating it.
+
+### 3. Start the services for the first time
+
+**Terminal 1.** Create a new pool on the dedicated SSD. Leave `ckv-meta`
+running. Use `--create-blobstore` only once. For an existing pool, use
+the [restart command](#5-restart-and-check-the-cache-hit).
+
+```bash
+CUDA_VISIBLE_DEVICES=0 ckv-meta --create-blobstore "$conf/io.json" "$conf/metadata.sock"
+```
+
+**Terminal 2.** Wait for `CascadeKV metadata ready`. Repeat the
+[shell exports](#set-up-your-shell) and set `conf` to the directory printed
+in step 2 and `MODEL` to the same local weights directory.
+
+```bash
+conf=/absolute/path/to/ckv-XXXXXX
+export PYTHONHASHSEED=0 VLLM_NO_USAGE_STATS=1
+MODEL=/path/to/Qwen2.5-14B
+CUDA_VISIBLE_DEVICES=0 vllm serve "$MODEL" --served-model-name qwen \
+  --host 127.0.0.1 --port 8000 \
+  --tensor-parallel-size 1 --dtype bfloat16 \
+  --max-model-len 4096 --block-size 16 \
+  --enable-prefix-caching --no-async-scheduling --enforce-eager \
+  --kv-transfer-config "$(cat "$conf/connector.json")"
+```
+
+### 4. Send a request
+
+**Terminal 3.** Once vLLM is ready, send the test prompt.
+
+```bash
+curl -fsS http://127.0.0.1:8000/health
+python3 - <<'PYREQ' | curl -fsS http://127.0.0.1:8000/v1/completions \
+  -H 'Content-Type: application/json' --data-binary @-
+import json
+print(json.dumps({"model": "qwen", "prompt": [42] * 512 + [43], "max_tokens": 1}))
+PYREQ
+```
+
+A response containing `choices` confirms inference. The first 512 tokens
+fill two cache blocks. On a fresh pool with only this request, wait for
+`CascadeKV snapshot blocks=2` in terminal 1 before restarting.
+
+### 5. Restart and check the cache hit
+
+Stop vLLM in terminal 2 and wait for its worker to exit. Then stop
+`ckv-meta` in terminal 1 with Ctrl+C and wait for it to exit. Reopen
+the same pool in terminal 1 without the creation flag.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 ckv-meta "$conf/io.json" "$conf/metadata.sock"
+```
+
+Wait for `CascadeKV metadata ready`, then restart vLLM in terminal 2
+with the same command and environment from [step 3](#3-start-the-services-for-the-first-time).
+Look for `CascadeKV recovered 2 committed blocks` in terminal 1.
+
+In terminal 3, read the counter below, repeat the [request from step 4](#4-send-a-request)
+and read the counter again. An increase confirms a cache hit after the
+restart.
+
+```bash
+curl -fsS http://127.0.0.1:8000/metrics | grep '^vllm:external_prefix_cache_hits_total'
+```
+
+## Configuration
+
+Use the [shared settings](configuration.md#storage-settings) to size
+the cache, [choose a model](configuration.md#choose-a-model),
+place workers and [configure I/O scheduling](configuration.md#schedule-io).
+For faster startup, [calibrate offline](configuration.md#offline-calibration).
+
+### Storage layout
+
+Use a dedicated NVMe range for each pool. The generated profile sets
+`model_config` so a new pool can [change TP](configuration.md#reuse-a-pool-across-tp-sizes).
+Keep the original configuration for existing fixed-TP pools.
+
+### Staging memory
+
+SPDK uses 2 MiB huge pages. For replicated MLA, it reserves shared
+read slots and completion flags, then splits the remaining space
+between workers. Allow extra huge pages for SPDK itself.
+
+## Benchmarks
+
+Run [vLLM or ShareGPT](../benchmarks/README.md#spdk) for Qwen2.5-14B or
+DeepSeek-V2-Lite. The same runner supports LMCache Disk and Mooncake SSD.
+SPDK keeps the benchmark pool after the run. Use dedicated test devices.
+
+## Verify
+
+For a live service, use the [restart check](#5-restart-and-check-the-cache-hit).
+To check Blobstore, snapshots and metadata with simulated storage,
+use the [build environment](#1-build-and-install) from step 1 and run
+these commands from the repository root. No SSD binding is needed.
+
+```bash
+cmake -S . -B build/spdk-tests -DCKV_STORAGE_BACKEND=spdk -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build/spdk-tests --parallel
+ctest --test-dir build/spdk-tests --output-on-failure -R '^(blobstore|snapshot|metadata)$'
+```
+
+With one idle GPU, run the following check for the Qwen page copies
+and both MLA restore paths. It simulates each TP rank on the same GPU
+and uses host memory for the source data.
+
+```bash
+build/spdk-tests/spdk_portable_gpu_test
+```
+
+## Recovery and KV layouts
+
+### What survives a restart?
+
+SPDK keeps the [prefix index](configuration.md#save-the-prefix-index)
+in the same NVMe pool as the KV data. It writes a new index before
+updating the snapshot headers. On restart, `ckv-meta` selects the newest
+valid header and checks the index it references.
+
+Keep the original device order, offset, capacity and
+[model settings](configuration.md#connect-vllm-to-cascadekv). Follow
+[step 5](#5-restart-and-check-the-cache-hit) to reopen the pool without creating it again.
+
+### Supported KV layouts
+
+With [model detection](configuration.md#choose-a-model), SPDK stores
+all shards of one Qwen block in a single Blobstore blob. For DeepSeek,
+it stores one copy of the compressed KV data. The snapshot includes
+the writer TP for each Qwen block.
+
+Without `model_config`, SPDK keeps the fixed-TP format. Reopen those
+pools with their original profile. Adding a model path to an existing
+fixed-TP profile cannot convert its data.
+
+### How shared MLA restores work
+
+At TP=2, the detected DeepSeek layout lets rank 0 write a single copy.
+The first worker to claim a chunk reads it into a shared huge page.
+Both workers can then [copy it to their GPUs](configuration.md#control-mla-transfers).
+When shared slots are busy, workers can read independently.
+
+## Ascend NPU
+
+Use vLLM-Ascend 0.18.0 with matching PyTorch, `torch_npu` and CANN.
+Source the CANN environment. For NVMe storage, follow step 1 and replace
+the pip install command with the following.
+
+```bash
+CMAKE_ARGS="-DCASCADEKV_ASCEND=ON" python -m pip install .
+```
+
+Use a separate fixed-TP storage pool for Ascend. The connector supports
+contiguous FP16 or BF16 tensor pairs for GQA and MLA. Quantized and NZ
+layouts are unsupported. Start with `--enforce-eager --block-size 128`
+and a fixed numeric `PYTHONHASHSEED`.

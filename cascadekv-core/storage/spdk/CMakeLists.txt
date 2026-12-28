@@ -46,6 +46,9 @@ target_link_libraries(ckv_snapshot PRIVATE ckv_crc)
 
 if(BUILD_TESTING)
   if(NOT CASCADEKV_ASCEND AND NOT CASCADEKV_TEST_STORAGE)
+    # Explicit single-GPU correctness check. Does not open an NVMe device.
+    add_executable(spdk_portable_gpu_test ${CKV_TESTS}/spdk_portable_gpu.cpp)
+    target_link_libraries(spdk_portable_gpu_test PRIVATE cascadekv CUDA::cudart)
     # This binary is deliberately excluded from CTest. It overwrites scratch SSDs.
     add_executable(ckv-roundtrip ${CKV_TESTS}/nvme_roundtrip.cpp)
     target_link_libraries(ckv-roundtrip PRIVATE cascadekv CUDA::cudart)

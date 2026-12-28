@@ -50,10 +50,8 @@ struct Summary {
 // Valid on the NVMe owner until the next call to lane_drive().
 const std::vector<ckv::Ticket>& completed_reads(const Lane* lane);
 
-#ifdef CKV_URING
 // Configure once before publishing the lane to the I/O owner.
 void set_read_budget(Lane* lane, uint64_t bytes);
-#endif
 
 // The caller owns the client, host regions and GPU pools through the last
 // finish. A single thread drives each NVMe client. Supply

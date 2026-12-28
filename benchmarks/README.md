@@ -1,0 +1,192 @@
+# Benchmark KV cache systems with vLLM
+
+Choose a workload and a system. Use the same model template and GPU
+placement for each run. CascadeKV can use either a mounted SSD or raw
+NVMe. Both baselines use a mounted SSD.
+
+| `--workload` | Requests | What to compare |
+| --- | --- | --- |
+| `vllm` (default) | 30 synthetic prompts, each repeated three times in a fixed shuffle. All 90 arrive together. | Prefill, TTFT, TPOT and restore bandwidth over the run |
+| `sharegpt` | 4,096 multi-turn sessions followed by a replay of the first 64 | The same metrics for fill, replay and the full run |
+
+| `--system` | Storage | Host memory |
+| --- | --- | --- |
+| `cascadekv` (default) | [io_uring](#io_uring) by default, or [SPDK](#spdk) with `--spdk-profile` | 22 GiB total for TP=1 or 50 GiB total for TP=2 |
+| `lmcache` | LMCache Disk with direct I/O requested | 50 GiB per rank |
+| `mooncake` | Mooncake Store with SSD offload through LMCacheConnectorV1 | Per rank, 10 GiB for LMCache, 38 GiB for the store and 1 GiB each for client and offload buffers |
+
+The templates target 1 TiB of KV storage per system. Host budgets differ
+by system. Model weights stay on the GPU. For these comparisons the runner
+uses synchronous KV loading and disables asynchronous vLLM scheduling.
+Persistent CascadeKV examples keep asynchronous restores enabled.
+
+## Choose a workload
+
+Run from the repository root. A preview needs Bash and Python 3.10+.
+It starts no services and opens no devices.
+
+| Model | `--model` | One GPU | Two GPUs |
+| --- | --- | --- | --- |
+| Qwen2.5-14B | `qwen2.5` | [TP=1](../examples/qwen2.5-14b/benchmark.json) | [TP=2](../examples/qwen2.5-14b/benchmark-tp2.json) |
+| DeepSeek-V2-Lite | `deepseek` | [TP=1](../examples/deepseek-v2-lite/benchmark.json) | [TP=2](../examples/deepseek-v2-lite/benchmark-tp2.json) |
+
+```bash
+ex=examples/qwen2.5-14b
+work=$(mktemp -d "$HOME/ckv-bench-XXXXXX")
+cp "$ex/benchmark.json" "$work/input.json"
+echo "$work"
+bash "$ex/run-vllm.sh" --config "$work/input.json" --workload vllm --dry-run
+```
+
+Use `benchmark-tp2.json` for two GPUs. In your copy, set `model_root` to
+the parent of `Qwen2.5-14B` or `deepseek-V2-Lite-16b`. To use a different
+directory name, set `engine.model` to the absolute path of the weights.
+Check GPU and CPU placement with `nvidia-smi topo -m` and `numactl --hardware`.
+
+| Field | One GPU | Two GPUs |
+| --- | --- | --- |
+| `gpu` or `gpus` | `0` | `[6, 7]` |
+| `numa_node` | `1` | `1` |
+| `io.cores` | `[48]` | `[48, 49]` |
+| `io.snapshot_core` | `49` | `50` |
+| `prompt_tokens` for `vllm` | 32,768 | 100,000 |
+
+The templates reserve the same CPU IDs for every system. Choose idle
+GPUs, one local CPU per rank and a separate CPU for snapshots. Set
+`scratch_mount` to a dedicated SSD mount for all file-based runs.
+If set, `scratch_subdir` must already exist under that mount.
+For a shorter offline test, lower `prompt_tokens` and keep
+`engine.max_model_len` at least 16 tokens larger.
+
+## Prepare the environment
+
+Use Linux, `numactl`, NumPy and vLLM 0.18.0. Use the matching build and dependencies for each system. Reuse the same `ex` and `work` paths across
+shells. The launcher checks GPU availability and creates a new output
+directory. Choose a different output path for each run.
+
+The runner follows the [fast-ae workloads](https://github.com/BUAA-OSCAR/CascadeKV/tree/ce920bf6c36c19eb39c8d65f24dee674f597d961/AE/Figure7-8)
+and reads their timing records. Follow the [matching build instructions](https://github.com/BUAA-OSCAR/CascadeKV/tree/ce920bf6c36c19eb39c8d65f24dee674f597d961/AE/patches)
+in a separate checkout for the components you use.
+
+- **ShareGPT** needs `aiohttp`, Transformers and the vLLM timing patch
+  that logs `[ONLINE_REQUEST_METRICS]`. Use the same vLLM build across systems.
+- **LMCache Disk** needs the instrumented LMCache v0.4.3 build for bandwidth.
+- **Mooncake SSD** additionally needs the LMCache Mooncake SSD patch,
+  Mooncake v0.3.13 with the `uring_file.cpp` timing patch, and
+  `mooncake_http_metadata_server` and `mooncake_master` on `PATH`.
+  Leave local ports 8005, 50051 and 9003 free. The runner manages both services.
+
+## Run the offline benchmark
+
+```bash
+bash "$ex/run-vllm.sh" --config "$work/input.json" --workload vllm --system cascadekv --output "$work/ckv"
+bash "$ex/run-vllm.sh" --config "$work/input.json" --workload vllm --system lmcache --output "$work/lmc"
+bash "$ex/run-vllm.sh" --config "$work/input.json" --workload vllm --system mooncake --output "$work/mc"
+python3 benchmarks/report.py "$work/ckv" "$work/lmc" "$work/mc" > "$work/offline.csv"
+```
+
+All requests generate exactly 16 tokens with greedy decoding.
+`--workload vllm_benchmark` is an alias for `--workload vllm`.
+
+## Run ShareGPT
+
+Set `SHAREGPT` to the original
+[ShareGPT Vicuna](https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered)
+JSON file. Keep the same private history directory for all systems
+using one model. Run them sequentially. Add `--dry-run` to preview.
+
+```bash
+export SHAREGPT=/data/ShareGPT_V3_unfiltered_cleaned_split.json
+chat=(--config "$work/input.json" --workload sharegpt --history "$work/history")
+bash "$ex/run-vllm.sh" "${chat[@]}" --system cascadekv --output "$work/chat-ckv"
+bash "$ex/run-vllm.sh" "${chat[@]}" --system lmcache --output "$work/chat-lmc"
+bash "$ex/run-vllm.sh" "${chat[@]}" --system mooncake --output "$work/chat-mc"
+python3 benchmarks/report.py "$work/chat-ckv" "$work/chat-lmc" "$work/chat-mc" > "$work/chat.csv"
+```
+
+The runner checks the dataset hash, starts vLLM on localhost
+(`--port 18019`) and selects the longest conversations by total user
+characters. Up to 64 sessions run concurrently. Turns within a session
+stay in order. Fill sends 17,402 requests. After a 10-second pause,
+replay sends 324. The first run records assistant replies for each
+phase. Later runs generate fresh completions but use the recorded replies
+in subsequent prompts. Use a different history directory for a new model.
+
+## CascadeKV storage
+
+### io_uring
+
+Use the [io_uring build and shell exports](../docs/io_uring.md#1-build-and-install).
+Allow 4 GiB beyond the pool budget. File-based runs clean up their
+temporary cache directories on exit. Persistent services keep their pools.
+
+### Calibrate before launch
+
+To avoid repeating io_uring calibration, match the first GPU, I/O CPU
+and NUMA node to the template. Use the output only for CascadeKV io_uring.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 numactl --physcpubind=48 --membind=1 \
+  "$CKV_PREFIX/bin/ckv-calibrate" "$work/input.json" --gpu 0 --rounds 5 > "$work/calibrated.json"
+```
+
+### SPDK
+
+Use the [SPDK installation](../docs/spdk.md#1-build-and-install) with
+`ckv-meta` on `PATH` or `CKV_PREFIX` pointing to the matching installation.
+Add `--spdk-profile` to a CascadeKV command for either workload.
+
+```bash
+cp benchmarks/spdk.json "$work/devices.json"
+bash "$ex/run-vllm.sh" --config "$work/input.json" --spdk-profile "$work/devices.json" --dry-run
+```
+
+> [!WARNING]
+> Blobstore creation can destroy data. Use dedicated, unmounted test
+> devices bound to SPDK. Verify PCI addresses, offset and capacity before
+> setting `allow_raw_nvme` to `true`. Repeat the preview after editing.
+
+For the first run on a disposable range only, add `--create-blobstore`.
+Later runs reopen the pool. SPDK retains data, so record whether a run
+started warm. Use a separate pool per model. SPDK calibrates separately.
+
+## Read the results
+
+Start with `total_time_s` in `summary.json` or the CSV. This is elapsed
+time for the entire workload, including queueing and overlapping requests.
+Model loading, calibration and service startup are excluded. `timing.json`
+stores the raw monotonic clock readings in nanoseconds.
+
+- **vLLM** times one `generate` call for all 90 requests, from batch
+  submission until the full set of outputs returns.
+- **ShareGPT** times each phase from the first chat submission through
+  the last complete streaming response. The `all` row includes the
+  10-second pause and any setup between phases. Use `workload_time_s`
+  to compare the two phases combined without that gap.
+
+Older runs without `timing.json` have blank duration columns in the CSV.
+`summary.json` also contains mean engine timings and an input hash.
+`requests.json` contains per-request measurements. `bandwidth.json`
+reports active transfer rates by phase. The CSV report checks the
+model path, engine settings, GPU and CPU placement, synchronous loading
+and exact prompt hashes before combining results. Check the initial
+cache state and memory budgets separately. With one CascadeKV run,
+`cascadekv_gain_pct` on each baseline row is the reduction in mean
+prefill latency for that phase, `100 × (1 − CascadeKV / baseline)`.
+A positive value means CascadeKV is faster.
+
+| Field | Definition |
+| --- | --- |
+| `total_time_s` | Elapsed seconds from first submission to final completion |
+| `workload_time_s` | Sum of measured phase durations, excluding the gap between phases |
+| `prefill_ms` | First scheduling to first token |
+| `ttft_ms` | Queue entry to first token |
+| `tpot_ms` | First to last output token divided by 15, averaged across requests |
+| `ssd_gib_s` | SSD bytes read divided by time with an outstanding read |
+| `e2e_gib_s` | The same bytes divided by time with a read or associated GPU transfer in flight |
+
+[Bandwidth accounting](bandwidth.py) merges overlapping intervals across
+ranks, excluding gaps, writes and CPU-only hits. A phase without reads
+has no bandwidth value. Missing instrumentation or incomplete timings
+fail validation. Check `engine.log` for offline runs and `server.log` for
+ShareGPT. Check `meta.log` for CascadeKV configuration and calibration.

@@ -20,6 +20,9 @@ struct SnapshotDevice {
   virtual ~SnapshotDevice() = default;
 #ifdef CKV_URING
   virtual void release_split(uint64_t) {}
+#else
+  bool page_tags = false;
+  virtual void prepare_splits(uint32_t) {}
 #endif
   // After a durable save, leave only safe-to-reuse slots in the batch.
   // Return true if another checkpoint is needed to release older references.

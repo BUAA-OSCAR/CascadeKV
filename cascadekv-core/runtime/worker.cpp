@@ -64,8 +64,8 @@ struct Worker::State {
   std::vector<Region> slots;
   std::unique_ptr<ckv::Metadata> shared;
   bool replicated = false, shared_mla = false;
-#ifdef CKV_URING
   bool page_layout = false;
+#ifdef CKV_URING
   struct SplitPin { void* addr; size_t users; };
   std::unordered_map<uint64_t, SplitPin> split_pins;
   // The metadata lease owns the shared pages. This process only owns its
@@ -233,6 +233,16 @@ struct Worker::State {
       std::fprintf(stderr, "CascadeKV rank %d private_staging_bytes=%lu shared_read_bytes=%lu%c",
                    g.rank, g.staging_bytes, m.shared_bytes, 10);
     }
+    if (slot_bytes < bytes || (!shared_only && g.staging_bytes < slot_bytes))
+      throw std::invalid_argument("staging cannot hold a KV block");
+#else
+    constexpr bool shared_only = false;
+    if (m.private_staging) {
+      g.staging_bytes = m.private_staging;
+      std::fprintf(stderr, "CascadeKV rank %d private_staging_bytes=%lu shared_read_bytes=%lu shared_write_bytes=%lu\n",
+                   g.rank, g.staging_bytes, m.shared_bytes, m.write_bytes);
+    }
+#endif
     if (m.single_mla || m.pages) {
 #ifdef CKV_ASCEND
       throw std::invalid_argument("portable profiles require CUDA");
@@ -242,15 +252,12 @@ struct Worker::State {
                  (g.layers != 48 || g.width * g.ranks != 2048)))
         throw std::invalid_argument("unsupported portable KV geometry or stage");
       page_layout = layout.pages = m.pages;
+#ifdef CKV_URING
       shared_mla = m.single_mla && g.ranks > 1;
       replicated = m.mla_primary_only;
 #endif
-    }
-    if (slot_bytes < bytes || (!shared_only && g.staging_bytes < slot_bytes))
-      throw std::invalid_argument("staging cannot hold a KV block");
-#else
-    constexpr bool shared_only = false;
 #endif
+    }
     unit = m.io_unit_size;
     if (!unit || bytes % unit || bytes % 4096 || bytes != m.block_bytes ||
         m.capacity_bytes / bytes < uint64_t(g.capacity) ||
@@ -319,17 +326,15 @@ struct Worker::State {
                  : cascadekv_lane_create_serial(client, slots.data(),
                                                 slots.size());
     if (!lane) throw std::runtime_error("cannot allocate read lane");
-#ifdef CKV_URING
     if (parts) {
       set_read_budget(lane, m.kbudget_bytes);
       std::fprintf(stderr, "CascadeKV rank %d kbudget_mib=%lu (0=unlimited)\n",
                    g.rank, m.kbudget_bytes >> 20);
     }
-#endif
     uint64_t stream_ids[2];
     uint64_t scratch_ids[2]{};
     for (int i = 0; i < 2; ++i) {
-#if defined(CKV_URING) && !defined(CKV_ASCEND)
+#ifndef CKV_ASCEND
       // Keep the configured stream priority for both MLA restore paths.
       if (mla && m.mla_restore_high_priority) {
         int actual = 0;
@@ -343,9 +348,9 @@ struct Worker::State {
       {
         check(device::create_stream(&streams[i]), "create transfer stream");
       }
-#if defined(CKV_URING) && !defined(CKV_ASCEND)
+#ifndef CKV_ASCEND
       if (mla && i == 0) {
-        if (m.mla_batch_dma)
+        if (m.mla_batch_dma && g.layers <= 64 && g.width <= 65536 && g.width % 16 == 0)
           check(layout.probe_mla_dma(base ? base : shared_base, streams[i]),
                 "probe MLA batch DMA");
         std::fprintf(stderr,
@@ -654,9 +659,18 @@ struct Worker::State {
 #else
           if (!op.stage) inputs[k].disk_pin = {op.version, op.lease, op.slot};
           if (op.flight) {
-            auto offset = ckv::window_index(op.flight) * bytes;
-            if (!replicated || offset + bytes > shared_bytes)
-              throw std::runtime_error("invalid shared MLA read");
+            uint64_t offset = ckv::window_index(op.flight) * bytes;
+            uint64_t span = bytes;
+            if (page_layout) {
+              const auto writer = inputs[k].block_id >> 32;
+              if (!ckv::Profile::page_tp(writer) || writer >= unsigned(g.ranks))
+                throw std::runtime_error("invalid shared page writer");
+              const auto ratio = g.ranks / writer;
+              span = bytes * ratio;
+              offset = offset * g.ranks + (g.rank / ratio) * span;
+            }
+            if ((!replicated && !page_layout) || offset + span > shared_bytes)
+              throw std::runtime_error("invalid shared read");
             inputs[k].window = {uintptr_t(shared_base) + offset, op.flight, offset};
           }
 #endif
@@ -705,10 +719,9 @@ struct Worker::State {
       for (size_t k = 0; k < rows.size(); ++k) {
         const auto& row = rows[k];
         auto length = std::min(chunk, bytes - (k % pieces) * chunk);
-#ifdef CKV_URING
-        if (page_layout && inputs[k / pieces].window.ref == 3)
+        if (page_layout && inputs[k / pieces].block_id &&
+            (inputs[k / pieces].block_id >> 32) < unsigned(g.ranks))
           length *= g.ranks / (inputs[k / pieces].block_id >> 32);
-#endif
         if (bandwidth && inputs[k / pieces].block_id && !row.joined)
           samples.push_back({static_cast<int64_t>(length), row.start, row.burst,
                              row.gpu.start, row.gpu.completed});

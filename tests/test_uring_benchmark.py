@@ -1,6 +1,7 @@
-"""Host checks for the io_uring example benchmarks."""
+"""Host checks for the shared benchmark runner."""
 
 import os
+import json
 import struct
 import subprocess
 import sys
@@ -11,9 +12,88 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(
-    0, str(Path(__file__).resolve().parents[1] / "examples/qwen2.5-14b-uring")
+    0, str(Path(__file__).resolve().parents[1] / "benchmarks")
 )
 import replay
+import bandwidth
+from benchmark import configure, resolve_capacity, select_storage, meta_command
+
+
+class Capacity(unittest.TestCase):
+    def test_templates(self):
+        root = Path(__file__).resolve().parents[1] / "examples"
+        for name, model, count in (
+            ("qwen2.5-14b", "qwen2.5", 21845),
+            ("deepseek-v2-lite", "deepseek", 138084),
+        ):
+            for filename in ("benchmark.json", "benchmark-tp2.json"):
+                cfg = replay.read(root / name / filename)
+                io, engine, _ = configure(cfg, root, root, root / "sock", model)
+                opts = engine["kv_transfer_config"]["kv_connector_extra_config"]
+                self.assertEqual(cfg["io"]["capacity_gib"], 1024)
+                self.assertEqual(io["staging_gib"], {1: 22, 2: 50}[io["ranks"]])
+                self.assertEqual(io["capacity"], count)
+                self.assertEqual(opts["capacity"], count)
+                self.assertNotIn("capacity_gib", io)
+                self.assertIn("capacity_gib", cfg["io"])
+
+    def test_identical_workload(self):
+        root = Path(__file__).resolve().parents[1]
+        spdk = replay.read(root / "benchmarks/spdk.json")
+        for name, model in (("qwen2.5-14b", "qwen2.5"), ("deepseek-v2-lite", "deepseek")):
+            for filename in ("benchmark.json", "benchmark-tp2.json"):
+                cfg = replay.read(root / "examples" / name / filename)
+                cfg["io"]["chunk_sizing"] = {"file_only": True}
+                a, engine, env = configure(cfg, root, root, root / "sock", model)
+                other = select_storage(cfg, spdk)
+                b, engine2, env2 = configure(other, root, None, root / "sock", model)
+                self.assertEqual(engine, engine2)
+                self.assertEqual(env, env2)
+                self.assertNotIn("storage_path", b)
+                self.assertNotIn("chunk_sizing", b)
+                self.assertEqual(b["backend"], "spdk")
+                for key in ("capacity", "ranks", "read_qd", "staging_gib", "cores"):
+                    self.assertEqual(a[key], b[key])
+                with self.assertRaises(ValueError):
+                    meta_command("meta", "p", "s", b, False)
+                b.update(allow_raw_nvme=True, devices=["0000:01:00.0"])
+                self.assertEqual(meta_command("meta", "p", "s", b, False), ["meta", "p", "s"])
+                self.assertIn("--create-blobstore", meta_command("meta", "p", "s", b, True))
+                with self.assertRaises(ValueError):
+                    meta_command("meta", "p", "s", a, True)
+                with self.assertRaises(ValueError):
+                    select_storage(cfg, dict(spdk, ranks=1))
+
+    def test_cli_previews(self):
+        root = Path(__file__).resolve().parents[1]
+        runner = root / "benchmarks/benchmark.py"
+        def preview(*args):
+            return json.loads(subprocess.check_output(
+                [sys.executable, runner, "--dry-run", *args], cwd=root))
+        for model, folder in (("qwen2.5", "qwen2.5-14b"),
+                              ("deepseek", "deepseek-v2-lite")):
+            for filename in ("benchmark.json", "benchmark-tp2.json"):
+                args = ["--model", model, "--config", root / "examples" / folder / filename,
+                        "--output", root / "build/dry-run-preview"]
+                files = preview(*args)
+                raw = preview(*args, "--spdk-profile", root / "benchmarks/spdk.json")
+                self.assertEqual(files["engine"], raw["engine"])
+                self.assertEqual(files["prompt_tokens"], raw["prompt_tokens"])
+                self.assertFalse(raw["create_blobstore"])
+                self.assertFalse(raw["io"]["allow_raw_nvme"])
+                self.assertNotIn("storage_path", raw["io"])
+                self.assertIn("storage_path", files["io"])
+
+    def test_sizes(self):
+        for invalid in ({}, {"capacity": 1, "capacity_gib": 1}, {"capacity": False}):
+            with self.assertRaises(ValueError):
+                resolve_capacity(invalid, 48 << 20)
+        for gib in (0, -1, True, 0.5, "1", 2**34):
+            with self.assertRaises(ValueError):
+                resolve_capacity({"capacity_gib": gib}, 48 << 20)
+        legacy = {"capacity": 7}
+        resolve_capacity(legacy, 48 << 20)
+        self.assertEqual(legacy, {"capacity": 7})
 
 
 class Bandwidth(unittest.TestCase):
@@ -38,29 +118,48 @@ class Bandwidth(unittest.TestCase):
         if not worker.exists():
             self.skipTest("build the native worker test to check its trace")
         subprocess.run([worker, meta, self.root], check=True, timeout=15)
-        samples = replay.load(self.root / "rank-0.bin")
+        samples = bandwidth.load(self.root / "rank-0.bin")
         self.assertEqual(samples[:, 0].tolist(), [5 << 20, 3 << 20])
         for _, start, end, copy, done in samples:
             self.assertTrue(0 < start < end <= copy < done)
 
     def test_single_rank_and_missing_rank(self):
         self.emit("rank-0", (100, 10, 20, 30, 40), (40, 50, 60, 60, 70))
-        row = replay.bandwidth(self.root, 1, 12)
+        row = bandwidth.measure(self.root, "cascadekv", "vllm", 1)[0]
         self.assertEqual(row["read_bytes"], 140)
         self.assertEqual(row["ssd_active_s"], 20e-9)
         self.assertEqual(row["either_active_s"], 40e-9)
         with self.assertRaises(FileNotFoundError):
-            replay.bandwidth(self.root, 2, 12)
+            bandwidth.measure(self.root, "cascadekv", "vllm", 2)[0]
 
     def test_two_ranks_and_shared_fence(self):
         self.emit("rank-0", (100, 10, 30, 50, 70), (100, 15, 20, 50, 70))
         self.emit("rank-1", (100, 20, 40, 45, 60), (100, 55, 65, 80, 90))
-        row = replay.bandwidth(self.root, 2, 12)
+        row = bandwidth.measure(self.root, "cascadekv", "vllm", 2)[0]
         self.assertEqual(row["read_bytes"], 400)
         self.assertEqual(row["ssd_active_s"], 40e-9)
         self.assertEqual(row["gpu_active_s"], 35e-9)
         self.assertEqual(row["either_active_s"], 65e-9)
-        self.assertAlmostEqual(row["e2e_gib_s"], 400 / replay.GIB / 65e-9)
+        self.assertAlmostEqual(row["e2e_gib_s"], 400 / bandwidth.GIB / 65e-9)
+
+    def test_baseline_phases(self):
+        # The second copy is a CPU hit. Its interval must not count.
+        self.emit("worker-42", (-100, 5, 21, 22, 32), (-50, 33, 34, 35, 39),
+                  (-100, 105, 121, 122, 132))
+        replay.write(self.root / "replay_ns.json", 100)
+        events = [dict(bytes=100, start_ns=i, end_ns=i+10) for i in (10, 110)]
+        (self.root / "server.log").write_text("".join(
+            "[MOONCAKE_URING_READ_METRICS] " + json.dumps(e) + "\n" for e in events))
+        for system in ("mooncake", "lmcache"):
+            if system == "lmcache":
+                self.emit("worker-42", (100, 10, 20, 0, 0), (-100, 5, 21, 22, 32),
+                          (-50, 33, 34, 35, 39), (100, 110, 120, 0, 0), (-100, 105, 121, 122, 132))
+            result = bandwidth.measure(self.root, system, "sharegpt", 1)
+            self.assertEqual([r["read_bytes"] for r in result], [200, 100, 100])
+            self.assertEqual([r["either_active_s"] for r in result], [40e-9, 20e-9, 20e-9])
+        (self.root / "short-read").touch()
+        with self.assertRaises(ValueError):
+            bandwidth.measure(self.root, "lmcache", "sharegpt", 1)
 
     def test_file_benchmark_prompts(self):
         prompts, order = replay.offline_inputs(32)
@@ -101,11 +200,179 @@ class Bandwidth(unittest.TestCase):
             ),
             patch.object(replay, "offline_inputs", return_value=(prompts, order)),
         ):
-            rows = replay.offline({})
+            with patch.object(replay.time, "monotonic_ns", side_effect=[10, 2_500_000_010]):
+                rows, timing = replay.offline({})
+        self.assertEqual(replay.phase_times("vllm", timing)["all"],
+                         {"total_time_s": 2.5, "workload_time_s": 2.5})
         self.assertEqual([row["prefill_ms"] for row in rows], [250] * 3)
         self.assertEqual([row["ttft_ms"] for row in rows], [2250] * 3)
         self.assertEqual([row["tpot_ms"] for row in rows], [250] * 3)
         self.assertEqual([row["request_id"] for row in rows], ["0-1", "1-0", "2-0"])
+
+
+
+class Examples(unittest.TestCase):
+    def test_service_profiles(self):
+        root = Path(__file__).resolve().parents[1] / "examples"
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp).resolve()
+            (base / "config.json").write_text("{}")
+            for name in ("qwen2.5-14b", "deepseek-v2-lite"):
+                for tp in (1, 2):
+                    for backend in ("spdk", "io_uring"):
+                        dest = base / f"{name}-{tp}-{backend}"
+                        args = [sys.executable, "-B", root / "prepare.py", root / name,
+                                "--model-dir", base, "--output", dest, "--tp", str(tp)]
+                        args += ["--spdk"] if backend == "spdk" else ["--storage-path", base / "pool"]
+                        subprocess.check_output(args)
+                        io = replay.read(dest / "io.json")
+                        extra = replay.read(dest / "connector.json")["kv_connector_extra_config"]
+                        self.assertEqual(io["backend"], backend)
+                        self.assertEqual(io["ranks"], tp)
+                        self.assertEqual(io["staging_gib"], 22 if tp == 1 else 50)
+                        self.assertEqual(io["capacity_gib"], 1024)
+                        self.assertEqual(io["model_config"], str(base / "config.json"))
+                        self.assertNotIn("block_bytes", io)
+                        self.assertEqual(extra["io_config"], str(dest / "io.json"))
+                        self.assertEqual(extra["metadata_socket"], str(dest / "metadata.sock"))
+                        self.assertTrue(extra["async_restore"])
+                        if backend == "spdk":
+                            self.assertFalse(io["allow_raw_nvme"])
+                            self.assertNotIn("storage_path", io)
+                        else:
+                            self.assertNotIn("devices", io)
+            self.assertNotEqual(subprocess.run(args, capture_output=True).returncode, 0)
+            self.assertFalse((base / "pool").exists())
+
+    def test_systems_and_workloads(self):
+        import baselines
+        for ranks in (1, 2):
+            for system in ("lmcache", "mooncake"):
+                profile, env = baselines.profile(system, Path("pool"), ranks)
+                self.assertEqual(profile["lookup_server_worker_ids"], list(range(ranks)))
+                self.assertFalse(profile["enable_async_loading"])
+                if system == "mooncake":
+                    self.assertEqual(profile["max_local_cpu_size"], 10)
+                    self.assertEqual(env["MOONCAKE_URING_READ_METRICS"], "1")
+                else:
+                    self.assertEqual(profile["max_local_disk_size"] * ranks, 1024)
+        runner = Path(__file__).resolve().parents[1] / "benchmarks/benchmark.py"
+        for workload in ("vllm", "sharegpt"):
+            engines = []
+            for system in ("cascadekv", "lmcache", "mooncake"):
+                command = [sys.executable, "-B", runner, "--dry-run", "--workload",
+                           workload, "--system", system]
+                preview = json.loads(subprocess.check_output(command))
+                engine = preview["engine"]
+                connector = engine.pop("kv_transfer_config")
+                engines.append(engine)
+                self.assertEqual(preview["workload"], workload)
+                if system == "cascadekv":
+                    self.assertFalse(connector["kv_connector_extra_config"]["async_restore"])
+                else:
+                    self.assertNotIn("io", preview)
+                    self.assertEqual(connector["kv_connector"], "LMCacheConnectorV1")
+                    self.assertNotEqual(subprocess.run(
+                        command + ["--create-blobstore"], capture_output=True).returncode, 0)
+            self.assertEqual(engines, [engines[0]] * 3)
+
+    def test_sharegpt_wall_time(self):
+        second = 1_000_000_000
+        timing = {"fill": [second, 7 * second], "replay": [18 * second, 20 * second]}
+        rows = [
+            dict(request_id=f"online-ae-{tag}-s{i:05d}-t01", sha256="x",
+                 prefill_ms=1, ttft_ms=2, tpot_ms=3)
+            for tag, count in [("populate", 17402), ("measure", 324)] for i in range(count)
+        ]
+        summary = replay.summarize(rows, "sharegpt", timing)
+        self.assertEqual(summary["total_time_s"], 19)
+        self.assertEqual(summary["workload_time_s"], 8)
+        self.assertEqual(summary["phases"]["fill"]["total_time_s"], 6)
+        self.assertEqual(summary["phases"]["replay"]["total_time_s"], 2)
+        for bad in ({"fill": [1, 2]}, {"fill": [2, 1], "replay": [3, 4]},
+                    {"fill": [1, 3], "replay": [2, 4]}):
+            with self.assertRaises(ValueError):
+                replay.phase_times("sharegpt", bad)
+
+    def test_replay_clock(self):
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+
+        http = MagicMock()
+        tokenizer = SimpleNamespace(apply_chat_template=lambda *a, **kw: [1])
+        sessions = [dict(id="a", user_turns=["one", "two"])]
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.dict(sys.modules, {"aiohttp": http}),
+            patch.object(replay, "chat", new=AsyncMock(return_value="ok")),
+            patch.object(replay.time, "monotonic_ns", side_effect=[10, 20, 45]),
+        ):
+            prompts, span = asyncio.run(replay.replay(
+                "test", tokenizer, sessions, "populate", Path(temp) / "history.json"))
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual(span, [10, 45])
+
+    def test_sharegpt(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "source"
+            replay.write(path, [
+                dict(id=i, conversations=[{"from": "human", "value": s} for s in turns])
+                for i, turns in enumerate([["too few"], ["a", "b"], ["abc", "c"]])
+            ])
+            self.assertEqual([s["id"] for s in replay.prepare(path, 2)], [2, 1])
+            with self.assertRaises(ValueError):
+                replay.check_source(path)
+            key = "online-ae-measure-s00001-t01"
+            event = dict(request_id=key, prompt_tokens=3, generation_tokens=16,
+                         prefill_seconds=0.25, queue_seconds=0.125, decode_seconds=1.5)
+            path.write_text(replay.MARKER + json.dumps(event))
+            row, = replay.online_rows(path, {key: (3, "hash")})
+            self.assertEqual((row["prefill_ms"], row["ttft_ms"], row["tpot_ms"]), (250, 375, 100))
+            with self.assertRaises(ValueError):
+                replay.online_rows(path, {key: (4, "hash")})
+
+    def test_report_checks_inputs(self):
+        import report
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            rows = [dict(request_id=str(i), sha256="a", prefill_ms=1, ttft_ms=2, tpot_ms=3)
+                    for i in range(90)]
+            paths = [root / name for name in ("lmcache", "mooncake")]
+            for p in paths:
+                p.mkdir()
+                replay.write(p / "run.json", dict(system=p.name, backend=p.name, model="m",
+                             workload="vllm", gpus="0", numa_node=0))
+                replay.write(p / "engine.json", dict(kv_transfer_config={}, async_scheduling=False,
+                             enable_prefix_caching=True))
+                replay.write(p / "benchmark.json", dict(io=dict(cores=[0], snapshot_core=1)))
+                replay.write(p / "lmcache.yaml", dict(enable_async_loading=False))
+                replay.write(p / "requests.json", rows)
+                replay.write(p / "bandwidth.json", [dict(case=p.name, backend=p.name, phase="all",
+                             read_bytes=123, ssd_gib_s=2, e2e_gib_s=1)])
+            self.assertIsNone(report.compare(paths)[0]["total_time_s"])
+            replay.write(paths[0] / "timing.json", {"all": [1, 4_000_000_001]})
+            timed, legacy = report.compare(paths)
+            self.assertEqual(timed["total_time_s"], 4)
+            self.assertEqual(timed["workload_time_s"], 4)
+            self.assertIsNone(legacy["workload_time_s"])
+            ref = root / "cascadekv"
+            ref.mkdir()
+            replay.write(ref / "run.json", dict(replay.read(paths[0] / "run.json"),
+                         system="cascadekv", backend="io_uring"))
+            engine = replay.read(paths[0] / "engine.json")
+            engine["kv_transfer_config"]["kv_connector_extra_config"] = dict(
+                stage="full", async_restore=False)
+            replay.write(ref / "engine.json", engine)
+            replay.write(ref / "benchmark.json", replay.read(paths[0] / "benchmark.json"))
+            replay.write(ref / "requests.json", [dict(r, prefill_ms=0.75) for r in rows])
+            replay.write(ref / "bandwidth.json", [dict(case="cascadekv", backend="io_uring",
+                         phase="all", read_bytes=123, ssd_gib_s=2, e2e_gib_s=1)])
+            result = report.compare([ref, *paths])
+            self.assertEqual([r["cascadekv_gain_pct"] for r in result], [None, 25, 25])
+            rows[0]["sha256"] = "other"
+            replay.write(paths[0] / "requests.json", rows)
+            with self.assertRaises(ValueError):
+                report.compare(paths)
 
 
 if __name__ == "__main__":

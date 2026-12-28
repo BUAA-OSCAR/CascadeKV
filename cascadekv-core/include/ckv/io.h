@@ -7,11 +7,9 @@ using ckv_io_t = struct ckv_io;
 constexpr unsigned CKV_IO_BURST = 128;
 constexpr unsigned CKV_MAX_INFLIGHT = 256;
 constexpr uint64_t CKV_WRITE_REGION = 2;
-#ifdef CKV_URING
 // Opaque request IDs retain this bit through completion. A waiting MLA
 // consumer holds a tracking record but no physical read credit.
 constexpr uint64_t CKV_MLA_WAITER = uint64_t{1} << 63;
-#endif
 struct ckv_layout {
   uint64_t block_bytes, io_unit_size, capacity_bytes;
   bool replicated;
@@ -21,13 +19,13 @@ struct ckv_layout {
   void* write_base = nullptr;
   uint64_t write_bytes = 0;
   uint32_t read_qd = 0;
-#ifdef CKV_URING
-  uint64_t slot_bytes = 0;
-  uint64_t kbudget_bytes = 0;
+  uint64_t private_staging = 0;
   bool mla_restore_high_priority = true;
   bool mla_batch_dma = true;
+  uint64_t kbudget_bytes = 0;  // Per rank, zero disables the byte cap.
   bool single_mla = false, pages = false;
-  uint64_t private_staging = 0;
+#ifdef CKV_URING
+  uint64_t slot_bytes = 0;
   bool mla_primary_only = false;
 #endif
 };

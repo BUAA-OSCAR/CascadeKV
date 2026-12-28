@@ -1,6 +1,6 @@
 {
-  "model_root": "/mount/yangxc/KVCache/models",
-  "scratch_mount": "/mnt/pm1743",
+  "model_root": "/models",
+  "scratch_mount": "/mnt/ssd",
   "gpu": 0,
   "numa_node": 1,
   "prompt_tokens": 32768,
@@ -8,12 +8,15 @@
     "staging_gib": 22,
     "backend": "io_uring",
     "ranks": 1,
-    "cores": [48],
+    "cores": [
+      48
+    ],
     "snapshot_core": 49,
-    "capacity": 21845,
-    "block_bytes": 50331648,
+    "capacity_gib": 1024,
+    "block_bytes": 7962624,
     "read_qd": 32,
     "read_priority": true,
+    "mla_restore_high_priority": true,
     "snapshot_interval_ms": 5000
   },
   "engine": {

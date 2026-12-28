@@ -73,7 +73,7 @@ class ConnectorTest(unittest.TestCase):
             kv_connector="CascadeKVConnector",
             kv_connector_module_path="cascadekv.connector",
             kv_role="kv_both",
-            kv_connector_extra_config={"capacity": 2, **self.options, **options},
+            kv_connector_extra_config={**self.options, **options},
         )
         cls = KVConnectorFactory.get_connector_class(transfer)
         config = NS(
@@ -102,6 +102,40 @@ class ConnectorTest(unittest.TestCase):
         connector = cls(config, role, cache)
         self.addCleanup(connector.shutdown)
         return connector
+
+    def test_capacity_from_profile(self):
+        self.assertEqual(self.connector(worker=True)._capacity, 2)
+        self.assertEqual(self.connector(worker=True, capacity=2)._capacity, 2)
+        with self.assertRaisesRegex(ValueError, "capacity differs"):
+            self.connector(worker=True, capacity=3)
+        with self.assertRaisesRegex(ValueError, "only in the I/O profile"):
+            self.connector(worker=True, capacity_gib=1)
+
+    def test_instance_staging_budget(self):
+        # Existing connector-only settings stay per worker.
+        self.connector(worker=True, staging_gib=2)
+        profile = Path(self.options["io_config"])
+        cfg = json.loads(profile.read_text())
+        cfg["staging_gib"] = 1
+        other = profile.with_name("budget.json")
+        other.write_text(json.dumps(cfg))
+        self.connector(worker=True, io_config=str(other))
+        with self.assertRaisesRegex(ValueError, "Set staging_gib only in io.json"):
+            self.connector(worker=True, io_config=str(other), staging_gib=1)
+
+    def test_spdk_profiles(self):
+        # Parsing the sample must never open a real device.
+        examples = Path(__file__).resolve().parents[1] / "examples"
+        for tp, staging in ((1, 22), (2, 50)):
+            example = examples / f"qwen2.5-14b-tp{tp}"
+            profile = json.loads((example / "io.json").read_text())
+            self.assertFalse(profile["allow_raw_nvme"])
+            self.assertEqual(profile["capacity_gib"], 1024)
+            self.assertEqual(profile["staging_gib"], staging)
+            profile.update(allow_raw_nvme=True, devices=["ffff:ff:1f.7"])
+            sample = Path(self.options["io_config"]).with_name(f"tp{tp}.json")
+            sample.write_text(json.dumps(profile))
+            self.assertEqual(native.profile_info(str(sample)), ("", 21845))
 
     def test_shutdown_after_flush_failure(self):
         connector = self.connector(worker=True)
@@ -134,7 +168,6 @@ class ConnectorTest(unittest.TestCase):
         options = dict(
             metadata_socket="/tmp/missing.sock",
             cache_namespace="a",
-            io_config="io.json",
         )
         with (
             patch.dict("os.environ", PYTHONHASHSEED="0"),

@@ -1,0 +1,278 @@
+# CascadeKV configuration
+
+Start with the [io_uring quickstart](io_uring.md#quickstart) or the
+[SPDK quickstart](spdk.md#quickstart). Both use the same two types of configuration files.
+
+| File | Used by | What to configure |
+| --- | --- | --- |
+| [`io.json`](#storage-settings) | `ckv-meta` and the GPU workers | SSD capacity, host memory, CPU placement and snapshots |
+| [`connector.json`](#connect-vllm-to-cascadekv) | vLLM via `--kv-transfer-config` | Connection to CascadeKV and how to restore prefixes |
+
+## Choose the GPU architecture
+
+Run this on the machine that will serve requests.
+
+```bash
+nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader
+```
+
+Use the GPU's **compute capability** without the decimal point for
+`CMAKE_CUDA_ARCHITECTURES`. For example, an A100 reports `8.0`, so use
+`80`. A 40 GB and an 80 GB A100 use the same value.
+
+| GPU examples | Compute capability | CMake value |
+| --- | --- | --- |
+| A100, A30 | 8.0 | `80` |
+| A10, A40, RTX A6000 | 8.6 | `86` |
+| L4, L40S, GeForce RTX 4090 | 8.9 | `89` |
+| H100, H200, GH200 | 9.0 | `90` |
+| B200, GB200 | 10.0 | `100` |
+| GeForce RTX 5090 | 12.0 | `120` |
+
+Both backends use CMake. To target an A100 with the io_uring build,
+pass `-DCMAKE_CUDA_ARCHITECTURES=80` to CMake. For the SPDK build, use
+`CUDAARCHS=80 python -m pip install '.[vllm]'`. For other GPUs, use
+the corresponding value from [NVIDIA's list](https://developer.nvidia.com/cuda/gpus).
+
+## Storage settings
+
+Edit `io.json` for a service. For CascadeKV benchmarks, edit the
+`io` object in the benchmark JSON.
+
+### Size the cache
+
+The service and benchmark templates use the same budgets for each
+tensor parallelism (TP) size. Both values cover the entire TP group.
+
+| Setting | One GPU (TP=1) | Two GPUs (TP=2) |
+| --- | ---: | ---: |
+| `capacity_gib` | 1,024 GiB (1 TiB) | 1,024 GiB (1 TiB) |
+| `staging_gib` | 22 GiB | 50 GiB |
+
+Set `capacity_gib` to the space available for KV data in whole GiB.
+Leave additional space for metadata. CascadeKV rounds down to complete
+blocks. A 1 TiB pool fits 21,845 Qwen2.5-14B BF16 blocks at either TP
+size.
+
+If you need an exact block count, use `capacity` **instead of**
+`capacity_gib`. For example, `"capacity": 1024` and `"capacity_gib": 48`
+give Qwen2.5-14B the same 1,024 blocks. Set only one of these fields.
+
+### Choose a model
+
+For a new CUDA pool, set `model_config` in `io.json` to the absolute path
+of the model's `config.json`. The [service generator](../examples/prepare.py)
+and [benchmark runner](../benchmarks/README.md) set this for you. CascadeKV reads the model structure and TP size to
+calculate how much KV data each GPU stores. The connector checks the live
+model before using the cache.
+
+| Model | Layout on SSD | Supported TP |
+| --- | --- | --- |
+| Qwen2.5-14B | One block containing all KV head shards in page order | 1, 2, 4, 8 |
+| DeepSeek-V2-Lite | One copy of the compressed MLA data | 1, 2 |
+
+Use BF16 weights and KV data with `stage` set to `full`. On SPDK, choose
+this layout **before creating the pool**. Existing fixed-TP SPDK pools
+keep their original profile. The two backends have different disk formats.
+
+### Reuse a pool across TP sizes
+
+Use a persistent pool on the same backend. Keep the model, weights,
+namespace, hash seed, page size and SSD capacity unchanged. For MLA,
+also keep `max_num_batched_tokens` fixed.
+
+1. Wait for a snapshot, stop vLLM, then stop `ckv-meta`.
+2. Use the same `model_config`. When adapting a fixed-size template,
+   omit the fixed size and replication settings listed below.
+   Change `ranks`, `cores`, `CUDA_VISIBLE_DEVICES` and the vLLM TP size
+   together. See [CPU and GPU placement](#assign-gpus-and-cpus).
+3. Recalibrate for the new TP size. On SPDK, use a new profile filename
+   to avoid loading the previous profile's calibration file.
+4. Reopen the same pool and repeat the [io_uring](io_uring.md#5-restart-and-check-the-cache-hit)
+   or [SPDK](spdk.md#5-restart-and-check-the-cache-hit) cache hit check.
+   Compare output with a cold run at the target TP. BF16 results can
+   vary with TP.
+
+<details>
+<summary>Adapting a service template</summary>
+
+With `model_config` set, remove `block_bytes` and `replicated_mla` from
+the copied template. CascadeKV can infer both. Keep the original
+configuration for existing fixed-TP SPDK pools.
+
+</details>
+
+For Qwen, each snapshot records the TP that wrote each block. Moving
+from one GPU to two lets both workers share a host buffer and copy their
+own KV heads with CUDA 2D transfers. In the reverse direction one worker
+reads adjacent shards and merges their rows. If the shared buffers fill
+up, vLLM can reuse a shorter prefix and compute the rest.
+
+### Control MLA transfers
+
+Both CUDA backends use the same `io.json` settings for DeepSeek.
+Keep the defaults unless you are comparing transfer methods.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `mla_batch_dma` | `true` | Probe batched copies at startup. If supported, copy ready chunks from pinned host memory directly into GPU cache pages. Set `false` to use a temporary GPU buffer and a scatter kernel. |
+| `mla_restore_high_priority` | `true` | Request high priority for the two CUDA restore streams. This can reduce scatter scheduling delays. SSD read priority is [configured separately](#schedule-io). |
+
+Look for `MLA restore=batch_dma` or `MLA restore=scatter` in the worker
+log. When the probe reports that batch copies are unsupported, the
+worker uses scatter with the configured stream priority.
+
+### Set the host memory budget
+
+Set `staging_gib` in `io.json` to limit the host memory used for KV
+transfers. Both backends count shared buffers once, then divide the
+remaining memory according to the KV layout. Allow additional memory
+for vLLM, the storage driver and the OS.
+
+For Qwen2.5-14B with the same TP on save and restore, workers split
+the remaining space evenly. Alignment and whole blocks can leave a
+small part of the budget unused.
+
+| GPUs | Total | Shared writes | Private per worker |
+| ---: | ---: | ---: | ---: |
+| 1 | 22 GiB | 1,008 MiB | 21,504 MiB |
+| 2 | 50 GiB | 1,008 MiB | 25,080 MiB |
+
+At TP=2, DeepSeek MLA can use a shared read pool. See the
+[io_uring](io_uring.md#staging-memory) and [SPDK](spdk.md#staging-memory)
+guides for the allocation on each backend.
+
+Keep the explicit `staging_gib` value in `io.json`. Setting it in both
+files is an error. If both files omit it, the service defaults to 50 GiB
+of private memory per worker, plus shared buffers.
+
+### Assign GPUs and CPUs
+
+Set `ranks` to the number of GPUs in the TP group. Assign one distinct
+I/O CPU per worker in `cores`, in the same order as `CUDA_VISIBLE_DEVICES`.
+Reserve another CPU for `snapshot_core`. Prefer CPUs on the same NUMA
+node as the GPUs and SSDs.
+
+| Setting | One GPU | Two GPUs |
+| --- | --- | --- |
+| `CUDA_VISIBLE_DEVICES` | `0` | `0,1` |
+| vLLM `--tensor-parallel-size` | `1` | `2` |
+| `io.json` → `ranks` | `1` | `2` |
+| `io.json` → `cores` | `[48]` | `[48, 49]` |
+| `io.json` → `snapshot_core` | `50` | `50` |
+
+The IDs are examples. Run `nvidia-smi topo -m` and `lscpu -e=CPU,NODE`
+on your host to choose local CPUs.
+
+### Schedule I/O
+
+`read_qd` limits outstanding operations **per worker**. A single
+application operation can become several device requests. Use
+`read_priority` to favor prefix restores over writes.
+
+| Setting | io_uring | SPDK |
+| --- | --- | --- |
+| `read_qd` | Default 32, range 1–128 | Default 4, range 1–256 |
+| `read_priority` | `true` uses software scheduling. | `true` requires NVMe weighted round robin (WRR) on every selected controller. |
+
+### Save the prefix index
+
+Both backends save a snapshot of the index that maps prompt prefixes
+to KV data on the SSD. A snapshot contains only the index. Keep the
+underlying KV data too.
+
+`snapshot_interval_ms` controls how often `ckv-meta` checks for changes
+to the index. The default is 5,000 ms. Wait for the snapshot message,
+stop vLLM and then stop `ckv-meta`. A crash can lose changes since the
+last completed snapshot. To check recovery, follow the restart steps for
+[io_uring](io_uring.md#5-restart-and-check-the-cache-hit) or
+[SPDK](spdk.md#5-restart-and-check-the-cache-hit).
+
+## Connect vLLM to CascadeKV
+
+In `connector.json`, keep `"kv_role": "kv_both"` so the same vLLM
+instance can save and restore prefixes. Set the following fields under
+`kv_connector_extra_config`.
+
+| Setting | What to set |
+| --- | --- |
+| `io_config` | Path to the same I/O profile you pass to `ckv-meta`. Use an absolute path if the services start in different directories. |
+| `metadata_socket` | The absolute socket path passed as the last argument to `ckv-meta`. |
+| `cache_namespace` | A stable name for this model and its weights. Use a separate namespace and pool when switching weights. |
+| `async_restore` | Defaults to `true`. vLLM can run other ready requests while a prefix loads. For synchronous restores, set `false` and start vLLM with `--no-async-scheduling`. |
+
+To reuse a prefix after a restart, keep the model path, revision, data
+type, page size, namespace and numeric `PYTHONHASHSEED` unchanged.
+
+## Offline calibration
+
+Both CUDA backends [choose a chunk size](#how-cascadekv-chooses-the-chunk-size)
+automatically on first use. To move that work out of startup, run
+`ckv-calibrate` once on the target hardware. Stop vLLM and `ckv-meta`
+first. Use an idle GPU and SSD, and write the result to a **new file**.
+
+Run the command for your backend from the repository root in terminal 1.
+
+**io_uring.** Use the [configuration directory](io_uring.md#2-configure-the-cache)
+from the quickstart. The probe needs 256 MiB of free scratch space.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 "$CKV_PREFIX/bin/ckv-calibrate" "$conf/io.json" > "$conf/io.calibrated.json"
+```
+
+**SPDK.** Use an [existing pool](spdk.md#5-restart-and-check-the-cache-hit)
+with exclusive access to the selected devices.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 ckv-calibrate "$conf/io.json" > "$conf/io.calibrated.json"
+```
+
+Once the command succeeds, use the absolute path of `io.calibrated.json`
+in **both** places. Set `io_config` in `connector.json` and pass the same
+file to `ckv-meta` when reopening the pool. Keep the socket path unchanged.
+For a benchmark, follow the [calibration example](../benchmarks/README.md#calibrate-before-launch).
+
+The CUDA default is `"auto_calibrate": true`. With automatic calibration
+disabled and no supplied or saved measurements, io_uring uses 1 MiB
+chunks capped at one block. SPDK uses built-in estimates.
+
+## How CascadeKV chooses the chunk size
+
+A **chunk** is the part of a KV block transferred in one I/O. Smaller
+chunks let the GPU start copying while the SSD reads the rest of the
+block. Larger chunks reduce the number of operations the CPU must manage.
+
+Check `selected=` in the tool output (KiB) or `chunk=` in the worker
+log (bytes). For example, `selected=1024 KiB` and `chunk=1048576`
+both mean 1 MiB. Recalibrate after changing devices, CPU placement or
+queue depth.
+
+<details>
+<summary>Calculation and rounding</summary>
+
+The tool measures SSD-to-host bandwidth, host-to-GPU bandwidth and the
+CPU time spent managing one transfer. It estimates the chunk size in
+bytes using
+
+$$
+D_* = \sqrt{D_{\mathrm{block}} \, T_{\mathrm{ctrl}} \, \max(B_{\mathrm{SSD}}, B_{\mathrm{H2D}})}
+$$
+
+Here $D_{\mathrm{block}}$ is the block size in bytes, $T_{\mathrm{ctrl}}$
+is the CPU overhead per chunk in seconds, and both bandwidths are in
+bytes per second. The tool uses aggregate SSD bandwidth for an array.
+Starting at the smallest eligible size, CascadeKV doubles the transfer
+size until it reaches the estimate. If the estimate falls between two
+sizes, it rounds up. If no size reaches the estimate, it uses the largest
+eligible size. A transfer never exceeds one KV block.
+
+One additional constraint keeps the choice within the SSD's fast range.
+By default, the probe considers consecutive sizes around the peak that
+reach at least 95% of the best measured mean read bandwidth.
+
+For the derivation, see Section 5.2 of the
+[CascadeKV paper at FAST '27](https://www.usenix.org/conference/fast27/presentation/yang-xinchen).
+The [shared sizing code](../cascadekv-core/include/ckv/chunk_sizing.h)
+also accounts for the upper end of the measured range.
+
+</details>

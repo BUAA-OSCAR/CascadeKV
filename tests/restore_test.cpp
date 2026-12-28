@@ -24,7 +24,7 @@
     }                                              \
   } while (false)
 
-#if defined(CKV_URING) && CUDART_VERSION >= 13000
+#if CUDART_VERSION >= 13000
 #include "cuda/backend.h"
 #include "uring_mock.h"
 #else
@@ -117,14 +117,12 @@ int main() {
                        : cascadekv_lane_create_serial(&client, slots, 2);
     CHECK(lane);
     int expected_peak = parts ? std::min(qd, 2 * parts) : 1;
-#ifdef CKV_URING
     // A 4 MiB budget allows only two 2 MiB reads even with QD 8.
     // Finishing both blocks requires returning credits after GPU retirement.
     if (parts == 4) {
       set_read_budget(lane, 4ull << 20);
       expected_peak = 2;
     }
-#endif
     for (bool short_read : {false, true}) {
       client.short_read = short_read;
       std::fill(gpu.begin(), gpu.end(), 0);
@@ -204,7 +202,7 @@ int main() {
   CHECK(tail_seen && rows[1].gpu.start < rows[0].burst);
   cascadekv_lane_destroy(lane);
   cascadekv_mla_queue_destroy(q);
-#if defined(CKV_URING) && CUDART_VERSION >= 13000
+#if CUDART_VERSION >= 13000
   {
     cascadekv::device::Layout layout{};
     auto stream = reinterpret_cast<cudaStream_t>(&layout);

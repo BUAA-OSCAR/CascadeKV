@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ckv/profile.h"
+#include "ckv/flight.h"
 #include "../calibration.h"
 
 #include <json-c/json.h>
@@ -50,12 +51,73 @@ Profile Profile::service(int argc, char** argv) {
   return from_config({json.get()}, argv[2], false);
 }
 
+uint32_t Profile::write_slots() const {
+  auto n = stage_count(capacity, block_bytes, shards());
+  if (staging_total)
+    n = std::min<uint64_t>(n, staging_total / 2 / (block_bytes * shards()));
+  return n;
+}
+
+// Only recovered blocks written at a smaller TP need shared source shards.
+// Keep the same-TP budget untouched. A flight ID has eight slot bits.
+Profile::SplitPlan Profile::split_plan(uint64_t recovered) const {
+  if (!pages() || !recovered) return {0, private_staging};
+  const auto stride = disk_bytes() + disk_bytes() / 4096 * sizeof(ReadFence);
+  const auto available = staging_total ? staging_total - write_slots() * disk_bytes()
+                                       : 2ull << 30;
+  const auto n = std::min<uint64_t>({256, recovered, available / 2 / stride});
+  if (!n) throw std::invalid_argument("insufficient staging for a shared KV block");
+  if (!staging_total) return {uint32_t(n), 0};
+  const auto per_rank = (available - n * stride) / ranks / staging_page * staging_page;
+  if (per_rank < block_bytes) throw std::invalid_argument("insufficient private staging");
+  return {uint32_t(n), per_rank / block_bytes * block_bytes};
+}
+
+static void plan_staging(Profile& p) {
+  if (p.replicated) p.mla_slots = window_count(p.capacity, p.block_bytes);
+  if (!p.staging_total) return;
+
+  // Charge each shared region once. Private mappings use 2 MiB huge pages.
+  auto rounded = [](uint64_t n) {
+    return (n + staging_page - 1) / staging_page * staging_page;
+  };
+  const auto writes = p.write_slots() * p.block_bytes * p.shards();
+  const auto minimum = rounded(p.block_bytes) * p.ranks;
+  if (!writes || rounded(writes) + minimum > p.staging_total)
+    throw std::invalid_argument("staging_gib must fit shared writes and a block per rank");
+  auto remaining = p.staging_total - rounded(writes);
+  if (p.replicated) {
+    // Keep space for a private fallback on every rank even with a small pool.
+    const auto slot = p.block_bytes + fence_count(p.block_bytes) * sizeof(ReadFence);
+    auto available = remaining - minimum;
+    if (rounded(slot) > available)
+      throw std::invalid_argument("staging_gib too small for shared MLA reads");
+    const auto limit = std::min(available, std::max(rounded(slot), remaining / 2));
+    p.mla_slots = std::min<uint64_t>(p.mla_slots, limit / staging_page * staging_page / slot);
+    remaining -= rounded(p.mla_slots * slot);
+  }
+  const auto per_rank = remaining / p.ranks / staging_page * staging_page;
+  p.private_staging = per_rank / p.block_bytes * p.block_bytes;
+}
+
 void Profile::load_storage(Config cfg, const char* path, bool fresh) {
   if (cfg.has("backend") && std::string_view(cfg.text("backend")) != "spdk")
     throw std::invalid_argument("expected spdk backend");
   if (!cfg.flag("allow_raw_nvme"))
     throw std::invalid_argument(
         "exclusive scratch NVMe access must be explicitly enabled");
+  // A byte count alone cannot prove that all ranks have identical data.
+  // Preserve existing raw pools unless the model describes the MLA layout.
+  if (cfg.has("model_config")) {
+    if (replicated && format != Format::Mla)
+      throw std::invalid_argument("replicated_mla requires an MLA model");
+    if (single_mla() && ranks > 1 && cfg.has("replicated_mla") && !replicated)
+      throw std::invalid_argument("remove replicated_mla=false for portable MLA");
+    replicated = primary_only();
+  } else {
+    format = Format::Other;  // original per-rank pool
+  }
+  capacity = cfg.capacity_blocks(disk_bytes() * disk_shards());
   recreate_blobstore = fresh;
   shm_id = cfg.number("shm_id", INT32_MAX);
   offset_bytes = cfg.number("offset_mib", 1ll << 30) << 20;
@@ -71,6 +133,7 @@ void Profile::load_storage(Config cfg, const char* path, bool fresh) {
       capacity >
           (UINT64_MAX - (offset_bytes * devices.size())) / block_bytes / ranks)
     throw std::invalid_argument("invalid NVMe geometry");
+  plan_staging(*this);
   sizing.ssd_count = devices.size();
   // Offline measurement ignores both the input estimates and sidecar.
   if (!path) return;
@@ -126,6 +189,13 @@ std::string Profile::storage_identity() const {
   auto geometry = *this;
   geometry.priority = false;
   geometry.shm_id = 0;
+  geometry.staging_total = geometry.kbudget_bytes = 0;
+  geometry.mla_restore_high_priority = geometry.mla_batch_dma = true;
+  if (portable()) {
+    geometry.block_bytes = disk_bytes();
+    geometry.ranks = 1;
+    geometry.replicated = false;
+  }
   return geometry.identity();
 }
 std::string Profile::identity() const {
@@ -134,6 +204,13 @@ std::string Profile::identity() const {
            std::to_string(offset_bytes) + "/" + std::to_string(priority) + "/" +
            std::to_string(replicated);
   for (const auto& addr : devices) s += "/" + addr;
+  if (staging_total)
+    s += "|staging-v1/" + std::to_string(staging_total) + "/" +
+         std::to_string(private_staging) + "/" + std::to_string(mla_slots);
+  if (portable()) s += pages() ? "|page-v1" : "|mla-v1";
+  if (kbudget_bytes) s += "|budget/" + std::to_string(kbudget_bytes);
+  if (!mla_restore_high_priority) s += "|mla-normal";
+  if (!mla_batch_dma) s += "|mla-scatter";
   return s + "|blobstore-index-v1";
 }
 }  // namespace ckv

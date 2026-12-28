@@ -79,12 +79,19 @@ class Directory {
       split_free = plan.windows;
       page_private = plan.private_bytes;
     }
+#else
+    if (cfg.pages()) {
+      auto count_split = std::count_if(rows.begin(), rows.end(),
+          [&](const IndexRow& row) { return (row.extents.at(0) >> 32) < cfg.ranks; });
+      const auto plan = cfg.split_plan(count_split);
+      device->prepare_splits(plan.slots);
+      window_readers.resize(plan.slots);
+      for (uint32_t i = 0; i < plan.slots; ++i) free_windows.push_back(i);
+    }
 #endif
     for (const auto& row : rows) {
       for (auto id : row.extents) {
-#ifdef CKV_URING
         id = cfg.physical(id);
-#endif
         if (!id || id > count || used[id - 1])
           throw std::runtime_error("invalid or duplicate SSD extent");
         used[id - 1] = true;
@@ -100,21 +107,15 @@ class Directory {
     for (uint32_t shard = 0; shard < cfg.disk_shards(); ++shard) {
       if (free_extents.empty())
         throw std::logic_error("SSD extent pool exhausted");
-#ifdef CKV_URING
       scratch.push_back(cfg.tagged(free_extents.back()));
-#else
-      scratch.push_back(free_extents.back());
-#endif
       free_extents.pop_back();
     }
     publication->map(slot, version, scratch);
   }
   void release_mapping(uint32_t slot) {
     publication->copy(slot, scratch);
-#ifdef CKV_URING
     if (cfg.pages())
       for (auto& ref : scratch) ref = cfg.physical(ref);
-#endif
     free_extents.insert(free_extents.end(), scratch.begin(), scratch.end());
     publication->unmap(slot);
   }
@@ -152,6 +153,10 @@ class Directory {
 #endif
     return window_index(flight);
   }
+  bool needs_window(uint32_t id, const Entry& e) const {
+    if (!cfg.pages()) return true;
+    return (publication->resolve(id, e.version, 0) >> 32) < cfg.ranks;
+  }
   Ticket pin(Peer& peer, uint32_t id) {
     auto& e = slots[id];
     if (e.stage) {
@@ -159,7 +164,7 @@ class Directory {
       if (!host.readers && e.keep_stage) reclaimable.erase(host.position);
       ++host.readers;
     } else {
-      if (!e.disk_readers && !e.flight && !free_windows.empty()) {
+      if (!e.disk_readers && !e.flight && !free_windows.empty() && needs_window(id, e)) {
 #ifdef CKV_URING
         if (cfg.mla_slots) {
           require(serial + 1 < (1ull << 46), "MLA lease generation exhausted");
@@ -388,27 +393,21 @@ class Directory {
           release_mapping(id);
           return false;
         });
-    if (cfg.replicated)
-      for (uint32_t i = 0; i < window_count(cfg.capacity, cfg.block_bytes); ++i)
-        free_windows.push_back(i);
-#ifdef CKV_URING
     if (cfg.mla_slots) {
       for (uint32_t i = 0; i < cfg.mla_slots; ++i) free_windows.push_back(i);
       std::fprintf(stderr, "CascadeKV MLA read pool slots=%u bytes=%lu\n",
                    cfg.mla_slots, cfg.mla_bytes());
     }
-#endif
     if (getrandom(&epoch, sizeof(epoch), 0) != sizeof(epoch))
       throw std::runtime_error("pool id failed");
     auto name = "shared-" + std::to_string(epoch);
     device = open_snapshot_device(cfg, name);
+#ifndef CKV_URING
+    device->page_tags = cfg.pages();
+#endif
     layout = cfg.identity();
     auto shards = cfg.shards();
-#ifdef CKV_URING
     stage_slots = cfg.write_slots();
-#else
-    stage_slots = stage_count(cfg.capacity, cfg.block_bytes, shards);
-#endif
     publication =
         std::make_unique<SharedTable>(stage_slots, shards, cfg.capacity, -1,
                                       cfg.disk_shards());
@@ -479,9 +478,9 @@ class Directory {
       require(model == fields[1], "model or KVCache layout mismatch");
       // All readers of a shared host slot must agree on the intervals
       // covered by its completion flags. Disk layout is independent of this.
-      if (cfg.replicated && rank >= 0) {
+      if ((cfg.replicated || cfg.pages()) && rank >= 0) {
         if (window_piece.empty()) window_piece = fields[3];
-        require(window_piece == fields[3], "inconsistent MLA read boundaries");
+        require(window_piece == fields[3], "inconsistent shared read boundaries");
       }
       // Each vLLM engine ID is unique. Never let a second process
       // acknowledge a crashed rank's outstanding reads or writes.
@@ -527,6 +526,9 @@ class Directory {
           if (!split_free) break;
           --split_free;
         }
+#else
+        if (cfg.pages() && !e.stage && !e.flight && free_windows.empty() &&
+            needs_window(it->second, e)) break;
 #endif
         response.push_back(pin(peer, it->second));
       }

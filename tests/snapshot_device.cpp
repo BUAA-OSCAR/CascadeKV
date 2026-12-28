@@ -18,7 +18,7 @@ class TestDevice final : public SnapshotDevice {
     fd =
         path ? open(path, O_RDWR | O_CREAT, 0600) : memfd_create("snapshot", 0);
     if (fd < 0 ||
-        ftruncate(fd, Snapshot::reserved(cfg.capacity, cfg.shards(), stripe)))
+        ftruncate(fd, Snapshot::reserved(cfg.capacity, cfg.disk_shards(), stripe)))
       throw std::runtime_error("cannot open test snapshot");
   }
   ~TestDevice() override { close(fd); }

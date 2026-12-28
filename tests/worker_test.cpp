@@ -183,6 +183,20 @@ extern "C" cudaError_t cudaStreamCreateWithFlags(cudaStream_t* s, unsigned) {
   *s = reinterpret_cast<cudaStream_t>(s);
   return cudaSuccess;
 }
+extern "C" cudaError_t cudaDeviceGetStreamPriorityRange(int* low, int* high) {
+  if (low) *low = 0;
+  if (high) *high = -1;
+  return cudaSuccess;
+}
+extern "C" cudaError_t cudaStreamCreateWithPriority(cudaStream_t* s, unsigned flags,
+                                                     int priority) {
+  if (priority != -1) return cudaErrorInvalidValue;
+  return cudaStreamCreateWithFlags(s, flags);
+}
+extern "C" cudaError_t cudaStreamGetPriority(cudaStream_t, int* priority) {
+  *priority = -1;
+  return cudaSuccess;
+}
 extern "C" cudaError_t cudaStreamDestroy(cudaStream_t) {
   return cudaSuccess;
 }

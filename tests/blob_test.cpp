@@ -181,6 +181,27 @@ int main() try {
       check(original[i].logical == reloaded[i].logical);
     }
   }
+  // A portable Qwen block stays one 48 MiB blob across TP changes.
+  cfg.format = Profile::Format::Pages;
+  cfg.capacity = 1;
+  cfg.ranks = 1;
+  cfg.block_bytes = 48ull << 20;
+  cfg.create_blobstore = true;
+  Memory pages(BlobPool::size(cfg));
+  BlobAddress addr{};
+  {
+    auto pool = BlobPool::open(cfg, pages, &addr);
+    std::memset(pages.media.data() + addr.logical, 0x5a, cfg.disk_bytes());
+  }
+  cfg.create_blobstore = false;
+  for (unsigned tp : {2, 4, 8, 1}) {
+    cfg.ranks = tp;
+    cfg.block_bytes = (48ull << 20) / tp;
+    BlobAddress next{};
+    auto pool = BlobPool::open(cfg, pages, &next);
+    check(next.id == addr.id && next.logical == addr.logical);
+    check(pages.media.at(next.logical + cfg.disk_bytes() - 1) == 0x5a);
+  }
   spdk_env_fini();
 } catch (const std::exception& e) {
   std::fprintf(stderr, "%s\n", e.what());

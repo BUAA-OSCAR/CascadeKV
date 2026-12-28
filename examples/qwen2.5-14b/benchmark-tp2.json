@@ -1,6 +1,6 @@
 {
-  "model_root": "/mnt/adminserver-nfsrdma/Model",
-  "scratch_mount": "/mnt/lmcache-raid0",
+  "model_root": "/models",
+  "scratch_mount": "/mnt/ssd",
   "numa_node": 1,
   "prompt_tokens": 100000,
   "io": {
@@ -12,7 +12,7 @@
       49
     ],
     "snapshot_core": 50,
-    "capacity": 21845,
+    "capacity_gib": 1024,
     "block_bytes": 25165824,
     "read_qd": 32,
     "read_priority": true,
@@ -28,7 +28,7 @@
     "max_model_len": 100256,
     "trust_remote_code": false
   },
-  "scratch_subdir": "ckv",
+  "scratch_subdir": "my-cache",
   "gpus": [
     6,
     7

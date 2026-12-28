@@ -20,9 +20,7 @@ struct Layout {
   bool scratch = false;
   bool pages = false;
   void init(const Geometry& g);
-#ifdef CKV_URING
   int probe_mla_dma(const void* pinned, Stream stream);
-#endif
   Queue* open(const Geometry&, const uint64_t* streams,
               const uint64_t* scratch_ids) const;
   int save(const Geometry&, const Op&, const int64_t* map, void* dst,

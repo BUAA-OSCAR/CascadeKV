@@ -20,52 +20,19 @@ ChunkSizingInputs measurements(Config cfg) {
   return params.sizing(params.number("ssd_count", 65536),
                        params.number("stripe_kib", 1 << 20));
 }
-// ckv-meta starts before vLLM. Check the model when available, otherwise
-// accept only the unique block geometries supported by the CUDA paths.
-// The connector and worker independently check the live KV tensors.
-Profile::Format kv_format(Config cfg, uint32_t tp, uint64_t bytes) {
-  constexpr uint64_t page_bytes = 256ull * 48 * 2 * 8 * 128 * 2;
-  constexpr uint64_t mla_bytes = 256ull * 27 * (512 + 64) * 2;
-  bool page = Profile::page_tp(tp) && bytes * tp == page_bytes;
-  bool mla = (tp == 1 || tp == 2) && bytes == mla_bytes;
-  if (cfg.has("model_config")) {
-    const std::filesystem::path path(cfg.text("model_config"));
-    if (!path.is_absolute())
-      throw std::invalid_argument("model_config must be an absolute path to config.json");
-    Json root(json_object_from_file(path.c_str()), json_object_put);
-    if (!root || !json_object_is_type(root.get(), json_type_object))
-      throw std::invalid_argument("cannot read model_config: " + path.string());
-    Config model{root.get()};
-    if (model.has("text_config")) model = {model.field("text_config", json_type_object)};
-    auto layers = model.number("num_hidden_layers", 65536);
-    if (model.has("kv_lora_rank")) {
-      page = false;
-      mla = mla && layers == 27 && model.number("kv_lora_rank", 65536) == 512 &&
-            model.number("qk_rope_head_dim", 65536) == 64;
-    } else {
-      mla = false;
-      auto heads = model.number("num_attention_heads", 65536);
-      const bool width = model.has("head_dim")
-          ? model.number("head_dim", 65536) == 128
-          : model.number("hidden_size", 1 << 24) == 128 * heads;
-      page = page && layers == 48 && width && heads % tp == 0 &&
-             model.number("num_key_value_heads", 65536) == 8;
-    }
-  }
-  if (page == mla)
-    throw std::invalid_argument("unsupported or mismatched KV structure, ranks or block_bytes");
-  return mla ? Profile::Format::Mla : Profile::Format::Pages;
-}
 }  // namespace
 
 // Cache measurements only. Chunk boundaries are a runtime scheduling choice.
 std::string Profile::validate_probe(int fd) const {
   Json obj(json_object_from_fd(fd), json_object_put);
   Config result{obj.get()};
-  if (!obj || storage_path != result.text("storage_path") ||
-      uint64_t(result.number("block_bytes", 1ll << 30)) != block_bytes)
+  if (!obj) throw std::runtime_error("invalid calibration output");
+  Profile probe{};
+  probe.resolve_kv(result);
+  if (storage_path != result.text("storage_path") ||
+      probe.block_bytes != block_bytes || probe.format != format)
     throw std::runtime_error("I/O profile changed during calibration");
-  if (result.number("ranks", 64) != ranks ||
+  if (probe.ranks != ranks ||
       (result.has("read_qd") ? result.number("read_qd", max_qd) : default_qd) != read_qd)
     throw std::runtime_error("rank count or queue depth changed during calibration");
   auto bytes = select_chunk_size(block_bytes, measurements(result)).bytes;
@@ -96,9 +63,9 @@ void Profile::load_storage(Config cfg, const char*, bool) {
   if (replicated) throw std::invalid_argument("replicated MLA requires SPDK");
   if (cfg.has("storage_layout"))
     throw std::invalid_argument("remove storage_layout; io_uring selects the layout from KV geometry");
-  format = kv_format(cfg, ranks, block_bytes);
-  if (cfg.has("staging_gib"))
-    staging_total = uint64_t(cfg.number("staging_gib", 1024)) << 30;
+  if (format == Format::Other)
+    throw std::invalid_argument("unsupported or mismatched KV structure, ranks or block_bytes");
+  capacity = cfg.capacity_blocks(disk_bytes());
   if (block_bytes * ranks > (1ull << 30) ||
       extent_count() > UINT64_MAX / disk_bytes())
     throw std::invalid_argument("invalid io_uring geometry");
@@ -141,11 +108,6 @@ void Profile::load_storage(Config cfg, const char*, bool) {
     if (!private_staging)
       throw std::invalid_argument("staging_gib must leave one private KV block per rank");
   }
-  if (cfg.has("mla_batch_dma")) mla_batch_dma = cfg.flag("mla_batch_dma");
-  if (cfg.has("mla_restore_high_priority"))
-    mla_restore_high_priority = cfg.flag("mla_restore_high_priority");
-  if (cfg.has("kbudget_mib"))
-    kbudget_bytes = uint64_t(cfg.number("kbudget_mib", INT32_MAX, 0)) << 20;
   if (cfg.has("auto_calibrate")) auto_calibrate = cfg.flag("auto_calibrate");
   // An explicit offline profile can retune an existing pool without rewriting it.
   try {
@@ -165,8 +127,6 @@ void Profile::load_storage(Config cfg, const char*, bool) {
       "\nFor the 1 MiB fallback, omit chunk_sizing and set auto_calibrate to false.");
   }
   if (!sizing.ssd_count) load_pool_calibration();
-  if (kbudget_bytes && kbudget_bytes < chunk_bytes())
-    throw std::invalid_argument("kbudget_mib must fit at least one chunk");
 }
 
 std::string Profile::calibration_name() const {

@@ -1,0 +1,7 @@
+{
+  "devices": ["YOUR_NVME_BDF"],
+  "offset_mib": 1024,
+  "shm_id": 7141,
+  "allow_raw_nvme": false,
+  "read_priority": false
+}

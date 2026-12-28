@@ -2,9 +2,7 @@
 #include "backend.h"
 #include "cuda/cross_layer.h"
 #include "cuda/mla.h"
-#ifdef CKV_URING
 #include "cuda/page_layout.h"
-#endif
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -20,7 +18,6 @@ void Layout::init(const Geometry& g) {
   scratch = mla;
 }
 
-#ifdef CKV_URING
 // Decide once before opening the queue. Never replay an in-flight restore.
 int Layout::probe_mla_dma(const void* pinned, Stream stream) {
   scratch = true;
@@ -52,7 +49,6 @@ int Layout::probe_mla_dma(const void* pinned, Stream stream) {
 #endif
   return cudaSuccess;
 }
-#endif
 
 Queue* Layout::open(const Geometry& g, const uint64_t* stream_ids,
                     const uint64_t* scratch_ids) const {
@@ -61,7 +57,6 @@ Queue* Layout::open(const Geometry& g, const uint64_t* stream_ids,
   const int cross_depth =
       g.async && (g.stage == Stage::Scheduler || g.stage == Stage::Full) ? 1
                                                                          : 4;
-#ifdef CKV_URING
   if (mla && !scratch) {
     if (g.layers > 64 || g.width > 65536) return nullptr;
     Transfer op{};
@@ -88,7 +83,6 @@ Queue* Layout::open(const Geometry& g, const uint64_t* stream_ids,
     op.device = g.device;
     return start_queue(op, g.device, kBatch, cross_depth, stream_ids, nullptr);
   }
-#endif
   return mla ? cascadekv_mla_queue_create_pipelined(
                    g.pools.data(), g.layers, g.width,
                    int64_t(g.blocks) * g.page, g.device, 4, stream_ids,
@@ -133,14 +127,12 @@ int Transfer::submit(TransferBlock* b, const TransferRange* ranges, int count,
     auto copy =
         batched ? cascadekv_cross_layer_dma_batch : cascadekv_cross_layer_dma;
     for (int i = 0; i < count; ++i) {
-#ifdef CKV_URING
       if (page_tp && b[i].writer_tp && int(b[i].writer_tp) != page_tp) {
         int rc = restore_pages(pool, b[i], ranges[i], page_tokens, page_tp,
                                rank, capacity, device, stream);
         if (rc) return rc;
         continue;
       }
-#endif
       if (ranges[i].bytes < 2ull * layers * width * b[i].tokens) {
         int rc = cascadekv_cross_layer_dma_range(
             pool, const_cast<void*>(b[i].host), b[i].slots, layers, b[i].tokens,

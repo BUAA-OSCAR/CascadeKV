@@ -414,12 +414,14 @@ void layouts() {
   auto dir = tmp.path / "files";
   auto config = tmp.path / "io.json";
   auto model = tmp.path / "config.json";
-  auto load = [&](unsigned tp, uint64_t bytes) {
+  auto load = [&](unsigned tp, uint64_t bytes,
+                  const char* size = R"(,"capacity":2)") {
     std::ofstream(config)
         << R"({"backend":"io_uring","storage_path":)" << dir
         << R"(,"model_config":)" << model
-        << R"(,"block_bytes":)" << bytes << R"(,"ranks":)" << tp
-        << R"(,"capacity":2,"cores":)" << (tp == 1 ? "[0]" : "[0,1]")
+        << (bytes ? ",\"block_bytes\":" + std::to_string(bytes) : "")
+        << R"(,"ranks":)" << tp
+        << size << R"(,"cores":)" << (tp == 1 ? "[0]" : "[0,1]")
         << R"(,"snapshot_core":2,"read_priority":true,"auto_calibrate":false})";
     return Profile::load(config.c_str());
   };
@@ -429,14 +431,27 @@ void layouts() {
     REQUIRE(rejected);
   };
   std::ofstream(model) << R"({"num_hidden_layers":48,"num_attention_heads":40,"hidden_size":5120,"num_key_value_heads":8})";
+  REQUIRE(load(2, 0).block_bytes == 24 * MiB);
   auto p = load(1, 48 * MiB);
   auto q = load(2, 24 * MiB);
   REQUIRE(p.pages() && p.storage_identity() == q.storage_identity());
+  auto one = load(1, 48 * MiB, R"(,"capacity_gib":1)");
+  REQUIRE(one.capacity == 21);
+  REQUIRE(one.storage_identity() == load(2, 24 * MiB, R"(,"capacity":21)").storage_identity());
+  REQUIRE(load(2, 24 * MiB, R"(,"capacity_gib":512)").capacity == 10922);
+  for (auto invalid : {"", R"(,"capacity":2,"capacity_gib":1)",
+                       R"(,"capacity_gib":0)", R"(,"capacity_gib":-1)",
+                       R"(,"capacity_gib":true)", R"(,"capacity_gib":0.5)",
+                       R"(,"capacity_gib":2147483648)", R"(,"capacity_gib":17179869184)"})
+    reject([&] { load(1, 48 * MiB, invalid); });
   reject([&] { load(1, 7962624); });
   reject([&] { load(1, 47 * MiB); });
   std::ofstream(model) << R"({"num_hidden_layers":48,"num_attention_heads":40,"head_dim":256,"num_key_value_heads":4})";
   reject([&] { load(1, 48 * MiB); });  // Same size, different KV shape.
   std::ofstream(model) << R"({"text_config":{"num_hidden_layers":27,"kv_lora_rank":512,"qk_rope_head_dim":64}})";
+  REQUIRE(load(1, 7962624, R"(,"capacity_gib":512)").capacity == 69042);
+  REQUIRE(load(2, 7962624, R"(,"capacity_gib":512)").capacity == 69042);
+  REQUIRE(load(2, 0).block_bytes == 7962624);
   auto mla = load(1, 7962624);
   REQUIRE(mla.single_mla() && load(2, 7962624).storage_identity() == mla.storage_identity());
   reject([&] { load(2, 24 * MiB); });

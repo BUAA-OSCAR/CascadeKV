@@ -332,12 +332,13 @@ extern "C" int ckv_get_layout(ckv_io_t* c, ckv_layout* out) {
           c->stage.base,
           c->stage.size,
           c->cfg.read_qd,
-          c->stride,
-          c->cfg.kbudget_bytes,
+          c->cfg.private_for(c->rank),
           c->cfg.mla_restore_high_priority,
           c->cfg.mla_batch_dma,
+          c->cfg.kbudget_bytes,
           c->cfg.single_mla(), c->cfg.pages(),
-          c->cfg.private_for(c->rank), c->cfg.primary_only()};
+          c->stride,
+          c->cfg.primary_only()};
   return 0;
 }
 extern "C" int ckv_split_map(ckv_io_t* c, uint64_t ref, void** addr) {

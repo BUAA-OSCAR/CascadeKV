@@ -54,6 +54,15 @@ std::vector<IndexRow> Snapshot::load(const std::string& legacy) {
     Record r;
     auto* src = bytes.data() + i * stride();
     std::memcpy(&r, src, sizeof(r));
+    // In page-v1 the high half of the key length records writer TP. Keep
+    // the entire 64-bit Blobstore ID intact, including its generation.
+    uint64_t writer = 0;
+    if (device.page_tags) {
+      writer = r.length >> 16;
+      if (!Profile::page_tp(writer) || shards != 1)
+        throw std::runtime_error("invalid snapshot writer TP");
+      r.length &= 0xffff;
+    }
     if (!r.version || r.version == UINT64_MAX || r.slot >= capacity ||
         taken[r.slot] || !r.length || r.length > sizeof(r.key) ||
         !keys.emplace(r.key, r.length).second)
@@ -67,6 +76,10 @@ std::vector<IndexRow> Snapshot::load(const std::string& legacy) {
       std::memcpy(&id, src, sizeof(id));
       src += sizeof(id);
       ref = device.runtime_id(id);
+      if (writer) {
+        if (!ref || ref > capacity) throw std::runtime_error("invalid page blob");
+        ref |= writer << 32;
+      }
     }
   }
   std::sort(rows.begin(), rows.end(),
@@ -95,12 +108,18 @@ void Snapshot::save(const std::vector<IndexRow>& rows) {
         row.key.size() > sizeof(Record::key) || row.extents.size() != shards)
       throw std::runtime_error("invalid snapshot row");
     Record r{row.version, row.slot, uint32_t(row.key.size()), {}};
+    if (device.page_tags) {
+      const auto tp = row.extents[0] >> 32;
+      if (shards != 1 || !Profile::page_tp(tp))
+        throw std::runtime_error("invalid page writer TP");
+      r.length |= uint32_t(tp) << 16;
+    }
     std::memcpy(r.key, row.key.data(), row.key.size());
     auto* dst = bytes.data() + i * stride();
     std::memcpy(dst, &r, sizeof(r));
     dst += sizeof(r);
     for (auto ref : row.extents) {
-      auto id = device.persistent_id(ref);
+      auto id = device.persistent_id(device.page_tags ? uint32_t(ref) : ref);
       std::memcpy(dst, &id, sizeof(id));
       dst += sizeof(id);
     }

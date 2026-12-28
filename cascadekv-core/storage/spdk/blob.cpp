@@ -22,10 +22,10 @@ constexpr uint64_t page = 4096;
 constexpr size_t buffer_bytes = 1u << 20;
 constexpr size_t batch = 32;
 uint64_t index_size(const Profile& p) {
-  return Snapshot::reserved(p.capacity, p.shards(), stripe);
+  return Snapshot::reserved(p.capacity, p.disk_shards(), stripe);
 }
 uint64_t index_clusters(const Profile& p) {
-  return (index_size(p) + p.block_bytes - 1) / p.block_bytes;
+  return (index_size(p) + p.disk_bytes() - 1) / p.disk_bytes();
 }
 uint32_t md_pages(const Profile& p) {
   if (p.extent_count() > UINT32_MAX - 256)
@@ -288,7 +288,7 @@ class Pool final : public BlobPool {
         });
     spdk_bs_opts opts{};
     spdk_bs_opts_init(&opts, sizeof(opts));
-    opts.cluster_sz = cfg.block_bytes;
+    opts.cluster_sz = cfg.disk_bytes();
     opts.num_md_pages = md_pages(cfg);
     opts.max_md_ops = 128;
     opts.clear_method = BS_CLEAR_WITH_NONE;
@@ -308,7 +308,7 @@ class Pool final : public BlobPool {
                   : "load Blobstore (check profile and range)");
     dev.scanning = false;
     bs = c.bs;
-    require(spdk_bs_get_cluster_size(bs) == cfg.block_bytes &&
+    require(spdk_bs_get_cluster_size(bs) == cfg.disk_bytes() &&
                 spdk_bs_get_io_unit_size(bs) == page,
             "wrong Blobstore geometry");
     if (fresh) create_data();
@@ -319,8 +319,8 @@ class Pool final : public BlobPool {
     std::unordered_set<uint64_t> occupied;
     for (size_t i = 0; i < found.size(); ++i) {
       auto loc = found[i];
-      require(loc.logical && loc.logical % cfg.block_bytes == 0 &&
-                  loc.logical <= dev.blockcnt * page - cfg.block_bytes &&
+      require(loc.logical && loc.logical % cfg.disk_bytes() == 0 &&
+                  loc.logical <= dev.blockcnt * page - cfg.disk_bytes() &&
                   occupied.insert(loc.logical).second &&
                   (!i || found[i - 1].id != loc.id),
               "invalid KVCache blob map");
@@ -330,7 +330,7 @@ class Pool final : public BlobPool {
                  "CascadeKV Blobstore %s blobs=%zu cluster=%lu super=%lu "
                  "first_id=%lu init_us=%ld\n",
                  fresh ? "initialized" : "loaded", found.size(),
-                 cfg.block_bytes, spdk_blob_get_id(index), map[0].id,
+                 cfg.disk_bytes(), spdk_blob_get_id(index), map[0].id,
                  std::chrono::duration_cast<std::chrono::microseconds>(
                      std::chrono::steady_clock::now() - started)
                      .count());
@@ -393,12 +393,12 @@ uint64_t BlobPool::size(const Profile& cfg) {
   const auto md = uint64_t(md_pages(cfg)) * page;
   // Leave room for Blobstore bitmaps, page padding and the index blob.
   const auto n = cfg.extent_count() + index_clusters(cfg) + 2 +
-                 (md + md / 128 + 16 * page) / cfg.block_bytes;
+                 (md + md / 128 + 16 * page) / cfg.disk_bytes();
   if (n > UINT32_MAX ||
       n > (UINT64_MAX - cfg.offset_bytes * cfg.devices.size()) /
-              cfg.block_bytes)
+              cfg.disk_bytes())
     throw std::invalid_argument("Blobstore capacity overflow");
-  return n * cfg.block_bytes;
+  return n * cfg.disk_bytes();
 }
 void BlobPool::complete(void* token, int status) {
   auto* cb = static_cast<spdk_bs_dev_cb_args*>(token);
