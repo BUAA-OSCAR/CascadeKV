@@ -70,8 +70,8 @@ void Profile::load_storage(Config cfg, const char* path) {
       capacity >
           (UINT64_MAX - (offset_bytes * devices.size())) / block_bytes / ranks)
     throw std::invalid_argument("invalid NVMe geometry");
-  sizing.ssd_count = devices.size();
-  // Offline measurement ignores both the input estimates and sidecar.
+  // Offline calibration measures the devices directly. Leave sizing empty
+  // until a complete set of measurements is available.
   if (!path) return;
 #ifdef CKV_HAS_CALIBRATOR
   constexpr bool default_probe = true;
@@ -79,7 +79,7 @@ void Profile::load_storage(Config cfg, const char* path) {
   constexpr bool default_probe = false;
 #endif
   const bool automatic = cfg.has("auto_calibrate") ? cfg.flag("auto_calibrate") : default_probe;
-  if (cfg.has("chunk_sizing")) {
+  if (cfg.has_chunk_measurements()) {
     sizing = Config{cfg.field("chunk_sizing", json_type_object)}.sizing(
         devices.size(), stripe / 1024);
   } else if (block_bytes >= stripe * devices.size()) {

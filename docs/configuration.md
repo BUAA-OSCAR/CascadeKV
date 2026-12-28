@@ -243,9 +243,11 @@ in **both** places. Set `io_config` in `connector.json` and pass the same
 file to `ckv-meta` when reopening the pool. Keep the socket path unchanged.
 For a benchmark, follow the [calibration example](../benchmarks/README.md#calibrate-before-launch).
 
-The CUDA default is `"auto_calibrate": true`. With automatic calibration
-disabled and no supplied or saved measurements, io_uring uses 1 MiB
-chunks capped at one block. SPDK uses built-in estimates.
+CUDA builds with a device probe enable automatic calibration by
+default. Both SPDK and io_uring use explicit `chunk_sizing` measurements
+first, then compatible saved measurements. With neither available and
+`"auto_calibrate": false`, both use 1 MiB chunks capped at one KV block.
+A failed calibration stops startup. It does not select the fallback.
 
 ## How CascadeKV chooses the chunk size
 

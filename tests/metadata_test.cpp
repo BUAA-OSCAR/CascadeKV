@@ -594,7 +594,7 @@ int main(int argc, char** argv) try {
   reject([&] { select_chunk_size(48u << 20, inputs); });
   Profile p{};
   p.block_bytes = 24u << 20;
-  p.sizing.ssd_count = 4;
+  p.sizing = {8, 24, 10, 1024, 4, 128};
   for (unsigned qd = 1; qd <= 256; ++qd) {
     p.read_qd = qd;
     auto limit = p.calibration_limit();
@@ -634,12 +634,14 @@ int main(int argc, char** argv) try {
   std::ofstream(profile) << config;
   auto automatic = Profile::load(profile.c_str());
   REQUIRE(!automatic.calibration_file.empty() && !automatic.create_blobstore);
-  automatic.sizing.dseq_kib = 128;
-  automatic.sizing.dseq_max_kib = 512;
+  REQUIRE(!automatic.sizing.ssd_count);
+  reject([&] { save_calibration(automatic); });
+  automatic.sizing = {6.865, 24.765, 2.159, 128, 1, 128, 512};
   save_calibration(automatic);
   auto cached = Profile::load(profile.c_str());
   REQUIRE(cached.calibration_file.empty());
-  REQUIRE(cached.chunk_bytes() == 512u << 10);
+  REQUIRE(cached.sizing.ssd_count == 1 && cached.chunk_bytes() == 512u << 10);
+  REQUIRE(cached.identity() == automatic.identity());
   REQUIRE(cached.storage_identity() == automatic.storage_identity());
   config.at(config.find(",\"auto_calibrate") - 1) = '2';  // change read_qd
   std::ofstream(profile) << config;

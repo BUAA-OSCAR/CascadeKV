@@ -2,6 +2,7 @@
 #include "model_fixture.h"
 #include "ckv/snapshot.h"
 #include "snapshot_format.h"
+#include "claims.h"
 
 #include <cstring>
 #include <stdexcept>
@@ -51,6 +52,34 @@ struct Disk : SnapshotDevice {
     std::memcpy(data.data() + offset, p, n);
   }
 };
+void calibrated_claims() {
+  auto id = std::to_string(getpid());
+  Profile p{};
+  p.block_bytes = 48ull << 20;
+  p.ranks = 1;
+  p.capacity = 20;
+  p.read_qd = 16;
+  p.shm_id = 0x80000000u + getpid();  // Outside the profile's valid ID range.
+  p.devices = {"test-" + id};
+  const auto pool = "shared-" + id;
+  auto before = p;
+  {
+    Claims primary;
+    primary.acquire(p, pool, true);
+    reject([&] { Claims{}.acquire(p, pool, false); });
+    p.sizing = {6.865, 24.765, 2.159, 128, 1, 128, 8192};
+    check(before.chunk_bytes() != p.chunk_bytes());
+    primary.publish(p, pool);
+    Claims worker;
+    worker.acquire(p, pool, false);
+    reject([&] { Claims{}.acquire(before, pool, false); });
+    reject([&] { Claims{}.acquire(p, pool + "-other", false); });
+    reject([&] { Claims{}.acquire(p, pool, true); });
+  }
+  reject([&] { Claims{}.acquire(p, pool, false); });
+  unlink(("/dev/shm/ckv-group-" + std::to_string(p.shm_id)).c_str());
+  unlink(("/dev/shm/ckv-disk-test-" + id).c_str());
+}
 void config() {
   TestModel model;
   auto path = std::filesystem::temp_directory_path() /
@@ -84,6 +113,7 @@ void config() {
 }
 }  // namespace
 int main() {
+  calibrated_claims();
   config();
   const std::string key("a\0z", 3);
   Disk disk;

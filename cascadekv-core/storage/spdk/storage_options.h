@@ -20,7 +20,7 @@ struct StorageOptions {
   uint64_t offset_bytes = 0;
   bool create_blobstore = false;    // Refuse an existing Blobstore signature.
   std::string calibration_file;
-  ChunkSizingInputs sizing{22, 24, 20, 1024, 1, 128};
+  ChunkSizingInputs sizing{};
 };
 inline uint64_t fence_count(uint64_t block) { return 1 + (block - 1) / stripe; }
 struct Address {

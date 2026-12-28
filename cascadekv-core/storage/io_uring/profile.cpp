@@ -64,15 +64,9 @@ void Profile::load_storage(Config cfg, const char*) {
   if (cfg.has("auto_calibrate")) auto_calibrate = cfg.flag("auto_calibrate");
   // An explicit offline profile can retune an existing pool without rewriting it.
   try {
-    if (cfg.has("chunk_sizing")) {
-      Config params{cfg.field("chunk_sizing", json_type_object)};
-      if (params.has("method") &&
-          std::string_view(params.text("method")) != "calibrated")
-        throw std::invalid_argument("unsupported chunk_sizing method");
-      if (json_object_object_length(params.obj) > int(params.has("method"))) {
-        sizing = measurements(cfg);
-        chunk_bytes();
-      }
+    if (cfg.has_chunk_measurements()) {
+      sizing = measurements(cfg);
+      chunk_bytes();
     }
   } catch (const std::invalid_argument& e) {
     throw std::invalid_argument(std::string(e.what()) +

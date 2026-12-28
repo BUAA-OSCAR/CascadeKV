@@ -187,7 +187,7 @@ struct ckv_io final : ckv::BlobDisk {
     boot.wait();
     core = std::make_unique<ckv::Claim>("core-" + cpu);
     core->exclusive();
-    claims.acquire(cfg, pool);
+    claims.acquire(cfg, pool, metadata);
     allowed.resize(cfg.devices.size());
     drives.resize(cfg.devices.size());
     for (size_t i = 0; i < cfg.devices.size(); ++i) {
@@ -274,6 +274,9 @@ struct ckv_io final : ckv::BlobDisk {
         }
       }
 #endif
+      // Automatic calibration can change chunk_bytes(), part of identity().
+      // Offline calibration never admits secondaries.
+      if (!offline) claims.publish(cfg, pool);
       read_bytes.store(0);
     }
     if (!offline && cfg.primary_only()) init_shared(cfg.staging.mla_slots);

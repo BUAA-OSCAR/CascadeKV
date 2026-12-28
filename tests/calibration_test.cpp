@@ -57,6 +57,31 @@ void lifecycle() {
   }
   for (unsigned tp : {3u, 5u, 6u, 7u, 16u})
     reject([&] { profile(tp, model.mla(27, 512, 64)); });
+  for (bool replicated : {false, true}) {
+    auto plain = budget(replicated, R"(,"auto_calibrate":false)");
+    check(!plain.sizing.ssd_count && plain.calibration_file.empty());
+    check(plain.chunk_bytes() == MiB);
+    auto tiny = budget(replicated, R"(,"auto_calibrate":false)", MiB / 2);
+    check(tiny.chunk_bytes() == tiny.block_bytes && tiny.block_bytes < MiB);
+  }
+  auto empty = budget(false, R"(,"auto_calibrate":false,"chunk_sizing":{})");
+  check(empty.chunk_bytes() == MiB && empty.calibration_file.empty());
+  auto pending = budget(false,
+      R"(,"auto_calibrate":true,"chunk_sizing":{"method":"calibrated"})");
+  check(!pending.sizing.ssd_count && !pending.calibration_file.empty());
+  auto measured = budget(false, R"(,"auto_calibrate":true,"chunk_sizing":{)"
+      R"("ssd_gib_s":6.865,"h2d_gib_s":24.765,"control_us":2.159,)"
+      R"("dseq_kib":128,"dseq_max_kib":8192})", 48 * MiB);
+  check(measured.calibration_file.empty() && measured.sizing.ssd_count == 1);
+  check(measured.chunk_bytes() == 2 * MiB);
+  // ckv-calibrate must ignore previous measurements and probe from scratch.
+  Json input(json_object_from_file(path), json_object_put);
+  check(bool(input));
+  auto offline = Profile::from_config({input.get()}, nullptr);
+  check(!offline.sizing.ssd_count && offline.calibration_file.empty());
+  check(offline.devices == measured.devices);
+  reject([&] { budget(false, R"(,"chunk_sizing":{"control_us":1})"); });
+  reject([&] { budget(false, R"(,"chunk_sizing":{"method":"legacy"})"); });
   check(budget(false).capacity == 64);
   check(budget(true).capacity == 128);
   auto unbounded = budget(false);

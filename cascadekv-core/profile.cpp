@@ -2,6 +2,7 @@
 #include "ckv/profile.h"
 #include "storage/calibration.h"
 #include <set>
+#include <string_view>
 
 namespace ckv {
 json_object* Config::field(const char* key, json_type type) const {
@@ -29,6 +30,16 @@ uint32_t Config::capacity_blocks(uint64_t logical_bytes) const {
   if (blocks == 0 || blocks > INT32_MAX)
     throw std::invalid_argument("capacity_gib must fit 1 to 2147483647 logical KV blocks");
   return static_cast<uint32_t>(blocks);
+}
+
+bool Config::has_chunk_measurements() const {
+  if (!has("chunk_sizing")) return false;
+  Config params{field("chunk_sizing", json_type_object)};
+  const bool method = params.has("method");
+  if (method && std::string_view(params.text("method")) != "calibrated")
+    throw std::invalid_argument("unsupported chunk_sizing method");
+  // Empty or method-only profiles still need cached or fresh measurements.
+  return json_object_object_length(params.obj) > int(method);
 }
 
 ChunkSizingInputs Config::sizing(uint64_t members, uint64_t stripe_kib) const {
@@ -91,7 +102,7 @@ Profile Profile::from_config(Config cfg, const char* path) {
   }
   p.load_storage(cfg, path);
   p.staging = StagingPlan::make(p, cfg);
-  p.chunk_bytes();
+  if (p.sizing.ssd_count) p.chunk_bytes();
   return p;
 }
 
