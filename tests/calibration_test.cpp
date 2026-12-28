@@ -38,6 +38,25 @@ void lifecycle() {
             << extra << "}";
         return Profile::load(path);
       };
+  auto profile = [&](unsigned tp, const std::filesystem::path& config) {
+    std::ofstream out(path);
+    out << R"({"devices":["ffff:ff:1f.7"],"cores":[)";
+    for (unsigned i = 0; i < tp; ++i) out << (i ? "," : "") << i;
+    out << R"(],"snapshot_core":)" << tp << R"(,"ranks":)" << tp
+        << R"(,"capacity_gib":1,"shm_id":1,"model_config":)" << config
+        << R"(,"offset_mib":1,"allow_raw_nvme":true,"read_priority":false})";
+    out.close();
+    return Profile::load(path);
+  };
+  auto mla = profile(1, model.mla(27, 512, 64));
+  for (unsigned tp : {1u, 2u, 4u, 8u}) {
+    check(profile(tp, model.gqa(48, 8, 128)).pages());
+    auto session = profile(tp, model.mla(27, 512, 64));
+    check(session.single_mla() && session.shards() == 1);
+    check(session.storage_identity() == mla.storage_identity());
+  }
+  for (unsigned tp : {3u, 5u, 6u, 7u, 16u})
+    reject([&] { profile(tp, model.mla(27, 512, 64)); });
   check(budget(false).capacity == 64);
   check(budget(true).capacity == 128);
   auto unbounded = budget(false);

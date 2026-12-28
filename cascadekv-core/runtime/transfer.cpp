@@ -15,7 +15,6 @@
 
 namespace cascadekv {
 using Lock = std::unique_lock<std::mutex>;
-constexpr int kStreams = 2;
 
 int64_t Now() {
   using namespace std::chrono;
@@ -84,7 +83,7 @@ struct Flight {
 };
 
 struct Pipeline {
-  Flight slots[kMaxDepth];
+  Flight slots[std::max(kDualStreamDepth, kMlaBatchDepth)];
   std::condition_variable recorded, space;
   uint64_t issued = 0, retired = 0;
   bool sealed = false;
@@ -92,15 +91,15 @@ struct Pipeline {
 
 struct Queue {
   int depth = 1;
-  Pipeline pipes[kStreams];
-  std::thread waiters[kStreams];
+  Pipeline pipes[kMaxStreams];
+  std::thread waiters[kMaxStreams];
   device::Transfer transfer;
   int device, batch;
   std::mutex mu;
   std::condition_variable ready;
   Fifo pending;
   bool stopping = false;
-  std::thread workers[kStreams];
+  std::thread workers[kMaxStreams];
 
   ~Queue() {
     {
@@ -645,14 +644,19 @@ extern "C" int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle,
 
 Queue* device::start_queue(const Transfer& transfer, int id, int batch,
                            int depth, const uint64_t* streams,
-                           const uint64_t* scratch) {
+                           const uint64_t* scratch, int stream_count) {
+  if (!streams || stream_count < 1 || stream_count > kMaxStreams || depth < 1 ||
+      depth > (stream_count == 1 ? kMlaBatchDepth : kDualStreamDepth))
+    return nullptr;
+  for (int i = 0; i < stream_count; ++i)
+    if (!streams[i]) return nullptr;
   auto owner = std::make_unique<Queue>();
   auto* q = owner.get();
   q->transfer = transfer;
   q->device = id;
   q->batch = batch;
   q->depth = depth;
-  for (int i = 0; i < kStreams; ++i) {
+  for (int i = 0; i < stream_count; ++i) {
     auto stream = reinterpret_cast<device::Stream>(streams[i]);
     if (q->depth > 1) q->waiters[i] = std::thread(&Queue::Retire, q, i, stream);
     q->workers[i] =

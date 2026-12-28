@@ -116,8 +116,8 @@ struct Worker::State {
     auto offset = shard * bytes;
     return {uintptr_t(write_base) + offset, CKV_WRITE_REGION, offset};
   }
-  device::Stream streams[2]{};
-  void* scratch[2]{};
+  device::Stream streams[kMaxStreams]{};
+  void* scratch[kMaxStreams]{};
   std::unique_ptr<CpuBarrier> barrier;
   std::mutex mutex;
   std::condition_variable space;
@@ -164,8 +164,9 @@ struct Worker::State {
         // A reused ring event can only strengthen the dependency: its
         // producer waits for the previous outbound copy before re-recording.
         for (auto stream : streams)
-          check(device::wait_on(stream, copy.guard), "protect snapshot source");
-        copy.guard = nullptr;  // both streams order all later copies
+          if (stream)
+            check(device::wait_on(stream, copy.guard), "protect snapshot source");
+        copy.guard = nullptr;
       }
     }
   }
@@ -184,7 +185,7 @@ struct Worker::State {
 
   // One file per rank. R/W are NVMe operations. S and B mark staging and
   // batch release. G records GPU queue, submission and fence observation.
-  // Use monotonic timestamps so both ranks share a timeline.
+  // Use monotonic timestamps so all ranks share a timeline.
   void record(char kind, uint64_t size, long long queued, long long start,
               long long end) {
     if (std::fprintf(trace.get(), "%c,%llu,%lld,%lld,%lld\n", kind,
@@ -301,10 +302,11 @@ struct Worker::State {
                  : cascadekv_lane_create_serial(client, slots.data(),
                                                 slots.size());
     if (!lane) throw std::runtime_error("cannot allocate read lane");
-    uint64_t stream_ids[2];
-    uint64_t scratch_ids[2]{};
+    uint64_t stream_ids[kMaxStreams]{};
+    uint64_t scratch_ids[kMaxStreams]{};
     const auto* probe = base ? base : shared_base;
-    for (int i = 0; i < 2; ++i) {
+    // Stream 0 probes batch DMA before the backend decides if it needs more.
+    for (int i = 0; i < layout.restore_streams(); ++i) {
       check(
           layout.restore_stream(&streams[i], g, plan, i == 0 ? probe : nullptr),
           "initialize restore stream");
@@ -681,8 +683,8 @@ struct Worker::State {
     }
   }
 
-  // Admit in scheduler order on both ranks. Otherwise two differently ordered
-  // CPU barriers can each hold all staging while waiting on the other rank.
+  // Admit in scheduler order on every rank. Otherwise differently ordered
+  // CPU barriers can hold all staging while waiting for each other.
   void read_loop(int id) noexcept {
     try {
       for (;;) {
@@ -811,7 +813,7 @@ void Worker::save(const std::vector<Op>& writes, uint64_t stream_id) {
         } else {
           for (auto h2d : s->streams) {
             if (rc != 0) break;
-            rc = device::wait_on(h2d, pages_ready);
+            if (h2d) rc = device::wait_on(h2d, pages_ready);
           }
         }
         check(rc, "order restore after save");

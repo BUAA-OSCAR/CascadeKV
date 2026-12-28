@@ -29,7 +29,8 @@ int Layout::restore_stream(Stream* stream, const Geometry&,
 
 Queue* Layout::open(const Geometry& g, const uint64_t* streams,
                     const uint64_t*) const {
-  return start_queue({&planes}, g.device, kBatch, kMaxDepth, streams, nullptr);
+  return start_queue({&planes}, g.device, kBatch, kDualStreamDepth, streams,
+                     nullptr);
 }
 
 int Layout::save(const Geometry&, const Op&, const int64_t* map, void* dst,

@@ -40,9 +40,11 @@ int Layout::restore_stream(Stream* stream, const Geometry& g,
   }
   std::fprintf(
       stderr,
-      "CascadeKV rank %d MLA restore=%s priority=%d scratch_bytes=%lu\n",
+      "CascadeKV rank %d MLA restore=%s priority=%d scratch_bytes=%lu "
+      "streams=%d depth=%d\n",
       g.rank, scratch ? "scatter" : "batch_dma", priority,
-      scratch ? 2 * bytes : 0);
+      scratch ? restore_streams() * bytes : 0, restore_streams(),
+      scratch ? kDualStreamDepth : kMlaBatchDepth);
   return 0;
 }
 
@@ -81,8 +83,9 @@ Queue* Layout::open(const Geometry& g, const uint64_t* stream_ids,
   // During async prefill, let vLLM's small block-table copies run between
   // KV batches. Each cross-layer stream waits for its own batch to finish.
   const int cross_depth =
-      g.async && (g.stage == Stage::Scheduler || g.stage == Stage::Full) ? 1
-                                                                         : 4;
+      g.async && (g.stage == Stage::Scheduler || g.stage == Stage::Full)
+          ? 1
+          : kDualStreamDepth;
   if (mla && !scratch) {
     if (g.layers > 64 || g.width > 65536) return nullptr;
     Transfer op{};
@@ -92,7 +95,9 @@ Queue* Layout::open(const Geometry& g, const uint64_t* stream_ids,
     op.capacity = int64_t(g.blocks) * g.page;
     op.device = g.device;
     op.mla_batch_dma = true;
-    return start_queue(op, g.device, 4, 4, stream_ids, nullptr);
+    // Keep fragmented MLA batch copies ordered on one stream per GPU.
+    return start_queue(op, g.device, kBatch, kMlaBatchDepth, stream_ids,
+                       nullptr, restore_streams());
   }
   if (!mla) {
     Transfer op{};
@@ -109,7 +114,7 @@ Queue* Layout::open(const Geometry& g, const uint64_t* stream_ids,
   }
   return cascadekv_mla_queue_create_pipelined(
       g.pools.data(), g.layers, g.width, int64_t(g.blocks) * g.page, g.device,
-      4, stream_ids, scratch_ids, bytes, 4);
+      kBatch, stream_ids, scratch_ids, bytes, kDualStreamDepth);
 }
 
 int Layout::save(const Geometry& g, const Op& op, const int64_t* map,
@@ -188,7 +193,7 @@ static Queue* CreateQueue(void* pool, int64_t page_tokens, bool batched,
                           int64_t capacity, int device, int batch,
                           const uint64_t* streams, const uint64_t* scratch,
                           int64_t bytes, int depth) {
-  if (depth < 1 || depth > kMaxDepth) return nullptr;
+  if (depth < 1 || depth > kDualStreamDepth) return nullptr;
   if (!streams || layers <= 0 || width <= 0 || width > 65536 || capacity <= 0 ||
       batch < 1 || batch > kBatch || !streams[0] || !streams[1] ||
       streams[0] == streams[1])

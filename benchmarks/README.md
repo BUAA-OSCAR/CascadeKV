@@ -11,7 +11,7 @@ NVMe. Both baselines use a mounted SSD.
 
 | `--system` | Storage | Host memory |
 | --- | --- | --- |
-| `cascadekv` (default) | [io_uring](#io_uring) by default, or [SPDK](#spdk) with `--spdk-profile` | 22 GiB total for TP=1 or 50 GiB total for TP=2 |
+| `cascadekv` (default) | [io_uring](#io_uring) by default, or [SPDK](#spdk) with `--spdk-profile` | 22 GiB total for TP=1 or 50 GiB total for TP=2, 4 or 8 |
 | `lmcache` | LMCache Disk with direct I/O requested | 50 GiB per rank |
 | `mooncake` | Mooncake Store with SSD offload through LMCacheConnectorV1 | Per rank, 10 GiB for LMCache, 38 GiB for the store and 1 GiB each for client and offload buffers |
 
@@ -38,7 +38,12 @@ echo "$work"
 bash "$ex/run-vllm.sh" --config "$work/input.json" --workload vllm_benchmark --dry-run
 ```
 
-Use `benchmark-tp2.json` for two GPUs. Set `io.model_config` to the
+Use `benchmark-tp2.json` for two GPUs. DeepSeek also has templates for
+[four GPUs](../examples/deepseek-v2-lite/benchmark-tp4.json) and
+[eight GPUs](../examples/deepseek-v2-lite/benchmark-tp8.json).
+They use consecutive GPU and I/O core IDs starting at 0, the next core
+for snapshots and NUMA node 0. Adjust placement to match your host.
+Set `io.model_config` to the
 absolute path of the model’s `config.json`. Both the runner and the
 offline calibrator read this file. To try another supported model,
 copy a template and use `bash benchmarks/run-vllm.sh --model /models/llama --config "$work/input.json" --dry-run`.

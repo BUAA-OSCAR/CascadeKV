@@ -9,6 +9,11 @@ import time
 from contextlib import contextmanager
 
 
+def validate_tp(tp):
+    if type(tp) is not int or tp not in (1, 2, 4, 8):
+        raise ValueError("CascadeKV requires TP 1, 2, 4 or 8")
+
+
 def read(path):
     return json.loads(path.read_text())
 

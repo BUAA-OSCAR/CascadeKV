@@ -15,7 +15,7 @@ from pathlib import Path
 import bandwidth
 import baselines
 import replay
-from common import port_open, process, read, wait_for, write
+from common import port_open, process, read, validate_tp, wait_for, write
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -89,6 +89,8 @@ def configure(cfg, out, pool, socket, model="qwen2.5", system="cascadekv", workl
         raise ValueError("invalid storage backend or file path")
     devices = [str(i) for i in cfg["gpus"]] if "gpus" in cfg else [str(cfg["gpu"])]
     tp = io["ranks"]
+    if system == "cascadekv":
+        validate_tp(tp)
     if (
         not devices
         or len(devices) != tp

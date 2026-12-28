@@ -395,18 +395,71 @@ void staging_budget() {
   }
 }
 
+// A pooled MLA chunk has one reader and three followers, regardless of
+// submission order. A full block includes a short final chunk.
+void shared_mla(unsigned tp) {
+  Scratch tmp;
+  TestModel model;
+  auto path = tmp.path / "io.json";
+  std::ofstream out(path);
+  out << R"({"backend":"io_uring","storage_path":)" << (tmp.path / "pool")
+      << R"(,"model_config":)" << model.mla(27, 512, 64)
+      << R"(,"capacity":2,"ranks":)" << tp << R"(,"cores":[)";
+  for (unsigned i = 0; i < tp; ++i) out << (i ? "," : "") << i;
+  out << R"(],"snapshot_core":)" << tp
+      << R"(,"read_priority":true,"auto_calibrate":false})";
+  out.close();
+  auto cfg = Profile::load(path.c_str());
+  auto name = "mla-" + std::to_string(tp) + "-" + std::to_string(getpid());
+  auto device = open_snapshot_device(cfg, name);
+  std::vector<std::unique_ptr<ckv_io_t, decltype(&ckv_close)>> ranks;
+  for (unsigned r = 0; r < cfg.ranks; ++r) {
+    ckv_io_t* io = nullptr;
+    REQUIRE(!ckv_open(path.c_str(), r, cfg.ranks, name.c_str(), &io));
+    ranks.emplace_back(io, ckv_close);
+  }
+  const auto chunk = cfg.chunk_bytes();
+  constexpr uint64_t region = 1ull << 16;  // First lease of shared slot 0.
+  uint64_t remaining = 0;
+  for (uint64_t pos = 0; pos < cfg.block_bytes; pos += chunk) {
+    const auto length = std::min(chunk, cfg.block_bytes - pos);
+    const auto owner = (1 + pos / chunk) % tp;
+    for (unsigned r = 0; r < ranks.size(); ++r) {
+      uint64_t id;
+      REQUIRE(!ckv_read(ranks[r].get(), 1, region, pos, pos, length, &id));
+      REQUIRE(bool(id & CKV_MLA_WAITER) == (r != owner));
+      ++remaining;
+    }
+  }
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (remaining) {
+    REQUIRE(std::chrono::steady_clock::now() < deadline);
+    for (const auto& io : ranks) {
+      ckv_result result{};
+      int n = ckv_poll(io.get(), &result, 1);
+      REQUIRE(n >= 0 && !result.status);
+      remaining -= n;
+    }
+  }
+  uint64_t bytes = 0;
+  for (const auto& io : ranks) bytes += ckv_read_bytes(io.get());
+  REQUIRE(bytes == cfg.block_bytes);
+}
+
 void layouts() {
   Scratch tmp;
   auto dir = tmp.path / "files";
   auto config = tmp.path / "io.json";
   auto model = tmp.path / "config.json";
   auto load = [&](unsigned tp, const char* size = R"(,"capacity":2)") {
-    std::ofstream(config)
-        << R"({"backend":"io_uring","storage_path":)" << dir
-        << R"(,"model_config":)" << model
-        << R"(,"ranks":)" << tp
-        << size << R"(,"cores":)" << (tp == 1 ? "[0]" : "[0,1]")
-        << R"(,"snapshot_core":2,"read_priority":true,"auto_calibrate":false})";
+    std::ofstream out(config);
+    out << R"({"backend":"io_uring","storage_path":)" << dir
+        << R"(,"model_config":)" << model << R"(,"ranks":)" << tp
+        << size << R"(,"cores":[)";
+    for (unsigned i = 0; i < tp; ++i) out << (i ? "," : "") << i;
+    out << R"(],"snapshot_core":)" << tp
+        << R"(,"read_priority":true,"auto_calibrate":false})";
+    out.close();
     return Profile::load(config.c_str());
   };
   auto reject = [&](auto op) {
@@ -457,8 +510,31 @@ void layouts() {
   REQUIRE(load(2, R"(,"capacity_gib":512)").capacity == 69042);
   REQUIRE(load(2).block_bytes == 7962624);
   auto mla = load(1);
-  REQUIRE(mla.single_mla() &&
-          load(2).storage_identity() == mla.storage_identity());
+  REQUIRE(mla.single_mla() && mla.tagged(1) == 1);
+  for (unsigned tp : {2u, 4u, 8u}) {
+    auto multi = load(tp);
+    REQUIRE(multi.single_mla() && multi.primary_only() && multi.shards() == 1);
+    REQUIRE(multi.disk_bytes() == mla.disk_bytes() && multi.staging.mla_slots > 0);
+    REQUIRE(multi.storage_identity() == mla.storage_identity());
+    REQUIRE(multi.tagged(1) == mla.tagged(1));
+    REQUIRE(load(tp, R"(,"capacity_gib":512)").capacity == 69042);
+    for (unsigned rank = 1; rank < tp; ++rank) REQUIRE(multi.private_for(rank) == 0);
+  }
+  for (unsigned tp : {3u, 5u, 6u, 7u, 16u}) reject([&] { load(tp); });
+  // Open the same MLA snapshot at a different TP in both directions.
+  for (unsigned tp : {4u, 8u, 2u, 1u}) {
+    auto session = load(tp);
+    session.storage_path = (tmp.path / "restart").string();
+    auto device = open_snapshot_device(session, "restart-" + std::to_string(getpid()));
+    Snapshot snapshot(*device, session.capacity, session.storage_identity());
+    auto rows = snapshot.load();
+    if (tp == 4) {
+      REQUIRE(rows.empty());
+      snapshot.save({{0, 1, "prefix", session.tagged(1)}});
+    } else {
+      REQUIRE(rows.size() == 1 && rows[0].key == "prefix" && rows[0].extent == 1);
+    }
+  }
   std::ofstream(model)
       << R"({"num_hidden_layers":27,"kv_lora_rank":448,"qk_rope_head_dim":128})";
   auto split = load(2);
@@ -475,6 +551,7 @@ void layouts() {
 }
 int main() try {
   layouts();
+  for (unsigned tp : {2u, 4u, 8u}) shared_mla(tp);
   staging_budget();
   run(48 * MiB, MiB, 21);
   run(48 * MiB, 2 * MiB, 21, 4);

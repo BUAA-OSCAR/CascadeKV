@@ -191,13 +191,38 @@ int main() {
   cascadekv_queue_destroy(q);
   {
     cascadekv::device::Layout layout{};
+    layout.mla = true;
     auto stream = reinterpret_cast<cudaStream_t>(&layout);
     CHECK(layout.probe_mla_dma(host.data(), stream) == cudaSuccess);
-    CHECK(!layout.scratch);
+    CHECK(!layout.scratch && layout.restore_streams() == 1);
+
+    // One submitter and one completion thread per simulated TP rank.
+    Queue* queues[4]{};
+    for (int rank = 0; rank < 4; ++rank) {
+      Geometry g{};
+      g.rank = g.device = rank;
+      g.ranks = 4;
+      g.layers = 27;
+      g.width = 1152;
+      g.page = page;
+      g.blocks = tokens / page;
+      g.pools.assign(layers, layers + g.layers);
+      fake_cuda::selections[rank] = 0;
+      fake_cuda::events[rank] = 0;
+      uint64_t ids[] = {uint64_t(rank + 1), 0};
+      queues[rank] = layout.open(g, ids, nullptr);
+      CHECK(queues[rank]);
+    }
+    for (auto* queue : queues) cascadekv_queue_destroy(queue);
+    for (int rank = 0; rank < 4; ++rank) {
+      CHECK(fake_cuda::selections[rank] == 2);
+      CHECK(fake_cuda::events[rank] == 8);
+    }
     for (auto rc : {cudaErrorNotSupported, cudaErrorCallRequiresNewerDriver}) {
       fake_cuda::batch_error = rc;
       CHECK(layout.probe_mla_dma(host.data(), stream) == cudaSuccess);
-      CHECK(layout.scratch && cudaGetLastError() == cudaSuccess);
+      CHECK(layout.scratch && layout.restore_streams() == 2);
+      CHECK(cudaGetLastError() == cudaSuccess);
     }
     fake_cuda::batch_error = cudaErrorInvalidValue;
     CHECK(layout.probe_mla_dma(host.data(), stream) == cudaErrorInvalidValue);

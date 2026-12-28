@@ -13,6 +13,7 @@ struct Layout {
   bool mla = false;
   uint64_t bytes = 0;
   static constexpr bool scratch = false;
+  static constexpr int restore_streams() { return kMaxStreams; }
   void init(const Geometry& g);
   void configure(const Geometry&, const ckv::KVLayout&);
   int restore_stream(Stream*, const Geometry&, const ckv::WorkerPlan&,

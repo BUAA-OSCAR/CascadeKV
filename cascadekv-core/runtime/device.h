@@ -6,10 +6,13 @@
 
 namespace cascadekv {
 constexpr int kBatch = 4;
-constexpr int kMaxDepth = 4;
+constexpr int kMaxStreams = 2;
+constexpr int kDualStreamDepth = 4;
+constexpr int kMlaBatchDepth = 8;
 namespace device {
 struct Transfer;
 Queue* start_queue(const Transfer&, int device, int batch, int depth,
-                   const uint64_t* streams, const uint64_t* scratch);
+                   const uint64_t* streams, const uint64_t* scratch,
+                   int stream_count = kMaxStreams);
 }  // namespace device
 }  // namespace cascadekv

@@ -1,0 +1,48 @@
+{
+  "scratch_mount": "/mnt/ssd",
+  "numa_node": 0,
+  "prompt_tokens": 100000,
+  "io": {
+    "model_config": "/models/deepseek-V2-Lite/config.json",
+    "staging_gib": 50,
+    "backend": "io_uring",
+    "ranks": 8,
+    "cores": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "snapshot_core": 8,
+    "capacity_gib": 1024,
+    "read_qd": 32,
+    "read_priority": true,
+    "mla_restore_high_priority": true,
+    "snapshot_interval_ms": 5000
+  },
+  "engine": {
+    "tensor_parallel_size": 8,
+    "dtype": "bfloat16",
+    "gpu_memory_utilization": 0.9,
+    "cpu_offload_gb": 0,
+    "block_size": 16,
+    "max_num_seqs": 64,
+    "max_model_len": 100256,
+    "trust_remote_code": false
+  },
+  "scratch_subdir": "my-cache",
+  "gpus": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ]
+}

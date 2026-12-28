@@ -67,13 +67,14 @@ CascadeKV reads the layer count and attention dimensions from the model
 or its `text_config` and checks the registered tensors at startup.
 
 Use one uniform BF16 KVCache group with `stage` set to `full`. The
-bundled templates cover TP=1 and TP=2. For a larger TP group, provide
+bundled templates cover TP=1 and TP=2 for Qwen and TP=1, 2, 4 and 8
+for DeepSeek. For other supported group sizes, provide
 a matching `benchmark-tp<N>.json` with one I/O core per rank.
 
 | Attention | Layout on SSD | Supported TP |
 | --- | --- | --- |
 | GQA or MHA | One block with consecutive KV head shards | 1, 2, 4, 8 with whole KV heads per rank |
-| MLA | One copy of the compressed KV and RoPE components | 1, 2 |
+| MLA | One copy of the compressed KV and RoPE components | 1, 2, 4, 8 |
 
 For GQA, the head width comes from `head_dim` or `hidden_size / num_attention_heads`.
 MLA uses `kv_lora_rank` and `qk_rope_head_dim`. CUDA requires 16-byte
@@ -97,6 +98,10 @@ also keep `max_num_batched_tokens` fixed.
    Compare output with a cold run at the target TP. BF16 results can
    vary with TP.
 
+Each MLA block contains the full compressed KV and RoPE data. Workers can
+read it directly at any supported TP without a writer TP tag or resharding.
+Only the distribution of read work and GPU copies changes.
+
 Each GQA or MHA block records the TP that wrote it. When increasing TP, workers
 share the source shard and copy their own heads. When decreasing TP,
 each worker merges adjacent shards. At the original TP, the worker
@@ -111,11 +116,13 @@ Keep the defaults unless you are comparing transfer methods.
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `mla_batch_dma` | `true` | Probe batched copies at startup. If supported, copy ready chunks from pinned host memory directly into GPU cache pages. Set `false` to use a temporary GPU buffer and a scatter kernel. |
-| `mla_restore_high_priority` | `true` | Request high priority for the two CUDA restore streams. This can reduce scatter scheduling delays. SSD read priority is [configured separately](#schedule-io). |
+| `mla_restore_high_priority` | `true` | Request high priority for active CUDA restore streams. This can reduce scatter scheduling delays. SSD read priority is [configured separately](#schedule-io). |
 
 Look for `MLA restore=batch_dma` or `MLA restore=scatter` in the worker
-log. When the probe reports that batch copies are unsupported, the
-worker uses scatter with the configured stream priority.
+log. Batch DMA uses one restore stream per rank with eight in-flight
+slots. With one rank per GPU, TP=4 uses four restore streams in total.
+If batch copies are disabled or unsupported, scatter uses two streams per
+rank with four slots each. Both paths honor the configured priority.
 
 ### Set the host memory budget
 
@@ -135,7 +142,7 @@ dividing the remaining memory among workers.
 | 1 | 22 GiB | 1,008 MiB | 21,504 MiB |
 | 2 | 50 GiB | 1,008 MiB | 25,080 MiB |
 
-At TP=2, DeepSeek MLA can use a shared read pool. See the
+DeepSeek MLA can share a read pool at TP=2, 4 or 8. See the
 [io_uring](io_uring.md#staging-memory) and [SPDK](spdk.md#staging-memory)
 guides for the allocation on each backend.
 

@@ -15,14 +15,15 @@ struct KVLayout {
   enum class Format { Pages, Mla };
   Format format = Format::Pages;
   bool pages() const { return format == Format::Pages; }
-  // Low 32 bits are the one-based extent. The high word is the
-  // writer TP, persisted with the extent in the checksummed snapshot.
-  static bool page_tp(uint64_t tp) {
+  static bool supported_tp(uint64_t tp) {
     return tp == 1 || tp == 2 || tp == 4 || tp == 8;
   }
+  static bool page_tp(uint64_t tp) { return supported_tp(tp); }
   uint64_t physical(uint64_t ref) const {
     return pages() ? uint32_t(ref) : ref;
   }
+  // Only pages need the writer TP in the high word. MLA extents are
+  // complete at every TP and retain the same ID across restarts.
   uint64_t tagged(uint64_t id) const {
     return pages() ? (uint64_t(ranks) << 32) | id : id;
   }
@@ -34,7 +35,7 @@ struct KVLayout {
   uint64_t disk_bytes() const {
     return pages() ? block_bytes * ranks : block_bytes;
   }
-  bool primary_only() const { return single_mla() && ranks == 2; }
+  bool primary_only() const { return single_mla() && ranks > 1; }
   bool shared_reads() const { return ranks > 1; }
   bool shared_read(uint64_t ref) const {
     return shared_reads() &&

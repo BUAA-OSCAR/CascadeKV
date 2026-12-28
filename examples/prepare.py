@@ -4,11 +4,16 @@
 
 import argparse
 import json
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
+from common import validate_tp
 
 
 def prepare(example, tp, model_dir, output, storage_path=None):
     """Use the same model, TP and memory settings as the benchmark."""
+    validate_tp(tp)
     model = model_dir.resolve() / "config.json"
     if not model.is_file():
         raise ValueError(f"missing local model configuration: {model}")

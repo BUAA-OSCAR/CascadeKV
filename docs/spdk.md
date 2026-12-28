@@ -172,7 +172,7 @@ Use a dedicated NVMe range for each pool. The generated profile sets
 
 ### Staging memory
 
-SPDK uses 2 MiB huge pages. For TP=2 MLA, it reserves shared
+SPDK uses 2 MiB huge pages. For multi-rank MLA, it reserves shared
 read slots and completion flags, then splits the remaining space
 between workers. Allow extra huge pages for SPDK itself.
 
@@ -225,7 +225,7 @@ compressed KV data.
 
 ### How shared MLA restores work
 
-At TP=2, rank 0 writes one copy of each MLA block.
+At TP=2, 4 or 8, rank 0 writes one copy of each MLA block.
 The first worker to claim a chunk reads it into a shared huge page.
-Both workers can then [copy it to their GPUs](configuration.md#control-mla-transfers).
+All workers can then [copy it to their GPUs](configuration.md#control-mla-transfers).
 When shared slots are busy, workers can read independently.

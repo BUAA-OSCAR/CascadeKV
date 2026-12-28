@@ -152,15 +152,13 @@ struct ckv_io {
     *q = {++sequence, where.offset + pos, len,   0, pool.files[where.file],
           0,          mem.base + off,     write, 0, Clock::now()};
     q->logical = logical;
-    // MLA assigns each chunk before either rank enqueues it. Keep the
-    // same owner for temporary windows and preallocated slots.
-    const bool peer = cfg.single_mla() && ((id + pos / chunk) % 2 != rank);
+    // All ranks agree on one reader per chunk, even if a peer arrives first.
+    // Rotate the short final chunk across ranks on adjacent extents.
+    const bool peer = cfg.single_mla() && ((id + pos / chunk) % cfg.ranks != rank);
     if (pooled) {
       auto* flags = reinterpret_cast<ckv::ReadFence*>(mla.base + cfg.mla_bytes());
       q->pooled = flags + off / 4096;
       q->flight = region;
-      // Alternate chunks within the block. Flip the owner on adjacent
-      // extents so that the shorter final chunk is shared across ranks.
       q->follower = peer || !q->pooled->claim(region);
       if (q->follower) q->id |= CKV_MLA_WAITER;
       if (q->follower) q->issued = len;

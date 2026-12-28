@@ -172,7 +172,7 @@ Calibration supports a single SSD or an equal-size Linux MD RAID0.
 The benchmark launcher chooses a temporary storage path. At the
 [1 TiB example budget](configuration.md#size-the-cache), Qwen2.5-14B
 fits 21,845 blocks and DeepSeek-V2-Lite fits 138,084. Both counts stay
-the same at TP=1 and TP=2.
+the same at TP=1, 2, 4 and 8.
 
 The service preallocates files of about 1 GiB each. Leave room for
 metadata and the filesystem. The benchmark checks for another 4 GiB of
@@ -249,19 +249,19 @@ in `/dev/shm`.
 
 ### How shared MLA restores work
 
-With DeepSeek-V2-Lite at TP=2, both GPUs hold the same MLA data.
+With DeepSeek-V2-Lite at TP=2, 4 or 8, all GPUs hold the same MLA data.
 Only rank 0 copies it back to the host and writes it to disk.
 
-On restore, ranks alternate chunks and switch the starting rank on
-adjacent disk blocks. Each chunk is read once into shared host memory.
-Both ranks can copy it to their GPUs as soon as it is ready. Waiting for
+On restore, ranks take turns reading chunks. The starting rank rotates
+across adjacent disk blocks. Each chunk is read once into shared host memory.
+Each rank can copy it to its GPU as soon as it is ready. Waiting for
 a peer uses no SSD queue credit. After 100 ms a peer may take over an
-unstarted read. The slot is reusable after both GPU copies finish.
+unstarted read. The slot is reusable after all GPU copies finish.
 
 See [MLA transfer settings](configuration.md#control-mla-transfers) to
 choose between batch DMA and scatter.
 
-For two-GPU MLA, leave `mla_read_pool_mib` unset for automatic sizing. To choose a
+For multi-GPU MLA, leave `mla_read_pool_mib` unset for automatic sizing. To choose a
 shared read payload size, specify it in MiB. Rank 0 gets the space left
 after shared writes, reads and flags. Allow at least one private block.
 If no new read slot fits, vLLM can reuse the available prefix and

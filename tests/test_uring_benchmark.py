@@ -19,6 +19,14 @@ import bandwidth
 from benchmark import configure, select_storage, meta_command
 
 
+def sizes(name):
+    return (1, 2, 4, 8) if name == "deepseek-v2-lite" else (1, 2)
+
+
+def templates(name):
+    return ["benchmark.json" if tp == 1 else f"benchmark-tp{tp}.json" for tp in sizes(name)]
+
+
 class Capacity(unittest.TestCase):
     def test_templates(self):
         root = Path(__file__).resolve().parents[1] / "examples"
@@ -26,21 +34,30 @@ class Capacity(unittest.TestCase):
             ("qwen2.5-14b", "qwen2.5"),
             ("deepseek-v2-lite", "deepseek"),
         ):
-            for filename in ("benchmark.json", "benchmark-tp2.json"):
+            for filename in templates(name):
                 cfg = replay.read(root / name / filename)
                 io, engine, _ = configure(cfg, root, root, root / "sock", model)
                 opts = engine["kv_transfer_config"]["kv_connector_extra_config"]
+                self.assertEqual(engine["tensor_parallel_size"], io["ranks"])
                 self.assertEqual(cfg["io"]["capacity_gib"], 1024)
-                self.assertEqual(io["staging_gib"], {1: 22, 2: 50}[io["ranks"]])
+                self.assertEqual(io["staging_gib"], 22 if io["ranks"] == 1 else 50)
                 self.assertEqual(io["capacity_gib"], 1024)
                 self.assertNotIn("capacity", opts)
                 self.assertNotIn("block_bytes", io)
+
+    def test_unsupported_tp(self):
+        root = Path(__file__).resolve().parents[1]
+        cfg = replay.read(root / "examples/deepseek-v2-lite/benchmark-tp4.json")
+        for tp in (3, 5, 6, 7, 16):
+            cfg["io"]["ranks"] = tp
+            with self.assertRaisesRegex(ValueError, "requires TP"):
+                configure(cfg, root, root, root / "sock", "deepseek")
 
     def test_identical_workload(self):
         root = Path(__file__).resolve().parents[1]
         spdk = replay.read(root / "benchmarks/spdk.json")
         for name, model in (("qwen2.5-14b", "qwen2.5"), ("deepseek-v2-lite", "deepseek")):
-            for filename in ("benchmark.json", "benchmark-tp2.json"):
+            for filename in templates(name):
                 cfg = replay.read(root / "examples" / name / filename)
                 cfg["io"]["chunk_sizing"] = {"file_only": True}
                 a, engine, env = configure(cfg, root, root, root / "sock", model)
@@ -71,7 +88,7 @@ class Capacity(unittest.TestCase):
                 [sys.executable, runner, "--dry-run", *args], cwd=root))
         for model, folder in (("qwen2.5", "qwen2.5-14b"),
                               ("deepseek", "deepseek-v2-lite")):
-            for filename in ("benchmark.json", "benchmark-tp2.json"):
+            for filename in templates(folder):
                 args = ["--model", model, "--config", root / "examples" / folder / filename,
                         "--output", root / "build/dry-run-preview"]
                 files = preview(*args)
@@ -206,13 +223,24 @@ class Bandwidth(unittest.TestCase):
 
 
 class Examples(unittest.TestCase):
+    def test_unsupported_tp(self):
+        examples = Path(__file__).resolve().parents[1] / "examples"
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp) / "service"
+            args = [sys.executable, examples / "prepare.py", examples / "deepseek-v2-lite",
+                    "--model-dir", temp, "--output", dest, "--spdk", "--tp", "3"]
+            result = subprocess.run(args, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("requires TP", result.stderr)
+            self.assertFalse(dest.exists())
+
     def test_service_profiles(self):
         root = Path(__file__).resolve().parents[1] / "examples"
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp).resolve()
             (base / "config.json").write_text("{}")
             for name in ("qwen2.5-14b", "deepseek-v2-lite"):
-                for tp in (1, 2):
+                for tp in sizes(name):
                     for backend in ("spdk", "io_uring"):
                         dest = base / f"{name}-{tp}-{backend}"
                         args = [sys.executable, "-B", root / "prepare.py", root / name,

@@ -7,7 +7,7 @@
 
 namespace {
 // The caller has checked the token map for bounds and aliases. Each chunk
-// owns a disjoint byte interval, even when two streams split a token.
+// owns a disjoint byte interval, even when a chunk boundary splits a token.
 int RestoreMlaDma(const uint64_t* pools, MlaBlock* blocks, int64_t count,
                   int64_t layers, int64_t width, int device,
                   cudaStream_t stream, const MlaRange* ranges) {

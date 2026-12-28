@@ -69,6 +69,8 @@ void KVLayout::validate_view(bool mla, unsigned count, unsigned heads,
 
 void KVLayout::resolve_kv(Config cfg) {
   ranks = cfg.number("ranks", 64);
+  if (!supported_tp(ranks))
+    throw std::invalid_argument("CascadeKV requires TP 1, 2, 4 or 8");
   const std::filesystem::path path(cfg.text("model_config"));
   if (!path.is_absolute())
     throw std::invalid_argument(
@@ -78,12 +80,10 @@ void KVLayout::resolve_kv(Config cfg) {
     throw std::invalid_argument("cannot read model_config: " + path.string());
   read_model(*this, {root.get()});
   if (pages()) {
-    if (!page_tp(ranks) || kv_heads % ranks)
-      throw std::invalid_argument(
-          "GQA requires TP 1, 2, 4 or 8 and whole KV heads per rank");
+    if (kv_heads % ranks)
+      throw std::invalid_argument("GQA requires whole KV heads per rank");
     block_bytes = token_plane * layers * 2 * (kv_heads / ranks) * head_dim;
   } else {
-    if (ranks > 2) throw std::invalid_argument("MLA requires TP 1 or 2");
     block_bytes = token_plane * layers * (latent_dim + rope_dim);
   }
   if (block_bytes % 4096 || block_bytes > (1ull << 30))

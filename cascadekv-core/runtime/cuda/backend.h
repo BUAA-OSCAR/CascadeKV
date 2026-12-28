@@ -23,6 +23,7 @@ struct Layout {
   void configure(const Geometry&, const ckv::KVLayout&);
   int restore_stream(Stream*, const Geometry&, const ckv::WorkerPlan&,
                      const void* probe);
+  int restore_streams() const { return mla && !scratch ? 1 : kMaxStreams; }
   int probe_mla_dma(const void* pinned, Stream stream);
   Queue* open(const Geometry&, const uint64_t* streams,
               const uint64_t* scratch_ids) const;

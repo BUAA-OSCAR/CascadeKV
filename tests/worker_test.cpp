@@ -768,8 +768,12 @@ void protect_overlapping_snapshot(bool mla) {
   auto collision = operation(scheduler.acquire({"a"}).at(0), 16);
   collision.skip = 240;
   worker.submit({collision}, {{"conflict", 1}});
-  CHECK(waits.size() == 4 && waits[2].second == ready &&
-        waits[3].second == ready && waits[2].first != waits[3].first);
+  // Never enqueue snapshot protection on the default stream.
+  CHECK(waits.size() == (mla ? 3u : 4u));
+  CHECK(waits[2].first && waits[2].second == ready);
+  if (!mla)
+    CHECK(waits[3].first && waits[3].second == ready &&
+          waits[2].first != waits[3].first);
   hold_dma = false;
   worker.flush();
   const size_t stride = gpu.size() / pools.size() / 48;

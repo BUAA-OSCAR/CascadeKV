@@ -10,6 +10,8 @@ root. A preview needs only Python 3.10+ and Bash.
 | --- | ---: | ---: | ---: |
 | [One GPU](benchmark.json) | 32,768 | 22 GiB | 1 TiB |
 | [Two GPUs](benchmark-tp2.json) | 100,000 | 50 GiB | 1 TiB |
+| [Four GPUs](benchmark-tp4.json) | 100,000 | 50 GiB | 1 TiB |
+| [Eight GPUs](benchmark-tp8.json) | 100,000 | 50 GiB | 1 TiB |
 
 ```bash
 ex=examples/deepseek-v2-lite
@@ -18,10 +20,10 @@ cp "$ex/benchmark.json" "$work/input.json"
 echo "$work"
 ```
 
-For two GPUs, copy `benchmark-tp2.json` instead. In the copy, set
+For two, four or eight GPUs, copy the corresponding TP template. In the copy, set
 `io.model_config` to the absolute path of the model’s `config.json`. Check the
 [GPU IDs and CPU placement](../../benchmarks/README.md#choose-a-workload).
-With TP=2, check [shared staging memory](../../docs/configuration.md#set-the-host-memory-budget) before starting.
+With TP=2, 4 or 8, check [shared staging memory](../../docs/configuration.md#set-the-host-memory-budget) before starting.
 
 ## 2. Preview a workload
 
@@ -57,8 +59,9 @@ Use a persistent service and a fresh pool for this test. Follow the
 [SPDK](../../docs/spdk.md#2-configure-the-cache) quickstart. Set
 `ex=examples/deepseek-v2-lite` and `MODEL` to your DeepSeek-V2-Lite weights.
 The [configuration generator](../prepare.py) uses the same templates.
-It defaults to one GPU. For TP=2, pass `--tp 2`, select two GPUs and
-set `--tensor-parallel-size 2` when starting vLLM.
+It defaults to one GPU. For TP=2, 4 or 8, pass the same value to
+`prepare.py --tp` and vLLM's `--tensor-parallel-size` and select that
+many GPUs.
 
 1. Send the 513-token request and wait for `CascadeKV snapshot blocks=2`.
 2. Stop vLLM, then `ckv-meta`. Restart both with the same profiles,
