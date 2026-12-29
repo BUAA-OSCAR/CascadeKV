@@ -3,7 +3,7 @@
 #include "model_fixture.h"
 #include "blob.h"
 #include "ckv/flight.h"
-#include "../cascadekv-core/storage/calibration.h"
+#include "storage/calibration.h"
 #include <array>
 #include <fstream>
 #include <unistd.h>

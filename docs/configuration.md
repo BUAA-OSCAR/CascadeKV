@@ -226,6 +226,12 @@ instance can save and restore prefixes. Set the following fields under
 | `cache_namespace` | A stable name for this model and its weights. Use a separate namespace and pool when switching weights. |
 | `async_restore` | Defaults to `true`. vLLM can run other ready requests while a prefix loads. For synchronous restores, set `false` and start vLLM with `--no-async-scheduling`. |
 
+Older configurations used `stage` to select how much of the cache pipeline
+to run. Remove that key from `kv_connector_extra_config`, even when its
+value is `full`. The connector always runs the full pipeline and rejects
+`stage`. The Long Doc QA [fill and query phases](../benchmarks/long_doc_qa/README.md#fill-once-and-reuse-the-pool)
+select which requests the client sends.
+
 To reuse a prefix after a restart, keep the model path, revision, data
 type, page size, namespace and numeric `PYTHONHASHSEED` unchanged.
 

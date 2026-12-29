@@ -4,7 +4,23 @@ For the online S3 comparison of CascadeKV, LMCache LocalDisk and SGLang
 HiCache FastFile, see [Long Doc QA](long_doc_qa/README.md). Its dedicated
 runner launches a local HTTP server and measures SSD reads during queries.
 
-## Offline vLLM workloads
+Use [run-vllm.sh](run-vllm.sh) or [benchmark.py](benchmark.py) to select
+a workload with `--workload`. Use [report.py](report.py) to compare systems
+on the same workload.
+
+- [vLLM Benchmark](vllm_benchmark/runner.py) generates synthetic prompts
+  and calls the vLLM Python API in a separate process. [replay.py](replay.py)
+  remains the entry point for that offline worker.
+- [ShareGPT](sharegpt/runner.py) starts a local HTTP server and reads its
+  per-request timings. The [dataset loader](sharegpt/dataset.py) selects
+  conversations and the [client](sharegpt/client.py) streams replies and
+  preserves the histories used for replay.
+
+Both use the same [configuration](common/config.py), [latency metrics](common/metrics.py)
+and [bandwidth accounting](common/bandwidth.py). The [SPDK device template](../examples/spdk.json)
+is also available through the compatibility symlink `benchmarks/spdk.json`.
+
+## vLLM Benchmark and ShareGPT
 
 Choose a workload and a system. Use the same model template and GPU
 placement for each run. CascadeKV can use either a mounted SSD or raw
@@ -152,7 +168,7 @@ Install [SPDK tools](../docs/spdk.md#1-build-and-install) with `ckv-meta` and
 installation prefix. Stop other users of these devices first.
 
 ```bash
-cp benchmarks/spdk.json "$work/devices.json"
+cp examples/spdk.json "$work/devices.json"
 raw=(--config "$work/input.json" --spdk-profile "$work/devices.json")
 bash "$ex/run-vllm.sh" "${raw[@]}" --dry-run
 ```
@@ -223,7 +239,7 @@ A positive value means CascadeKV is faster.
 | `ssd_gib_s` | SSD bytes read divided by time with an outstanding read |
 | `e2e_gib_s` | The same bytes divided by time with a read or associated GPU transfer in flight |
 
-[Bandwidth accounting](bandwidth.py) merges overlapping intervals across
+[Bandwidth accounting](common/bandwidth.py) merges overlapping intervals across
 ranks, excluding gaps, writes and CPU-only hits. A phase without reads
 has no bandwidth value. Missing instrumentation or incomplete timings
 fail validation. Check `engine.log` for offline runs and `server.log` for

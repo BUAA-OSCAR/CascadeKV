@@ -1,8 +1,8 @@
 """LMCache Disk and Mooncake Store through LMCacheConnectorV1."""
 
-from common import port_open, process, wait_for
+from . import GIB
+from .processes import port_open, process, wait_for
 
-GIB = 1 << 30
 SSD_HOST_GIB = 50
 MOONCAKE_SEGMENT_GIB = 38
 MOONCAKE_CLIENT_GIB = 1

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Exercise the production submission and polling code without opening a device.
 // Replace the clock and NVMe queue operations in this executable only.
-#include "../cascadekv-core/storage/spdk/nvme.cpp"
+#include "storage/spdk/nvme.cpp"
 
 #include <stdexcept>
 

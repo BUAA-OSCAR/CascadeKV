@@ -2,7 +2,6 @@
 
 import json
 import os
-import runpy
 import subprocess
 import tempfile
 import time
@@ -24,7 +23,7 @@ class ConnectorTest(unittest.TestCase):
         root = Path(tmp.name)
         exe = os.getenv(
             "CKV_TEST_META",
-            str(Path(__file__).resolve().parents[1] / "build" / "ckv-meta-test"),
+            str(Path(__file__).resolve().parents[2] / "build" / "ckv-meta-test"),
         )
         io = root / "io.json"
         socket = root / "meta.sock"
@@ -128,8 +127,8 @@ class ConnectorTest(unittest.TestCase):
 
     def test_spdk_profiles(self):
         # Parsing the sample must never open a real device.
-        examples = Path(__file__).resolve().parents[1] / "examples"
-        prepare = runpy.run_path(str(examples / "prepare.py"))["prepare"]
+        examples = Path(__file__).resolve().parents[2] / "examples"
+        from examples.prepare import prepare
         root = Path(self.options["io_config"]).parent
         model = dict(
             num_hidden_layers=48,

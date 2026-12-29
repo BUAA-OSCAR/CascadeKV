@@ -7,8 +7,10 @@ import json
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
-from common import validate_tp
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from examples.profiles import SPDK_READ_QD, validate_tp
 
 
 def prepare(example, tp, model_dir, output, storage_path=None):
@@ -26,11 +28,11 @@ def prepare(example, tp, model_dir, output, storage_path=None):
     if storage_path is None:
         # Only produce a disabled profile. Raw access and creation are separate
         # explicit steps, even when the user has edited the device template.
-        devices = Path(__file__).resolve().parents[1] / "benchmarks/spdk.json"
+        devices = Path(__file__).with_name("spdk.json")
         raw = json.loads(devices.read_text())
         io.update(backend="spdk", pool_name=example.resolve().name,
                   devices=raw["devices"], offset_mib=raw["offset_mib"],
-                  shm_id=raw["shm_id"], allow_raw_nvme=False, read_qd=4,
+                  shm_id=raw["shm_id"], allow_raw_nvme=False, read_qd=SPDK_READ_QD,
                   read_priority=raw["read_priority"])
     else:
         io.update(backend="io_uring", storage_path=str(storage_path.resolve()))

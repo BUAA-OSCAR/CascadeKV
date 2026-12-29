@@ -1,12 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Read cgroup v1 counters for the server process group."""
 
-import json
 import os
 import urllib.request
 from pathlib import Path
-
-Gi = 1024**3
 
 
 def cg(k):
@@ -29,10 +26,6 @@ def mem():
 def urlget(url):
     with urllib.request.urlopen(url, timeout=8) as f:
         return f.read()
-
-
-def write(p, data):
-    Path(p).write_text(json.dumps(data, indent=2) + "\n")
 
 
 def arguments(model, base):

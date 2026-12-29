@@ -1,25 +1,11 @@
-"""Shared JSON I/O and service lifetime management."""
+"""Manage local servers for the comparison workloads."""
 
-import json
 import os
 import signal
 import socket
 import subprocess
 import time
 from contextlib import contextmanager
-
-
-def validate_tp(tp):
-    if type(tp) is not int or tp not in (1, 2, 4, 8):
-        raise ValueError("CascadeKV requires TP 1, 2, 4 or 8")
-
-
-def read(path):
-    return json.loads(path.read_text())
-
-
-def write(path, obj):
-    path.write_text(json.dumps(obj, indent=2) + "\n")
 
 
 @contextmanager

@@ -13,10 +13,15 @@ import threading
 import time
 from pathlib import Path
 
-from monitor import arguments, cg, mem, urlget, write
 from openai import AsyncOpenAI
 from openai.resources.completions import AsyncCompletions
-from phases import documents
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from benchmarks.common import write
+from benchmarks.long_doc_qa.monitor import arguments, cg, mem, urlget
+from benchmarks.long_doc_qa.phases import documents
 
 m, b, base, mode = sys.argv[1:]
 devices = list(filter(None, os.environ["LONGQA_DEVICES"].split(",")))

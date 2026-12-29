@@ -63,6 +63,9 @@ ckv-meta "$conf/io.json" "$conf/metadata.sock"
 
 ## 3. Verify KVCache reuse
 
+The [Ascend test drivers](../tests/hardware/ascend/) require an Ascend
+environment. See the [test guide](../tests/README.md) for the host suites.
+
 **Terminal 2.** Wait for `CascadeKV metadata ready`. Use the same environment
 and SPDK exports, then run the check with a new output directory.
 

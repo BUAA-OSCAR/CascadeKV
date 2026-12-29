@@ -1,0 +1,82 @@
+# Testing CascadeKV
+
+Run commands from the repository root on Linux. [CMakeLists.txt](CMakeLists.txt)
+registers native tests by label. Binaries stay in the build root so the pool
+drivers can find their helpers. Python suites use unittest discovery.
+
+| Directory | Coverage |
+| --- | --- |
+| [core](core/) and [support](support/) | Metadata, index, worker, shard and transfer tests with shared fixtures |
+| [storage/spdk](storage/spdk/) and [storage/io_uring](storage/io_uring/) | Backend tests, simulated devices and the dual-mode io_uring worker driver |
+| [pool](pool/) | Offline copies, directory recovery and metadata checks |
+| [connector](connector/) | vLLM connector and profile integration |
+| [benchmarks](benchmarks/) | Configuration, bandwidth, [vLLM Benchmark](benchmarks/test_vllm_benchmark.py), [ShareGPT](benchmarks/test_sharegpt.py), reports and Long Doc QA |
+| [docs](docs/) | Local links, script paths and example syntax |
+| [hardware](hardware/) | Manual CUDA, Ascend and raw NVMe checks |
+
+## Native tests
+
+Follow the build prerequisites and shell setup for [SPDK](../docs/spdk.md#1-build-and-install)
+and [io_uring](../docs/io_uring.md#1-build-and-install). Build the SPDK
+submodule and install pybind11 for the connector. The commands target an A100.
+Adjust [the architecture](../docs/configuration.md#choose-the-gpu-architecture)
+as needed. Use a writable `TMPDIR` on a filesystem that supports direct I/O
+and has room for temporary test images.
+
+```bash
+s="$PWD/build/spdk-tests"
+u="$PWD/build/uring-tests"
+cmake -S . -B "$s" -DCKV_STORAGE_BACKEND=spdk -DBUILD_TESTING=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=80 -DCMAKE_BUILD_TYPE=Release -DCASCADEKV_VLLM=ON
+cmake --build "$s" -j4
+ctest --test-dir "$s" --output-on-failure
+
+cmake -S . -B "$u" -DCKV_STORAGE_BACKEND=io_uring -DBUILD_TESTING=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=80 -DCMAKE_BUILD_TYPE=Release \
+  -DCKV_POOL_SPDK_TEST_DIR="$s"
+cmake --build "$u" -j4
+ctest --test-dir "$u" --output-on-failure
+```
+
+Use `ctest --test-dir "$u" -L pool --output-on-failure` for the three
+cross-backend tests alone. These use temporary files and a simulated SPDK
+device. To test io_uring alone, omit `-DCKV_POOL_SPDK_TEST_DIR` in a fresh
+build. Other labels are `core`, `spdk` and `io_uring`.
+
+## Python tests
+
+Use Python 3.10+ with NumPy. Set `CKV_TEST_META` to the SPDK test executable
+to include the native trace check. The Long Doc QA client test needs OpenAI
+and pandas. It uses simulated HTTP responses. Documentation checks need
+only Python and Bash.
+
+```bash
+export CKV_TEST_META="$PWD/build/spdk-tests/ckv-meta-test"
+python -B -m unittest discover -s tests/benchmarks -v
+python -B -m unittest discover -s tests/docs -v
+```
+
+To run all three suites together, use `python -B -m unittest discover -s tests -v`
+with the dependencies and environment of all three suites. This excludes hardware tests.
+
+For connector checks use vLLM 0.18.0 and the SPDK build above. Install its
+extension and Python modules into an isolated prefix.
+
+```bash
+s="$PWD/build/spdk-tests"
+cmake --install "$s" --prefix "$s/install"
+cp cascadekv-connector/cascadekv/*.py "$s/install/cascadekv/"
+CKV_TEST_META="$s/ckv-meta-test" PYTHONPATH="$s/install${PYTHONPATH:+:$PYTHONPATH}" \
+  python -B -m unittest discover -s tests/connector -v
+```
+
+## Hardware checks
+
+CTest runs host checks. For real transfers, follow the [io_uring GPU check](../docs/io_uring.md#verify),
+[SPDK GPU check](../docs/spdk.md#verify) or [Ascend guide](../docs/ascend.md).
+The io_uring worker driver uses `uring_worker_test` for the mock and
+`uring_gpu_test` for a physical GPU.
+
+**Data loss warning.** The manual `ckv-roundtrip` tool can overwrite raw
+NVMe devices. Use only dedicated, unmounted scratch SSDs whose contents
+you can erase. It is excluded from CTest.

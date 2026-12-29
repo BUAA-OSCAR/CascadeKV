@@ -60,7 +60,7 @@ def main():
     if args.infer:
         infer(str(args.model.resolve()), args.infer)
         return
-    sample = Path(__file__).resolve().parents[1] / "examples/qwen2.5-14b"
+    sample = Path(__file__).resolve().parents[3] / "examples/qwen2.5-14b"
     with tempfile.TemporaryDirectory(prefix="ckv-smoke-", dir=args.scratch) as temp:
         root = Path(temp).resolve()
         sock, profile, connector = root / "meta.sock", root / "io.json", root / "connector.json"

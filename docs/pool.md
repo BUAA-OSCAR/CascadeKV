@@ -18,6 +18,11 @@ destination cache. Skip formatting if the target store already exists.
 
 ## Locate the tools
 
+The [command-line tools and copy protocol](../tools/pool/) are built from
+the repository root. The [storage backends](../cascadekv-core/storage/)
+implement the on-disk formats. See the [cross-backend tests](../tests/README.md#native-tests)
+to exercise copies with a simulated SPDK device.
+
 Both [SPDK](spdk.md) and [io_uring](io_uring.md) include `ckv-pool`,
 `ckv-mkfs`, `ckv-fsck` and the helper for the selected backend. For work
 on a single backend, use the tools in its installation's `bin` directory.

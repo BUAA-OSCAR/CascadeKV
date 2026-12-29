@@ -202,6 +202,9 @@ The io_uring runner removes its temporary pool on exit. Use the
 
 ## Verify
 
+For the full host suite and cross-backend pool checks, see the
+[test guide](../tests/README.md).
+
 Use the [build and shell setup](#1-build-and-install) from
 step 1. The host tests need at least 2 GiB free on the SSD and can run
 without a GPU. Replace the example path with a writable directory.
@@ -224,8 +227,8 @@ requires local Qwen2.5-14B weights and the CPU IDs in the sample
 repeated prompt restores 512 tokens from storage and generates the same token.
 
 ```bash
-python3 tests/uring_worker.py "$b/ckv-meta" "$b/uring_gpu_test" auto
-python3 tests/uring_vllm.py /path/to/Qwen2.5-14B "$b/ckv-meta" "$TMPDIR"
+python3 tests/storage/io_uring/uring_worker.py "$b/ckv-meta" "$b/uring_gpu_test" auto
+python3 tests/hardware/cuda/uring_vllm.py /path/to/Qwen2.5-14B "$b/ckv-meta" "$TMPDIR"
 ```
 
 ## Recovery and KV layouts

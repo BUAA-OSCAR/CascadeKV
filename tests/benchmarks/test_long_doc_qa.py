@@ -2,26 +2,27 @@
 """Check all S3 configurations without a GPU or inference libraries."""
 
 import json
-import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-RUN = Path(__file__).resolve().parents[1] / "benchmarks" / "long_doc_qa" / "run.py"
+from benchmarks.common import ROOT
+from benchmarks.long_doc_qa.results import mla_restore
+
+RUN = ROOT / "benchmarks" / "long_doc_qa" / "run.py"
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux cgroup runner")
 class LongDocQA(unittest.TestCase):
     def test_mla_restore_log(self):
-        parse = runpy.run_path(str(RUN.with_name("report.py")))["mla_restore"]
         for mode, streams, depth in (("scatter", 2, 4), ("batch_dma", 1, 8)):
             log = (f"CascadeKV rank 0 MLA restore={mode} priority=-5 "
                    f"scratch_bytes=0 streams={streams} depth={depth}")
-            self.assertEqual(parse(log), f"{mode}, streams={streams}, depth={depth}")
+            self.assertEqual(mla_restore(log), f"{mode}, streams={streams}, depth={depth}")
         with self.assertRaises(ValueError):
-            parse("MLA restore=scatter\nother streams=2 depth=4")
+            mla_restore("MLA restore=scatter\nother streams=2 depth=4")
 
     def test_previews(self):
         with tempfile.TemporaryDirectory() as temp:

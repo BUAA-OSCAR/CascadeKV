@@ -3,6 +3,7 @@
 
 import os
 import sys
+from pathlib import Path
 
 from sglang.launch_server import (
     kill_process_tree,
@@ -10,6 +11,11 @@ from sglang.launch_server import (
     prepare_server_args,
     run_server,
 )
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from benchmarks.common import write
 
 if __name__ == "__main__":
     load_plugins()
@@ -21,7 +27,6 @@ if __name__ == "__main__":
     args = prepare_server_args(argv)
     args.hicache_size = size
     print("EFFECTIVE HICACHE SIZE", args.hicache_size, flush=True)
-    from monitor import write
 
     write(
         "effective.json",

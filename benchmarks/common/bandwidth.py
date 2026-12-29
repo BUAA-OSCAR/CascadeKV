@@ -4,9 +4,7 @@ import json
 import warnings
 from pathlib import Path
 
-from common import read
-
-GIB = 1 << 30
+from . import GIB, read
 
 
 def duration(spans):

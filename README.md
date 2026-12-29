@@ -55,6 +55,15 @@ Compare CascadeKV, LMCache Disk and Mooncake SSD using the same requests.
 To populate a pool once and run queries against it later, see
 [Long Doc QA](benchmarks/long_doc_qa/README.md#fill-once-and-reuse-the-pool).
 
+See [benchmark results](benchmarks/results.md) for measured bandwidth and
+the hardware and workload settings behind the numbers.
+
+## Development
+
+The [test guide](tests/README.md) covers host regression tests, the two
+storage backends and manual hardware checks. The [pool tools](tools/pool/)
+ship with each backend. See [pool management](docs/pool.md) for usage.
+
 ## Citation
 
 If you use CascadeKV in your research, please cite our FAST '27 paper.
@@ -76,4 +85,4 @@ If you use CascadeKV in your research, please cite our FAST '27 paper.
 ## License
 
 CascadeKV is licensed under the [Apache License 2.0](LICENSE).
-[SPDK and its dependencies](spdk/LICENSE) retain their own licenses.
+[SPDK and its dependencies](https://github.com/spdk/spdk/blob/a2f2a0b2794366fe1e42b97061782aae25119457/LICENSE) retain their own licenses.

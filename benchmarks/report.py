@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Check the workload and combine two or more result directories as CSV."""
 
 import argparse
@@ -5,8 +6,11 @@ import csv
 import sys
 from pathlib import Path
 
-from common import read
-from replay import summarize
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from benchmarks.common import read
+from benchmarks.common.metrics import summarize
 
 
 def compare(roots):
@@ -66,7 +70,7 @@ def compare(roots):
     return records
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runs", nargs="+", type=Path)
     args = parser.parse_args()
@@ -76,3 +80,7 @@ if __name__ == "__main__":
     writer = csv.DictWriter(sys.stdout, fieldnames=rows[0], lineterminator="\n")
     writer.writeheader()
     writer.writerows(rows)
+
+
+if __name__ == "__main__":
+    main()

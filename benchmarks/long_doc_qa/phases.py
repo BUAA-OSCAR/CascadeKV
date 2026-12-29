@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from examples.profiles import SPDK_READ_QD
+
 
 def documents(n, length):
     text = " ".join(["hi"] * length)
@@ -89,7 +91,7 @@ def service_profile(a, example, pool):
         io["storage_path"] = str(pool)
     else:
         # Use the same SPDK benchmark depth even with a historical TP=1 profile.
-        io["read_qd"] = 4
+        io["read_qd"] = SPDK_READ_QD
     return io
 
 

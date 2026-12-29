@@ -210,6 +210,9 @@ model and workload its own pool.
 
 ## Verify
 
+For the full host suite and cross-backend pool checks, see the
+[test guide](../tests/README.md).
+
 For a live service, use the [restart check](#5-restart-and-check-the-cache-hit).
 To check Blobstore, snapshots and metadata with simulated storage,
 use the [build environment](#1-build-and-install) from step 1 and run

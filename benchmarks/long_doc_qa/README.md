@@ -170,6 +170,12 @@ request read from disk.
 
 ## Source
 
+[run.py](run.py) calls the [runner](runner.py). The [launch plan](launch.py)
+is shared by previews and live runs. [Service management](service.py) handles
+processes and cgroups, and [phases](phases.py) controls pool creation and
+reuse. [report.py](report.py) uses the [result checks](results.py).
+See the [host tests](../../tests/README.md#python-tests) for offline coverage.
+
 `long_doc_qa.py` comes from LMCache 0.4.3 (commit `7f326118a`,
 `benchmarks/long_doc_qa/long_doc_qa.py`, [Apache 2.0](../../LICENSE)).
 The only functional edit escapes percent signs in help text. The original
