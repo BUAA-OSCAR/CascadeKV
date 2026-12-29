@@ -103,9 +103,29 @@ with 100 GiB each in this 256 GiB store.
 build/spdk/ckv-fsck --config qwen-spdk.json
 ```
 
-Creation preallocates one metadata blob and enough 1 GiB data blobs to
-hold complete KV blocks. Allow extra space for the directory, Blobstore
-metadata and the unused tail of each blob. A pool cannot grow in place.
+Creation preallocates enough 1 GiB data blobs to hold complete KV blocks.
+Allow extra space for Blobstore metadata, pool snapshots and the unused
+tail of each data blob. A pool's KV capacity stays fixed after creation.
+
+Check `directory_version` in the output of `ckv-pool list`.
+
+- **Version 3** is the default for newly formatted stores. The first
+  2 MiB of the 1 GiB super blob holds two directory copies. Pools share
+  the remaining space for descriptors and snapshots. Creation allocates
+  more 1 GiB blobs as needed. One pool can span several blobs.
+- **Version 2** stores keep a dedicated metadata blob per pool, even
+  when you create another pool. Opening a store never converts it. To
+  move to version 3, [copy and verify](#copy-and-verify) each pool on a
+  separate, newly formatted store. Older tools cannot open version 3.
+
+For version 3, `metadata_blobs` includes the super blob. Each pool's
+`metadata_offset` and `metadata_bytes` describe its reserved range in
+the shared metadata space, in bytes. The reservation covers a 1 MiB
+descriptor area, two snapshot headers and two banks of 144 bytes per
+block, rounded up to 128 KiB after page alignment. For example, two
+pools of 2,282 and 14,428 blocks need 1.75 MiB and 5 MiB respectively.
+Both fit in the super blob with no additional metadata allocation.
+
 Normal startup opens the named pool with the same profile used for creation.
 
 ```bash
@@ -199,10 +219,11 @@ At startup, CascadeKV walks the data blobs in descriptor order to map each
 extent to its Blob ID and byte offset. Only entries in the committed
 snapshot are cache hits. Unused space in a partially filled blob stays free.
 
-Restart the metadata service and all workers together when upgrading from
-the 32-bit writer tag. The new in-memory reference uses 8 bits for writer
-TP and 56 bits for the extent ID. The new reader accepts older file
-snapshots. Use the new binaries after writing a new file snapshot.
+Restart the metadata service and all workers together when changing
+versions. The shared 64-bit reference contains the writer TP in the high
+8 bits and a one-based extent ID in the low 32 bits. The intervening
+24 bits must be zero. SPDK Blob IDs retain their full 64 bits. The file
+backend also reads older snapshots with a 32-bit writer tag.
 
 File-to-file copies need disjoint directories. SPDK-to-SPDK copies need
 disjoint devices, different `shm_id` values and different snapshot cores.
@@ -222,10 +243,13 @@ build/spdk/ckv-fsck --config qwen-spdk.json
   blob ownership, and reports orphan blobs. Run the model check for each
   pool to validate its snapshot as well. Use `verify` with the source
   to compare the KV data byte for byte.
-- The super blob contains two checksummed directory copies. Creation
-  publishes an entry after initializing the pool. Deletion retires both
-  references before freeing any blob. A crash can leave orphan blobs.
-  The checker reports them and never reclaims them automatically.
+- Each directory copy protects the pool entries and the extension map
+  with checksums. Creation publishes a pool after initializing its
+  metadata. Deletion updates both copies before reusing space or freeing
+  any blob. An extension is freed only when no remaining pool uses it.
+  The checker rejects overlapping ranges and missing extensions. After
+  an interruption, [repair the directory](#repair-a-named-spdk-store)
+  before reclaiming orphan blobs. Neither operation runs automatically.
 - After an interrupted copy, run `verify` first. A fresh import with a
   pending marker and no snapshot can restart from the beginning. Retry
   interrupted merges with `--merge`. Keep the source on any failure.

@@ -47,7 +47,8 @@ struct FileMedia final : OfflineMedia {
     // Crash injection is only in the private-file test transport. Kill the
     // process without closing the Blobstore, on either side of publication.
     const char* stop = std::getenv("CKV_TEST_CRASH_DIRECTORY");
-    bool header = stop && write && n == 4096 && !std::memcmp(p, "CCKVDIR2", 8);
+    bool header = stop && write && n == 4096 && (!std::memcmp(p, "CCKVDIR2", 8) ||
+                                         !std::memcmp(p, "CCKVDIR3", 8));
     if (header && !std::strcmp(stop, "before")) {
       std::fprintf(stderr, "crashed before directory commit\n");
       _exit(82);

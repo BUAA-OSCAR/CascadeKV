@@ -70,6 +70,9 @@ def test(root, uring, spdk):
     run(tool, "create", "--config", ds, failure="already exists")
     out = run(tool, "list", "--config", ds)
     assert "blobs=2" in out and "pools=2" in out and "orphans=0" in out, out
+    assert "directory_version=3 metadata_blobs=1 " in out, out
+    assert "free_gib=7 " in out, out  # 12 - SPDK - root - 3 data blobs
+    assert re.search(r"^pool=deepseek .* metadata_offset=2097152 ", out, re.M), out
     print(out.strip())
 
     a, b, c = profile("first"), profile("second"), profile("back")
@@ -170,7 +173,7 @@ def test(root, uring, spdk):
         if expected:
             verify(q1, qw)
         else:
-            assert "orphans=2" in report, report
+            assert "orphans=1" in report, report
         sid = re.search(r"store=([a-f0-9]+)", report)[1]
         fix = [fsck, "--config", store, "--confirm-store", sid]
         if expected:
@@ -178,11 +181,11 @@ def test(root, uring, spdk):
             run(fsck, "--config", store)
         else:
             run(fsck, "--config", store, failure="needs attention")
-            run(*fix, "--reclaim-orphans", "2", failure="repair both")
+            run(*fix, "--reclaim-orphans", "1", failure="repair both")
         run(*fix, "--repair")
         if not expected:
-            run(*fix, "--reclaim-orphans", "1", failure="count changed")
-            assert "reclaimed=2" in run(*fix, "--reclaim-orphans", "2")
+            run(*fix, "--reclaim-orphans", "2", failure="count changed")
+            assert "reclaimed=1" in run(*fix, "--reclaim-orphans", "1")
         else:
             verify(q1, qw)
         run(fsck, "--config", store)
@@ -196,7 +199,7 @@ def test(root, uring, spdk):
     with image.open("r+b", buffering=0) as f:
         def signature(pos):
             f.seek(pos)
-            return f.read(8) == b"CCKVDIR2"
+            return f.read(8) == b"CCKVDIR3"
         base = next(pos for pos in range(0, 12 << 30, 1 << 30) if signature(pos))
         assert signature(base + (1 << 20))
         f.seek(base)

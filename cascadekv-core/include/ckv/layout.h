@@ -20,14 +20,18 @@ struct KVLayout {
     return tp == 1 || tp == 2 || tp == 4 || tp == 8;
   }
   static bool page_tp(uint64_t tp) { return supported_tp(tp); }
-  // Shared reference: [writer TP:8 | one-based pool extent:56].
+  // Shared reference: [writer TP:8 | zero:24 | one-based pool extent:32].
   // MLA stores a full replica and uses writer 0.
   static constexpr unsigned writer_shift = 56;
-  static constexpr uint64_t extent_mask = (uint64_t{1} << writer_shift) - 1;
+  static constexpr uint64_t extent_mask = UINT32_MAX;
   static constexpr uint32_t writer_tp(uint64_t ref) {
     return uint32_t(ref >> writer_shift);
   }
-  static constexpr uint64_t extent_id(uint64_t ref) { return ref & extent_mask; }
+  // Return the invalid ID on nonzero reserved bits, never alias a live extent.
+  static constexpr uint64_t extent_id(uint64_t ref) {
+    const auto id = ref & ((uint64_t{1} << writer_shift) - 1);
+    return id <= extent_mask ? id : 0;
+  }
   static uint64_t pack_extent(uint64_t writer, uint64_t id) {
     if (!id || id > extent_mask || (writer && !page_tp(writer)))
       throw std::invalid_argument("invalid writer TP or extent ID");

@@ -146,6 +146,7 @@ int main() {
     check(probe(named) == std::vector<uint64_t>({2, 1}));
     auto restored = Snapshot(named, capacity, "named").load();
     check(restored.size() == 2 && restored[0].extent == a && restored[1].extent == b);
+    reject([&] { snapshot.save({{0, 1, "reserved", a | (1ull << 55)}}); });
     reject([&] { named.runtime_id(0); });
     reject([&] { named.runtime_id(99); });
     reject([&] { named.persistent_id(4); });

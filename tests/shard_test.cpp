@@ -46,14 +46,16 @@ void check_mapping(unsigned writer, unsigned reader, unsigned rank,
 
 int main() {
   using Layout = ckv::KVLayout;
-  constexpr uint64_t last = (1ull << 56) - 1;
+  constexpr uint64_t last = UINT32_MAX;
   for (unsigned writer : {0, 1, 2, 4, 8}) {
-    for (uint64_t id : {uint64_t{1}, uint64_t{1} << 32, last}) {
+    for (uint64_t id : {uint64_t{1}, uint64_t{1} << 31, last}) {
       auto ref = Layout::pack_extent(writer, id);
       check(ref == ((uint64_t(writer) << 56) | id));
       check(Layout::writer_tp(ref) == writer && Layout::extent_id(ref) == id);
     }
   }
+  for (unsigned bit = 32; bit < 56; ++bit)
+    check(!Layout::extent_id(Layout::pack_extent(2, 1) | (1ull << bit)));
   auto invalid = [](uint64_t writer, uint64_t id) {
     try {
       Layout::pack_extent(writer, id);

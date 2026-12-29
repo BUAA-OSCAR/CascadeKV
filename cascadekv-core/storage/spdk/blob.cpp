@@ -166,7 +166,9 @@ class Pool final : public BlobPool {
   spdk_thread* thread;
   bool owns_thread;
   spdk_blob_store* bs = nullptr;
-  spdk_blob* index = nullptr;
+  spdk_blob* index = nullptr;  // Legacy single-pool store.
+  std::vector<spdk_blob*> metadata;
+  uint64_t snapshot_base = 0;
   spdk_io_channel* channel = nullptr;
   std::vector<SPDKStorageAddress> found;
   struct Context {
@@ -318,7 +320,7 @@ class Pool final : public BlobPool {
     dev.scanning = false;
     bs = c.bs;
     if (named) {
-      const auto id = catalog::open(cfg, bs, found, map, snapshot_tag,
+      const auto span = catalog::open(cfg, bs, found, map, snapshot_tag,
           [&] { dev.poll(); spdk_thread_poll(thread, 0, 0); },
           [&](bool write, uint64_t off, void* data, size_t bytes) {
             require(!(off % page) && bytes && !(bytes % page) && bytes <= buffer_bytes,
@@ -329,11 +331,15 @@ class Pool final : public BlobPool {
             if (!write) std::memcpy(data, scratch.get(), bytes);
           });
       std::vector<SPDKStorageAddress>().swap(found);
-      if (id == SPDK_BLOBID_INVALID) return;  // store-only maintenance
-      Completion opened;
-      spdk_bs_open_blob(bs, id, Completion::opened, &opened);
-      wait(opened, "open pool metadata blob");
-      index = opened.blob;
+      if (span.blobs.empty()) return;  // store-only maintenance
+      snapshot_base = span.offset;
+      metadata.reserve(span.blobs.size());
+      for (auto id : span.blobs) {
+        Completion opened;
+        spdk_bs_open_blob(bs, id, Completion::opened, &opened);
+        wait(opened, "open pool metadata blob");
+        metadata.push_back(opened.blob);
+      }
       channel = spdk_bs_alloc_io_channel(bs);
       require(channel, "cannot allocate metadata channel");
       return;
@@ -372,14 +378,21 @@ class Pool final : public BlobPool {
     const auto limit = index_size(cfg);
     if ((offset | bytes) % page || offset > limit || bytes > limit - offset)
       throw std::out_of_range("outside index blob");
-    if (cfg.store_gib) offset += catalog::snapshot_offset;
+    offset += snapshot_base;
     auto* p = static_cast<char*>(data);
     while (bytes) {
       auto n = std::min<size_t>(bytes, buffer_bytes);
+      auto* blob = index;
+      auto within = offset;
+      if (cfg.store_gib) {
+        blob = metadata.at(offset / catalog::cluster);
+        within = offset % catalog::cluster;
+        n = std::min<size_t>(n, catalog::cluster - within);
+      }
       if (write) std::memcpy(scratch.get(), p, n);
       Completion c;
       (write ? spdk_blob_io_write : spdk_blob_io_read)(
-          index, channel, scratch.get(), offset / page, n / page,
+          blob, channel, scratch.get(), within / page, n / page,
           Completion::finish, &c);
       wait(c, "Blobstore checkpoint");
       if (!write) std::memcpy(p, scratch.get(), n);
@@ -392,6 +405,11 @@ class Pool final : public BlobPool {
     {
       Context context(thread);
       if (channel) spdk_bs_free_io_channel(channel);
+      for (auto* blob : metadata) {
+        Completion c;
+        spdk_blob_close(blob, Completion::finish, &c);
+        if (pump(c)) std::fprintf(stderr, "CascadeKV metadata close failed\n");
+      }
       if (index) {
         Completion c;
         spdk_blob_close(index, Completion::finish, &c);

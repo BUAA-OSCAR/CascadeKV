@@ -269,6 +269,7 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
       return false;
     };
     REQUIRE(invalid({{0, 1, "bad-tp", (3ull << 56) | 1}}));
+    REQUIRE(invalid({{0, 1, "reserved", Profile::pack_extent(1, 1) | (1ull << 32)}}));
     REQUIRE(invalid({{0, 1, "no-tp", 1}}));
     REQUIRE(invalid(
         {{0, 1, "a", (1ull << 56) | 1}, {1, 2, "alias", (8ull << 56) | 1}}));

@@ -42,6 +42,8 @@ if(BUILD_TESTING AND TARGET uring_worker_test)
       "${CKV_TESTS}/pool_transfer.py" "${PROJECT_BINARY_DIR}" "${CKV_POOL_SPDK_TEST_DIR}")
     add_test(NAME pool_directory COMMAND "${Python3_EXECUTABLE}" -B
       "${CKV_TESTS}/pool_directory.py" "${PROJECT_BINARY_DIR}" "${CKV_POOL_SPDK_TEST_DIR}")
-    set_tests_properties(pool_directory pool_roundtrip PROPERTIES TIMEOUT 240 RUN_SERIAL TRUE)
+    add_test(NAME pool_metadata COMMAND "${Python3_EXECUTABLE}" -B
+      "${CKV_TESTS}/pool_metadata.py" "${PROJECT_BINARY_DIR}" "${CKV_POOL_SPDK_TEST_DIR}")
+    set_tests_properties(pool_directory pool_roundtrip pool_metadata PROPERTIES TIMEOUT 240 RUN_SERIAL TRUE)
   endif()
 endif()

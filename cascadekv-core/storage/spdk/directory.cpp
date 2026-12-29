@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "directory.h"
-#include "snapshot_format.h"
+#include "directory_format.h"
 #include <spdk/blob.h>
 #include <sys/random.h>
 #include <algorithm>
@@ -22,23 +22,7 @@ std::string identity(const Profile& p) {
 }
 namespace {
 using Action = Profile::Action;
-using UUID = std::array<unsigned char, 16>;
-using Id = uint64_t;
-using Bytes = std::vector<unsigned char>;
-constexpr size_t page = Snapshot::page, bank = snapshot_offset;
-constexpr uint64_t root_magic = 0x32524944564b4343ull;
 constexpr uint64_t pool_magic = 0x324c4f50564b4343ull;
-struct Header {
-  uint64_t magic, epoch;
-  UUID store;
-  uint32_t count, payload_crc, header_crc, version;
-};
-struct Entry {
-  UUID uuid;
-  Id meta;
-  uint64_t stride, capacity;
-  char name[96], layout[80];
-};
 struct Descriptor {
   uint64_t magic;
   UUID store, uuid;
@@ -46,11 +30,7 @@ struct Descriptor {
   uint32_t count, checksum;
   char layout[80];
 };
-static_assert(sizeof(Header) == 48 && sizeof(Entry) == 216 && sizeof(Descriptor) == 144);
-constexpr size_t limit = (bank - page) / sizeof(Entry);
-void check(bool b, const char* msg) {
-  if (!b) throw std::runtime_error(msg);
-}
+static_assert(sizeof(Descriptor) == 144);
 UUID uuid() {
   UUID v{};
   check(getrandom(v.data(), v.size(), 0) == ssize_t(v.size()), "getrandom failed");
@@ -70,13 +50,13 @@ std::string hex(const UUID& v) {
 uint64_t containers(uint64_t capacity, uint64_t stride) {
   check(capacity && capacity <= INT32_MAX && stride && stride <= cluster &&
         !(stride % page), "bad pool geometry");
-  check(Snapshot::reserved(capacity, stripe) <= cluster - snapshot_offset,
-        "pool index exceeds metadata blob");
   auto n = 1 + (capacity - 1) / (cluster / stride);
   check(n <= (bank - page) / sizeof(Id), "pool descriptor too large");
   return n;
 }
-size_t aligned(size_t n) { return (n + page - 1) / page * page; }
+uint64_t metadata_size(uint64_t capacity) {
+  return snapshot_offset + Snapshot::reserved(capacity, stripe);
+}
 
 struct Completion {
   bool ready = false;
@@ -102,7 +82,7 @@ struct Completion {
   }
 };
 
-struct Directory {
+struct Directory : Image {
   const Profile& cfg;
   spdk_blob_store* bs;
   const Poll& poll;
@@ -111,8 +91,6 @@ struct Directory {
   std::set<uint64_t> locations;
   std::set<Id> referenced;
   Id root = SPDK_BLOBID_INVALID;
-  Header header{};
-  std::vector<Entry> entries;
   unsigned active = 0;
   bool degraded = false;
 
@@ -149,69 +127,141 @@ struct Directory {
     check(addresses.count(id) && referenced.insert(id).second,
           "missing or multiply referenced blob");
   }
-  // Header is the commit record. Write only the inactive copy first.
-  bool read(unsigned slot, Header& h, std::vector<Entry>& rows) {
-    auto off = addresses.at(root) + bank * slot;
-    std::array<unsigned char, page> buf{};
-    io(false, off, buf.data(), page);
-    std::memcpy(&h, buf.data(), sizeof(h));
-    auto sum = h.header_crc;
-    h.header_crc = 0;
-    if (h.magic != root_magic || h.version != 2 || !h.epoch || h.count > limit ||
-        h.store == UUID{} || sum != spdk_snapshot::crc(&h, sizeof(h))) return false;
-    h.header_crc = sum;
-    Bytes payload(aligned(h.count * sizeof(Entry)));
-    if (!payload.empty()) io(false, off + page, payload.data(), payload.size());
-    if (spdk_snapshot::crc(payload.data(), payload.size()) != h.payload_crc) return false;
-    rows.resize(h.count);
-    if (h.count) std::memcpy(rows.data(), payload.data(), h.count * sizeof(Entry));
-    return true;
-  }
   void load() {
     Completion c;
     spdk_bs_get_super(bs, Completion::created, &c);
     c.wait(poll);
     root = c.id;
     claim(root);
-    Header other{};
-    std::vector<Entry> alt;
-    bool a = read(0, header, entries), b = read(1, other, alt);
+    Image alt;
+    const auto base = addresses.at(root);
+    bool a = read(base, io), b = alt.read(base + bank, io);
     check(a || b, "both directory copies invalid");
+    const auto& other = alt.header;
     if (a && b) {
-      check(header.store == other.store, "directory UUID mismatch");
+      check(header.store == other.store && header.version == other.version,
+            "directory UUID or version mismatch");
       if (header.epoch == other.epoch)
-        check(header.count == other.count && header.payload_crc == other.payload_crc,
-              "divergent directory copies");
+        check(!std::memcmp(&header, &other, sizeof(Header)), "divergent directory copies");
     }
     degraded = !a || !b || header.epoch != other.epoch;
     if (!a || (b && other.epoch > header.epoch)) {
       active = 1;
-      header = other;
-      entries.swap(alt);
+      static_cast<Image&>(*this) = std::move(alt);
     }
     if (degraded) std::fprintf(stderr, "ckv: degraded directory, using generation %lu\n", header.epoch);
+    if (shared()) validate_space();
   }
+  // The header is the commit record. Both copies include the extension map.
   void publish() {
-    check(entries.size() <= limit && header.epoch < UINT64_MAX, "directory full");
-    Bytes payload(aligned(entries.size() * sizeof(Entry)));
-    if (!entries.empty()) std::memcpy(payload.data(), entries.data(), entries.size() * sizeof(Entry));
-    header = {root_magic, header.epoch + 1, header.store, uint32_t(entries.size()),
-              spdk_snapshot::crc(payload.data(), payload.size()), 0, 2};
-    header.header_crc = spdk_snapshot::crc(&header, sizeof(header));
+    auto payload = encode();
     std::array<unsigned char, page> buf{};
     std::memcpy(buf.data(), &header, sizeof(header));
     for (auto i : {1 - active, active}) {
-      auto off = addresses.at(root) + i * bank;
+      auto off = addresses.at(root) + bank * i;
       if (!payload.empty()) io(true, off + page, payload.data(), payload.size());
       io(true, off, buf.data(), page);
-      Header h{};
-      std::vector<Entry> copy;
-      check(read(i, h, copy) && !std::memcmp(&h, &header, sizeof(h)),
+      Image copy;
+      check(copy.read(off, io) && !std::memcmp(&copy.header, &header, sizeof(header)),
             "directory readback failed");
     }
   }
+
+  Id metadata_blob(uint64_t slot) const {
+    return slot ? extensions.at(slot - 1) : root;
+  }
+  // Ranges are validated before calculating the set of occupied clusters.
+  std::vector<bool> occupied() const {
+    std::vector<bool> used(extensions.size() + 1);
+    used[0] = true;
+    for (const auto& e : entries)
+      for (auto k = e.meta / cluster; k <= (e.meta + e.bytes - 1) / cluster; ++k)
+        used.at(k) = true;
+    return used;
+  }
+  void validate_space() {
+    check(extensions.size() < cfg.store_gib, "metadata space exceeds store");
+    first_fit(0, (extensions.size() + 1) * cluster);
+    auto used = occupied();
+    for (size_t i = 1; i < used.size(); ++i) {
+      auto id = metadata_blob(i);
+      check(used[i] == (id != SPDK_BLOBID_INVALID), "inconsistent metadata extension map");
+      if (used[i]) claim(id);
+    }
+  }
+  // Reserve only clusters touched by the new pool. Holes left by a deletion
+  // keep later logical offsets stable. Unpublished allocations are orphans.
+  void reserve(Entry& e, uint64_t data_count) {
+    const auto free = spdk_bs_free_cluster_count(bs);
+    check(data_count <= free, "not enough space for pool and metadata");
+    if (!shared()) {
+      check(metadata_size(e.capacity) <= cluster, "pool index exceeds metadata blob");
+      check(data_count < free && size(entries.size() + 1, 0) <= bank - page,
+            "not enough space for pool and metadata");
+      e.meta = allocate();
+      return;
+    }
+    e.bytes = metadata_size(e.capacity);
+    const auto limit = cfg.store_gib * cluster;
+    e.meta = first_fit(e.bytes, limit);
+    check(e.meta <= limit && e.bytes <= limit - e.meta, "metadata space exhausted");
+    const auto last = (e.meta + e.bytes - 1) / cluster;
+    if (extensions.size() < last) extensions.resize(last, SPDK_BLOBID_INVALID);
+    check(size(entries.size() + 1, extensions.size()) <= bank - page, "directory full");
+    const auto first = std::max<uint64_t>(1, e.meta / cluster);
+    uint64_t needed = 0;
+    for (auto k = first; k <= last; ++k)
+      needed += metadata_blob(k) == SPDK_BLOBID_INVALID;
+    check(needed <= free - data_count, "not enough space for pool and metadata");
+    for (auto k = first; k <= last; ++k) {
+      auto& id = extensions[k - 1];
+      if (id == SPDK_BLOBID_INVALID) {
+        id = allocate();
+        claim(id);
+      }
+    }
+  }
+  std::vector<Id> detach_unused() {
+    std::vector<Id> retired;
+    auto used = occupied();
+    for (size_t i = 0; i < extensions.size(); ++i) {
+      auto& id = extensions[i];
+      if (!used[i + 1] && id != SPDK_BLOBID_INVALID) {
+        retired.push_back(id);
+        id = SPDK_BLOBID_INVALID;
+      }
+    }
+    while (!extensions.empty() && extensions.back() == SPDK_BLOBID_INVALID)
+      extensions.pop_back();
+    return retired;
+  }
+  // Descriptors and snapshot headers may straddle nonadjacent physical blobs.
+  void transfer(const Entry& e, bool write, uint64_t off, void* data, size_t n) {
+    const auto limit = shared() ? e.bytes : cluster;
+    check(off <= limit && n <= limit - off, "outside pool metadata");
+    if (shared()) off += e.meta;
+    while (n) {
+      const auto id = shared() ? metadata_blob(off / cluster) : e.meta;
+      const auto bytes = std::min<uint64_t>(n, cluster - off % cluster);
+      io(write, addresses.at(id) + off % cluster, data, bytes);
+      off += bytes;
+      data = static_cast<char*>(data) + bytes;
+      n -= bytes;
+    }
+  }
+  Index index_for(const Entry& e) const {
+    if (!shared()) return {{e.meta}, snapshot_offset};
+    const auto begin = e.meta + snapshot_offset;
+    Index index;
+    index.offset = begin % cluster;
+    for (auto k = begin / cluster; k <= (e.meta + e.bytes - 1) / cluster; ++k)
+      index.blobs.push_back(metadata_blob(k));
+    return index;
+  }
   void format() {
     root = allocate();
+    header.magic = root_v3;
+    header.version = 3;
     header.store = uuid();
     publish();
     Completion c;
@@ -221,10 +271,9 @@ struct Directory {
   }
   void create() {
     auto n = containers(cfg.capacity, cfg.disk_bytes());
-    check(entries.size() < limit && n + 1 <= spdk_bs_free_cluster_count(bs),
-          "not enough space for pool and metadata");
-    Entry e{uuid(), allocate(), cfg.disk_bytes(), cfg.capacity, {}, {}};
+    Entry e{uuid(), 0, cfg.disk_bytes(), cfg.capacity, {}, {}, 0};
     check(cfg.shape_id().size() < sizeof(e.layout), "layout name too long");
+    reserve(e, n);
     std::snprintf(e.name, sizeof(e.name), "%s", cfg.pool_name.c_str());
     std::snprintf(e.layout, sizeof(e.layout), "%s", cfg.shape_id().c_str());
     Bytes buf(page + aligned(n * sizeof(Id)));
@@ -237,20 +286,24 @@ struct Directory {
     std::memcpy(buf.data(), &d, sizeof(d));
     d.checksum = spdk_snapshot::crc(buf.data(), buf.size());
     std::memcpy(buf.data(), &d, sizeof(d));
-    auto base = addresses.at(e.meta);
-    io(true, base, buf.data(), buf.size());
+    transfer(e, true, 0, buf.data(), buf.size());
     std::array<unsigned char, 2 * page> empty{};
-    io(true, base + snapshot_offset, empty.data(), empty.size());
+    transfer(e, true, snapshot_offset, empty.data(), empty.size());
     entries.push_back(e);
     // Verify before the new entry becomes reachable.
     descriptor(e);
     publish();
   }
   std::vector<Id> descriptor(const Entry& e) {
-    claim(e.meta);
     auto n = containers(e.capacity, e.stride);
+    if (shared()) {
+      check(e.bytes == metadata_size(e.capacity), "wrong metadata reservation");
+    } else {
+      claim(e.meta);
+      check(metadata_size(e.capacity) <= cluster, "pool index exceeds metadata blob");
+    }
     Bytes buf(page + aligned(n * sizeof(Id)));
-    io(false, addresses.at(e.meta), buf.data(), buf.size());
+    transfer(e, false, 0, buf.data(), buf.size());
     Descriptor d{};
     std::memcpy(&d, buf.data(), sizeof(d));
     auto checksum = d.checksum;
@@ -266,7 +319,7 @@ struct Directory {
     for (auto id : ids) claim(id);
     return ids;
   }
-  Id select(SPDKStorageAddress* map, std::string& tag) {
+  Index select(SPDKStorageAddress* map, std::string& tag) {
     load();
     std::set<std::string> names;
     std::set<UUID> uuids;
@@ -279,9 +332,13 @@ struct Directory {
             e.uuid != UUID{} && uuids.insert(e.uuid).second, "bad directory entry");
       auto data = descriptor(e);
 #ifdef CKV_POOL_OFFLINE
-      if (cfg.action == Action::List)
-        std::printf("pool=%s uuid=%s layout=%s capacity=%lu block_bytes=%lu blobs=%zu\n",
+      if (cfg.action == Action::List) {
+        std::printf("pool=%s uuid=%s layout=%s capacity=%lu block_bytes=%lu blobs=%zu",
                     e.name, hex(e.uuid).c_str(), e.layout, e.capacity, e.stride, data.size());
+        if (shared())
+          std::printf(" metadata_offset=%lu metadata_bytes=%lu", e.meta, e.bytes);
+        std::putchar('\n');
+      }
 #endif
       if (e.name == cfg.pool_name) {
         selected = i;
@@ -296,7 +353,16 @@ struct Directory {
       std::printf("store=%s generation=%lu pools=%zu free_gib=%lu orphans=%zu\n",
                   hex(header.store).c_str(), header.epoch, entries.size(),
                   spdk_bs_free_cluster_count(bs), orphans);
-    if (cfg.action == Action::List) return SPDK_BLOBID_INVALID;
+    if (cfg.action == Action::List) {
+      if (shared()) {
+        size_t count = 1;
+        for (auto id : extensions) count += id != SPDK_BLOBID_INVALID;
+        std::printf("directory_version=3 metadata_blobs=%zu (including super)\n", count);
+      } else {
+        std::printf("directory_version=2 dedicated metadata blobs\n");
+      }
+      return {};
+    }
     if (maintenance) {
       // All descriptors, blob references and locations were validated above.
       // Do not free any data until both directory copies are healthy.
@@ -316,7 +382,7 @@ struct Directory {
           std::printf("reclaimed=%zu\n", orphans);
         }
       }
-      return SPDK_BLOBID_INVALID;
+      return {};
     }
     if (cfg.action == Action::Check)
       check(!orphans && !degraded, "directory needs attention");
@@ -325,7 +391,7 @@ struct Directory {
     if (cfg.action == Action::Create) {
       check(selected == entries.size(), "pool name already exists");
       create();
-      return SPDK_BLOBID_INVALID;
+      return {};
     }
 #endif
     check(selected < entries.size(), "named pool not found");
@@ -335,10 +401,11 @@ struct Directory {
 #ifdef CKV_POOL_OFFLINE
     if (cfg.action == Action::Delete) {
       entries.erase(entries.begin() + selected);
+      auto retired = shared() ? detach_unused() : std::vector<Id>{e.meta};
       publish();  // Both copies must forget these IDs before ANY reclamation.
       for (auto id : ids) release(id);
-      release(e.meta);
-      return SPDK_BLOBID_INVALID;
+      for (auto id : retired) release(id);
+      return {};
     }
 #endif
     // Stable one-based pool extents, independent of SPDK Blob IDs and writer TP.
@@ -352,13 +419,14 @@ struct Directory {
     }
     check(i == e.capacity, "incomplete named pool mapping");
     tag = "/" + hex(header.store) + "/" + hex(e.uuid);
-    return e.meta;
+    return index_for(e);
   }
 };
 }  // namespace
 
-Id open(const Profile& cfg, spdk_blob_store* bs, const std::vector<SPDKStorageAddress>& found,
-        SPDKStorageAddress* map, std::string& tag, const Poll& poll, const Transfer& io) {
+Index open(const Profile& cfg, spdk_blob_store* bs,
+           const std::vector<SPDKStorageAddress>& found, SPDKStorageAddress* map,
+           std::string& tag, const Poll& poll, const Transfer& io) {
   check(spdk_bs_get_cluster_size(bs) == cluster && spdk_bs_get_io_unit_size(bs) == page,
         "unexpected named store geometry");
   Directory d(cfg, bs, poll, io);
@@ -366,7 +434,7 @@ Id open(const Profile& cfg, spdk_blob_store* bs, const std::vector<SPDKStorageAd
 #ifdef CKV_POOL_OFFLINE
   if (cfg.action == Action::Format) {
     d.format();
-    return SPDK_BLOBID_INVALID;
+    return {};
   }
 #endif
   return d.select(map, tag);
