@@ -21,13 +21,15 @@ struct SnapshotDevice {
   virtual ~SnapshotDevice() = default;
   virtual void release_split(uint64_t) {}
   bool page_tags = false;
+  std::string snapshot_tag;
+  bool strict_check = false;  // Offline check reports degraded mirrors without repairing.
   virtual void prepare_splits(uint32_t) {}
   // After a durable save, leave only safe-to-reuse slots in the batch.
   // Return true if another checkpoint is needed to release older references.
   virtual bool retire(std::vector<uint32_t>&) { return false; }
   virtual void start_checkpoint() {}
   uint32_t retire_threshold = 0;
-  // Dense handles only live for one boot.
+  // Named pools persist stable extent IDs. Legacy SPDK pools use Blob IDs.
   virtual uint64_t persistent_id(uint64_t ref) const = 0;
   virtual uint64_t runtime_id(uint64_t id) const = 0;
   virtual void transfer(bool write, uint64_t offset, void* data,

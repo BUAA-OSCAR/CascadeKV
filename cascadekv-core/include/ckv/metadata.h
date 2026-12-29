@@ -12,7 +12,7 @@ namespace ckv {
 struct WorkerPlan {
   KVLayout kv;
   uint64_t private_bytes = 0;
-  bool mla_restore_high_priority = true, mla_batch_dma = true;
+  bool mla_restore_high_priority = true, mla_batch_dma = false;
 };
 
 // The service publishes one extent per key. Workers publish staging

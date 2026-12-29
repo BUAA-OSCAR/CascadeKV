@@ -92,9 +92,9 @@ struct Reader : spdk_bs_dev {
         this);
     wait();
   }
-  void verify(BlobAddress address, uint64_t bytes) {
+  void verify(SPDKStorageAddress address, uint64_t bytes) {
     spdk_bs_open_blob(
-        bs, address.id,
+        bs, address.blob_id,
         [](void* p, spdk_blob* b, int rc) {
           static_cast<Reader*>(p)->blob = b;
           finish(p, rc);
@@ -143,7 +143,7 @@ int main() try {
   cfg.devices = {"ram"};
   cfg.block_bytes = 33 * 4096;
   Memory disk(BlobPool::size(cfg));
-  std::vector<BlobAddress> original(cfg.extent_count()),
+  std::vector<SPDKStorageAddress> original(cfg.extent_count()),
       reloaded(original.size());
   std::array<char, 8192> index{};
   index.fill(23);
@@ -176,8 +176,11 @@ int main() try {
     std::array<char, 8192> copy{};
     pool->checkpoint(false, 0, copy.data(), copy.size());
     check(index == copy);
+    const SPDKStorageMap legacy(cfg, reloaded.data());
     for (size_t i = 0; i < original.size(); ++i) {
-      check(original[i].id == reloaded[i].id);
+      check(legacy.persistent_id(i + 1) == original[i].blob_id);
+      check(legacy.runtime_id(original[i].blob_id) == i + 1);
+      check(original[i].blob_id == reloaded[i].blob_id);
       check(original[i].logical == reloaded[i].logical);
     }
   }
@@ -188,7 +191,7 @@ int main() try {
   cfg.block_bytes = 48ull << 20;
   cfg.create_blobstore = true;
   Memory pages(BlobPool::size(cfg));
-  BlobAddress addr{};
+  SPDKStorageAddress addr{};
   {
     auto pool = BlobPool::open(cfg, pages, &addr);
     std::memset(pages.media.data() + addr.logical, 0x5a, cfg.disk_bytes());
@@ -197,9 +200,9 @@ int main() try {
   for (unsigned tp : {2, 4, 8, 1}) {
     cfg.ranks = tp;
     cfg.block_bytes = (48ull << 20) / tp;
-    BlobAddress next{};
+    SPDKStorageAddress next{};
     auto pool = BlobPool::open(cfg, pages, &next);
-    check(next.id == addr.id && next.logical == addr.logical);
+    check(next.blob_id == addr.blob_id && next.logical == addr.logical);
     check(pages.media.at(next.logical + cfg.disk_bytes() - 1) == 0x5a);
   }
   spdk_env_fini();

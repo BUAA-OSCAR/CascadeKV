@@ -277,7 +277,7 @@ a peer uses no SSD queue credit. After 100 ms a peer may take over an
 unstarted read. The slot is reusable after all GPU copies finish.
 
 See [MLA transfer settings](configuration.md#control-mla-transfers) to
-choose between batch DMA and scatter.
+use the default scatter kernel or opt in to batch DMA.
 
 For multi-GPU MLA, leave `mla_read_pool_mib` unset for automatic sizing. To choose a
 shared read payload size, specify it in MiB. Rank 0 gets the space left

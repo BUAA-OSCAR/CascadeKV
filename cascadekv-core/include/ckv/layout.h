@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <stdexcept>
 
 namespace ckv {
 struct Config;
@@ -19,13 +20,24 @@ struct KVLayout {
     return tp == 1 || tp == 2 || tp == 4 || tp == 8;
   }
   static bool page_tp(uint64_t tp) { return supported_tp(tp); }
-  uint64_t physical(uint64_t ref) const {
-    return pages() ? uint32_t(ref) : ref;
+  // Shared reference: [writer TP:8 | one-based pool extent:56].
+  // MLA stores a full replica and uses writer 0.
+  static constexpr unsigned writer_shift = 56;
+  static constexpr uint64_t extent_mask = (uint64_t{1} << writer_shift) - 1;
+  static constexpr uint32_t writer_tp(uint64_t ref) {
+    return uint32_t(ref >> writer_shift);
   }
-  // Only pages need the writer TP in the high word. MLA extents are
-  // complete at every TP and retain the same ID across restarts.
+  static constexpr uint64_t extent_id(uint64_t ref) { return ref & extent_mask; }
+  static uint64_t pack_extent(uint64_t writer, uint64_t id) {
+    if (!id || id > extent_mask || (writer && !page_tp(writer)))
+      throw std::invalid_argument("invalid writer TP or extent ID");
+    return (writer << writer_shift) | id;
+  }
+  uint64_t physical(uint64_t ref) const {
+    return pages() ? extent_id(ref) : ref;
+  }
   uint64_t tagged(uint64_t id) const {
-    return pages() ? (uint64_t(ranks) << 32) | id : id;
+    return pack_extent(pages() ? ranks : 0, id);
   }
   bool single_mla() const { return format == Format::Mla; }
   uint32_t row_bytes() const {
@@ -39,7 +51,7 @@ struct KVLayout {
   bool shared_reads() const { return ranks > 1; }
   bool shared_read(uint64_t ref) const {
     return shared_reads() &&
-           (single_mla() || (page_tp(ref >> 32) && (ref >> 32) < ranks));
+           (single_mla() || (page_tp(writer_tp(ref)) && writer_tp(ref) < ranks));
   }
   uint32_t shards() const { return primary_only() ? 1u : ranks; }
   uint64_t extent_count() const { return capacity; }

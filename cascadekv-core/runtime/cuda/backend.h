@@ -2,6 +2,7 @@
 #pragma once
 #include "../device.h"
 #include "api.h"
+#include "ckv/layout.h"
 #include <algorithm>
 
 namespace cascadekv::device {
@@ -11,7 +12,7 @@ struct Mapping {
   Block prepare(void* host, const int64_t* map, int64_t tokens, int64_t skip,
                 uint64_t extent) {
     std::copy_n(map, tokens, slots);
-    return {host, slots, tokens, skip, 0, uint32_t(extent >> 32)};
+    return {host, slots, tokens, skip, 0, ckv::KVLayout::writer_tp(extent)};
   }
 };
 

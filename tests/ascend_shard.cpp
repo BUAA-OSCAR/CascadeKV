@@ -35,7 +35,7 @@ static void test(aclrtStream stream, unsigned writer, unsigned reader,
   auto range = ckv::page_range(bytes, reader, rank, writer, 0, bytes);
   ascend::Mapping map;
   auto block = map.prepare(host + range.source, slots, tokens, skip,
-                           uint64_t(writer) << 32);
+                           ckv::KVLayout::pack_extent(writer, 1));
   for (size_t pos = 0; pos < bytes;) {
     const auto n = std::min<size_t>(bytes - pos, 19 * 4096);
     check(

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "ckv/pool.h"
+#include "ckv/snapshot.h"
 #include "snapshot_format.h"
 #include <cstring>
 #include <stdexcept>
@@ -10,15 +10,10 @@ using namespace spdk_snapshot;
 
 Snapshot::Snapshot(SnapshotDevice& d, uint32_t n, std::string id)
     : device(d), capacity(n), identity(std::move(id)) {
+  identity += device.snapshot_tag;
   if (!capacity || identity.empty() ||
       identity.size() > sizeof(Header::identity))
     throw std::invalid_argument("invalid snapshot geometry or identity");
-}
-
-bool pristine(SnapshotDevice& device) {
-  Header heads[2]{}, empty[2]{};
-  device.transfer(false, 0, heads, sizeof(heads));
-  return !std::memcmp(heads, empty, sizeof(heads));
 }
 
 std::vector<IndexRow> Snapshot::load(std::string* inspect_prefix) {
@@ -44,6 +39,8 @@ std::vector<IndexRow> Snapshot::load(std::string* inspect_prefix) {
     if (!inspect_prefix) save({});
     return {};
   }
+  if (device.strict_check && std::memcmp(heads, heads + 1, sizeof(Header)))
+    throw std::runtime_error("degraded SPDK snapshot mirrors");
   auto h = *best;
   auto bytes = payload(h, capacity, [&](auto off, auto* dst, auto n) {
     device.transfer(false, off, dst, n);
@@ -56,11 +53,14 @@ std::vector<IndexRow> Snapshot::load(std::string* inspect_prefix) {
     Record r;
     auto* src = bytes.data() + i * stride();
     std::memcpy(&r, src, sizeof(r));
-    // For paged KV the high half of the key length records writer TP. Keep
-    // the entire 64-bit Blobstore ID intact, including its generation.
-    uint64_t writer = 0;
+    // The on-disk writer stays separate from the CKV2 extent ID so
+    // CKV1 records can still hold a full 64-bit Blobstore ID.
+    uint8_t writer = 0;
     if (device.page_tags) {
-      writer = r.length >> 16;
+      // Preserve the existing wire offsets: length[15:0], TP[23:16],
+      // reserved[31:24]. Reject nonzero reserved bits before narrowing.
+      if (r.length >> 24) throw std::runtime_error("invalid snapshot tag");
+      writer = uint8_t(r.length >> 16);
       if (!Profile::page_tp(writer))
         throw std::runtime_error("invalid snapshot writer TP");
       r.length &= 0xffff;
@@ -74,8 +74,8 @@ std::vector<IndexRow> Snapshot::load(std::string* inspect_prefix) {
     std::memcpy(&id, src + sizeof(r), sizeof(id));
     auto ref = device.runtime_id(id);
     if (writer) {
-      if (!ref || ref > capacity) throw std::runtime_error("invalid page blob");
-      ref |= writer << 32;
+      if (!ref || ref > capacity) throw std::runtime_error("invalid page extent");
+      ref = KVLayout::pack_extent(writer, ref);
     }
     rows.push_back({r.slot, r.version, {r.key, r.length}, ref});
   }
@@ -105,7 +105,7 @@ void Snapshot::save(const std::vector<IndexRow>& rows) {
       throw std::runtime_error("invalid snapshot row");
     Record r{row.version, row.slot, uint32_t(row.key.size()), {}};
     if (device.page_tags) {
-      const auto tp = row.extent >> 32;
+      const auto tp = KVLayout::writer_tp(row.extent);
       if (!Profile::page_tp(tp))
         throw std::runtime_error("invalid page writer TP");
       r.length |= uint32_t(tp) << 16;
@@ -113,8 +113,8 @@ void Snapshot::save(const std::vector<IndexRow>& rows) {
     std::memcpy(r.key, row.key.data(), row.key.size());
     auto* dst = bytes.data() + i * stride();
     std::memcpy(dst, &r, sizeof(r));
-    auto id = device.persistent_id(device.page_tags ? uint32_t(row.extent)
-                                                    : row.extent);
+    auto ref = device.page_tags ? KVLayout::extent_id(row.extent) : row.extent;
+    auto id = device.persistent_id(ref);
     std::memcpy(dst + sizeof(r), &id, sizeof(id));
   }
   Header h{magic,

@@ -16,19 +16,37 @@ def main():
     parser.add_argument("--peer-dir", type=Path,
                         help="directory containing the other backend's helper")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("info", "create"):
+    single = ("info", "check", "create", "list", "mkfs", "delete")
+    for name in single:
         cmd = commands.add_parser(name)
         cmd.add_argument("--config", type=Path, required=True)
-        if name == "create":
+        if name == "check":
+            cmd.add_argument("--store-only", action="store_true")
+            action = cmd.add_mutually_exclusive_group()
+            action.add_argument("--repair", action="store_true",
+                                help="restore the directory mirror, keeping all blobs")
+            action.add_argument("--reclaim-orphans", type=int, metavar="COUNT",
+                                help="reclaim exactly COUNT unreachable blobs after repair")
+            cmd.add_argument("--confirm-store", metavar="UUID")
+        if name == "mkfs":
+            cmd.add_argument("--dry-run", action="store_true")
+            cmd.add_argument("--protect", type=Path, action="append", default=[],
+                             help="also exclude all members of this named store range")
+        if name == "delete":
+            cmd.add_argument("--confirm-name", required=True)
+        if name in ("create", "mkfs"):
             cmd.add_argument("--create-blobstore", action="store_true",
                              help="DANGER: initialize the configured raw SPDK range")
     for name in ("copy", "verify"):
         cmd = commands.add_parser(name)
         cmd.add_argument("--src", type=Path, required=True)
         cmd.add_argument("--dst", type=Path, required=True)
+        if name == "verify":
+            cmd.add_argument("--subset", action="store_true", help="allow extra destination keys and local versions")
         if name == "copy":
+            cmd.add_argument("--merge", action="store_true", help="add missing keys without eviction")
             cmd.add_argument("--dry-run", action="store_true",
-                             help="check source index and target profile without opening target")
+                             help="check source and destination without writing")
     args = parser.parse_args()
     dirs = [Path(__file__).resolve().parent]
     if args.peer_dir:
@@ -47,15 +65,60 @@ def main():
                 return backend, exe
         parser.error(f"missing ckv-pool-{backend}, specify --peer-dir before the command")
 
-    if args.command in ("info", "create"):
+    if args.command in single:
         backend, exe = helper(args.config)
         op = args.command
-        if op == "create" and backend == "spdk":
+        cfg = json.loads(args.config.read_text())
+        named = backend == "spdk" and "store_gib" in cfg
+        if op in ("mkfs", "delete", "list") and not named:
+            parser.error("requires a named SPDK store (store_gib)")
+        if op == "delete":
+            if args.confirm_name != cfg.get("pool_name"):
+                parser.error("--confirm-name must match pool_name")
+            return subprocess.call([exe, op, args.config, args.confirm_name])
+        if op == "check":
+            reclaim = args.reclaim_orphans
+            if args.repair or reclaim is not None or args.confirm_store is not None:
+                if not named or not args.confirm_store or not (args.repair or reclaim is not None):
+                    parser.error("directory repair/reclamation requires a named store and --confirm-store UUID")
+                if reclaim is not None and reclaim < 1:
+                    parser.error("provide the positive orphan count reported by fsck")
+                op = "repair" if args.repair else "reclaim"
+                extra = [] if args.repair else [str(reclaim)]
+                return subprocess.call([exe, op, args.config, args.confirm_store, *extra])
+            if args.store_only or (named and "pool_name" not in cfg):
+                if not named:
+                    parser.error("--store-only requires a named store")
+                return subprocess.call([exe, "audit", args.config])
+        if op == "mkfs":
+            def span(p):
+                # Reserve whole stripes on each drive, including the last one.
+                n = len(p["devices"])
+                size, offset = p["store_gib"], p["offset_mib"]
+                if (p.get("backend", "spdk") != "spdk" or not n or
+                        type(size) is not int or type(offset) is not int or
+                        size < 4 or offset < 0 or len(set(p["devices"])) != n):
+                    parser.error("invalid SPDK store range")
+                start = offset * 8
+                return start, start + (size * 8192 + n - 1) // n
+            start, end = span(cfg)
+            for profile in args.protect:
+                other = json.loads(profile.read_text())
+                a, b = span(other)
+                if set(cfg["devices"]) & set(other["devices"]) and start < b and a < end:
+                    parser.error(f"range overlaps protected store {profile}")
+            if args.dry_run:
+                if args.create_blobstore:
+                    parser.error("choose either --dry-run or --create-blobstore")
+                return subprocess.call([exe, "probe", args.config])
+        if op == "mkfs" and not args.create_blobstore:
+            parser.error("mkfs requires --create-blobstore on a dedicated range")
+        if op == "create" and backend == "spdk" and not named:
             if not args.create_blobstore:
                 parser.error("raw creation requires --create-blobstore and a dedicated range")
             op = "create-blobstore"
         elif op == "create" and args.create_blobstore:
-            parser.error("--create-blobstore requires an SPDK profile")
+            parser.error("only mkfs can format a named store")
         return subprocess.call([exe, op, args.config])
 
     src_backend, src = helper(args.src)
@@ -68,6 +131,12 @@ def main():
         a, b = root(args.src), root(args.dst)
         if a == b or a in b.parents or b in a.parents:
             parser.error("source and destination directories must be disjoint")
+    if src_backend == dst_backend == "spdk":
+        a, b = [json.loads(p.read_text()) for p in (args.src, args.dst)]
+        if set(a["devices"]) & set(b["devices"]):
+            parser.error("exclusive SPDK helpers require disjoint devices")
+        if a["shm_id"] == b["shm_id"] or a["snapshot_core"] == b["snapshot_core"]:
+            parser.error("use distinct SPDK shm_id and snapshot_core")
     plan = getattr(args, "dry_run", False)
     # Anonymous memory and the control sockets disappear with their owners.
     # Close the parent's peer sockets before waiting, including on exec errors.
@@ -85,7 +154,12 @@ def main():
                 [exe, op, path, str(fd), str(shared)], pass_fds=(fd, shared)))
 
         sender = start(src, "describe" if plan else "send", args.src, a)
-        receiver = start(dst, "plan" if plan else args.command, args.dst, b)
+        op = "plan" if plan else args.command
+        if getattr(args, "merge", False):
+            op = "plan-merge" if plan else "merge"
+        if getattr(args, "subset", False):
+            op = "subset"
+        receiver = start(dst, op, args.dst, b)
         fds.close()
         results = sender.wait(), receiver.wait()
         return int(any(results))

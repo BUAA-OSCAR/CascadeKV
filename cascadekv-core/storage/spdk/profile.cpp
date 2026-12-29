@@ -49,15 +49,15 @@ Profile Profile::service(int argc, char** argv) {
   return from_config({json.get()}, argv[2]);
 }
 
-void Profile::load_storage(Config cfg, const char* path) {
+void load_devices(Profile& p, Config cfg) {
+  auto& devices = p.devices;
   if (cfg.has("backend") && std::string_view(cfg.text("backend")) != "spdk")
     throw std::invalid_argument("expected spdk backend");
   if (!cfg.flag("allow_raw_nvme"))
     throw std::invalid_argument(
         "exclusive scratch NVMe access must be explicitly enabled");
-  capacity = cfg.capacity_blocks(disk_bytes());
-  shm_id = cfg.number("shm_id", INT32_MAX);
-  offset_bytes = cfg.number("offset_mib", 1ll << 30) << 20;
+  p.shm_id = cfg.number("shm_id", INT32_MAX);
+  p.offset_bytes = cfg.number("offset_mib", 1ll << 30) << 20;
   auto* devs = cfg.field("devices", json_type_array);
   std::set<std::string> used;
   for (size_t i = 0; i < json_object_array_length(devs); i++) {
@@ -66,8 +66,27 @@ void Profile::load_storage(Config cfg, const char* path) {
       throw std::invalid_argument("missing or duplicate PCIe device");
     devices.emplace_back(s);
   }
-  if (devices.empty() || devices.size() > 32 ||
-      capacity >
+  if (devices.empty() || devices.size() > 32)
+    throw std::invalid_argument("invalid device count");
+}
+
+void Profile::load_storage(Config cfg, const char* path) {
+  load_devices(*this, cfg);
+  if (cfg.has("store_gib") || cfg.has("pool_name")) {
+    store_gib = cfg.number("store_gib", 65536, 4);
+    pool_name = cfg.text("pool_name");
+    if (pool_name.empty() || pool_name.size() > 95 ||
+        pool_name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") != std::string::npos ||
+        pool_name == "." || pool_name == ".." ||
+        pool_name.size() != size_t(json_object_get_string_len(cfg.field("pool_name", json_type_string))))
+      throw std::invalid_argument("invalid pool_name");
+    if (!disk_bytes() || disk_bytes() > (1ull << 30))
+      throw std::invalid_argument("KV block exceeds SPDK data cluster");
+  }
+  capacity = cfg.capacity_blocks(disk_bytes());
+  if (store_gib && capacity > (store_gib << 30) / disk_bytes())
+    throw std::invalid_argument("capacity exceeds store_gib");
+  if (capacity >
           (UINT64_MAX - (offset_bytes * devices.size())) / block_bytes / ranks)
     throw std::invalid_argument("invalid NVMe geometry");
   // Offline calibration measures the devices directly. Leave sizing empty
@@ -124,6 +143,7 @@ std::string Profile::storage_identity() const {
   auto id = "spdk/" + shape_id() + "/" + std::to_string(capacity) + "/" +
             std::to_string(offset_bytes);
   for (const auto& addr : devices) id += "/" + addr;
+  if (store_gib) id += "/v2/" + std::to_string(store_gib) + "/" + pool_name;
   return id;
 }
 std::string Profile::session_suffix() const {

@@ -91,11 +91,12 @@ def test(root, build, model, mla):
     bad.write_text(json.dumps(dict(json.loads(bad.read_text()), model_config=str(other))))
     run(tool, "copy", "--src", src, "--dst", bad, failure="incompatible KV layouts")
     assert not (root / "other").exists()
-    run(tool, "copy", "--src", src, "--dst", raw, "--dry-run")
+    # A dry-run now opens the destination read-only after explicit creation.
     assert not image.exists()
     run(tool, "create", "--config", raw, failure="--create-blobstore")
     assert not image.exists()
     run(tool, "create", "--config", raw, "--create-blobstore")
+    run(tool, "copy", "--src", src, "--dst", raw, "--dry-run")
     # Fail a payload write after the import marker is durable.
     os.environ["CKV_TEST_IO_ERROR"] = "1"
     try:

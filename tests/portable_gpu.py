@@ -22,13 +22,13 @@ def run(build, layout):
                                   num_key_value_heads=8, head_dim=128))
         model.write_text(json.dumps(shape))
 
-        def session(tp, phase, key, calibrated=False, scatter=False):
+        def session(tp, phase, key, calibrated=False, batch_dma=False):
             config = dict(backend="io_uring", storage_path=str(pool), capacity=4, ranks=tp,
                           model_config=str(model),
                           cores=cores[:tp], snapshot_core=cores[tp],
                           auto_calibrate=False, read_priority=True)
-            if scatter:
-                config["mla_batch_dma"] = False
+            if batch_dma:
+                config["mla_batch_dma"] = True
             if mla and tp == 2:
                 config["mla_read_pool_mib"] = 8  # force reuse of one slot
             if phase in ("bounded", "async", "multi") or (layout == "page" and tp == 2):
@@ -90,8 +90,8 @@ def run(build, layout):
         session(1, "read", "c")
         session(2, "multi", "b")
         session(2, "async", "b")
-        # Read the same pool using the original scatter fallback.
-        session(1, "read", "b", scatter=True)
+        # Opt in to batch DMA for one read, then return to default scatter.
+        session(1, "read", "b", batch_dma=True)
         session(1, "read", "a")
 
 
