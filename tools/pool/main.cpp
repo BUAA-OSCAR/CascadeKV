@@ -47,9 +47,7 @@ int main(int argc, char** argv) try {
         cfg, op == "audit" ? PoolMode::Inspect : PoolMode::Import);
     return 0;
   }
-  if (argc == 3 &&
-      (op == "mkfs" || op == "list" || (op == "create" && cfg.named_store()))) {
-    require(cfg.named_store(), "expected named SPDK store");
+  if (argc == 3 && (op == "mkfs" || op == "list" || op == "create")) {
     cfg.action = op == "mkfs"   ? Action::Format
                  : op == "list" ? Action::List
                                 : Action::Create;
@@ -58,26 +56,26 @@ int main(int argc, char** argv) try {
     return 0;
   }
   if (argc == 4 && op == "delete") {
-    require(cfg.named_store() && cfg.pool_name == argv[3], "invalid pool deletion");
+    require(cfg.pool_name == argv[3], "invalid pool deletion");
     cfg.action = Action::Delete;
     auto dev = open_pool_device(cfg, PoolMode::Import);
     return 0;
   }
-  if (op == "check" && cfg.named_store()) cfg.action = Action::Check;
-  require(!(cfg.named_store() && op == "create-blobstore"),
-          "use mkfs for named stores");
+  if (op == "check") cfg.action = Action::Check;
 #else
   auto cfg = Profile::from_config({json.get()}, nullptr);
 #endif
   if (argc == 3 && (op == "info" || op == "check")) {
     inspect_pool(cfg, op == "check");
-  } else if (argc == 3 && op == CKV_CREATE_COMMAND) {
+#ifndef CKV_POOL_SPDK
+  } else if (argc == 3 && op == "create") {
     auto dev = open_pool_device(cfg, PoolMode::Create);
     require(pristine(*dev), "pool initialization failed");
     std::printf("created %s capacity=%u\n", cfg.shape_id().c_str(),
                 cfg.capacity);
+#endif
   } else {
-    require(argc == 5, "invalid command or missing explicit create flag");
+    require(argc == 5, "invalid pool command");
     pool_operation(cfg, op, std::stoi(argv[3]), std::stoi(argv[4]));
   }
   return 0;

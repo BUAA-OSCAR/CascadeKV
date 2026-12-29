@@ -206,10 +206,10 @@ before starting the service and fails if the name already exists.
 bash "$ex/run-vllm.sh" "${raw[@]}" --create-pool --output "$work/spdk-first"
 ```
 
-To reopen the same named pool, omit the flag. Record whether the run
-started warm. The old benchmark option `--create-blobstore` is no longer
-accepted. For an old single-pool layout, follow the
-[migration guide](../docs/pool.md#copy-and-verify).
+To reopen the same named pool, omit the flag. The runner records
+`create_pool` separately from the recovered block count. A reopened pool
+can still be empty. SPDK benchmarks require a named pool. Old single-pool
+stores cannot be reopened or imported with the current tools.
 
 ```bash
 bash "$ex/run-vllm.sh" "${raw[@]}" --output "$work/spdk-repeat"
@@ -237,7 +237,26 @@ model path, engine settings, GPU and CPU placement, loading mode
 and exact prompt hashes before combining results. It labels each row
 with `async_restore` and reports `read_qd` and `pool_name` when recorded.
 Compare older synchronous CascadeKV runs separately from asynchronous ones.
-Check the initial cache state and memory budgets separately. With one CascadeKV run,
+
+Successful runs record these checks in `run.json`, `summary.json` and the CSV.
+
+- `cpu_affinity` lists the CPUs available to the offline worker at startup
+  or the ShareGPT server after its health check. Both runners check the
+  effective Linux affinity against the `numactl` mask before issuing requests.
+  This check covers the main process only.
+- `initial_cache_state` describes the KV store before the workload, including
+  before ShareGPT populates it. LMCache and Mooncake start `cold` in private
+  temporary directories. CascadeKV reads `initial_committed_blocks` from the
+  first recovery in `meta.log`. Zero means `cold` and a positive count means
+  `populated`. A missing or ambiguous recovery record fails the run.
+  A populated pool does not guarantee hits for the current prompts.
+
+The report rejects different CPU lists, initial block counts and mixtures
+of verified and older runs. Older runs can be listed together with blank
+placement, cache and gain fields. Check memory budgets separately. Even
+equal block counts cannot establish that two pools contain the same keys.
+
+With one CascadeKV run and verified conditions,
 `cascadekv_gain_pct` on each baseline row is the reduction in mean
 prefill latency for that phase, `100 × (1 − CascadeKV / baseline)`.
 A positive value means CascadeKV is faster.

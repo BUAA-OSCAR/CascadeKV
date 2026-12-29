@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,22 @@ from benchmarks.common.config import (
 )
 from benchmarks.common.metrics import summarize
 from benchmarks.common.processes import process, wait_for
+
+
+def initial_cache(root, run):
+    """Count blocks recovered on the first join, before any benchmark writes."""
+    if run["system"] != "cascadekv":
+        # Both baselines start new services with private temporary storage.
+        return dict(initial_cache_state="cold")
+    log = (root / "meta.log").read_text(errors="replace")
+    counts = re.findall(r"^CascadeKV recovered (\d+) committed blocks in \d+ us$", log, re.M)
+    if len(counts) != 1:
+        raise RuntimeError(f"expected one recovery record in {root / 'meta.log'}")
+    count = int(counts[0])
+    if count and (run["backend"] == "io_uring" or run.get("create_pool")):
+        raise RuntimeError("new cache unexpectedly recovered committed blocks")
+    return dict(initial_cache_state="populated" if count else "cold",
+                initial_committed_blocks=count)
 
 
 def main():
@@ -176,6 +193,9 @@ def main():
             rows = sharegpt.measure(out, engine, env, binding, args.sharegpt, args.history, args.port)
     if native and child.returncode:
         raise RuntimeError("metadata shutdown failed, see meta.log")
+    # Both runners verify the effective process mask before sending requests.
+    run.update(cpu_affinity=binding[1], **initial_cache(out, run))
+    write(out / "run.json", run)
     write(out / "requests.json", rows)
     summary = summarize(rows, args.workload, read(out / "timing.json"))
     summary.update(run)

@@ -35,7 +35,7 @@ void lifecycle() {
             << R"("model_config":)"
             << (replicated ? model.mla(bytes / 16384, 24, 8)
                            : model.gqa(bytes / 16384, 2, 16))
-            << R"(,"offset_mib":1,"allow_raw_nvme":true,"read_priority":false)"
+            << R"(,"offset_mib":1,"allow_raw_nvme":true,"pool_name":"test","read_priority":false)"
             << extra << "}";
         return Profile::load(path);
       };
@@ -45,7 +45,7 @@ void lifecycle() {
     for (unsigned i = 0; i < tp; ++i) out << (i ? "," : "") << i;
     out << R"(],"snapshot_core":)" << tp << R"(,"ranks":)" << tp
         << R"(,"capacity_gib":1,"shm_id":1,"model_config":)" << config
-        << R"(,"offset_mib":1,"allow_raw_nvme":true,"read_priority":false})";
+        << R"(,"offset_mib":1,"allow_raw_nvme":true,"pool_name":"test","read_priority":false})";
     out.close();
     return Profile::load(path);
   };
@@ -125,20 +125,20 @@ void lifecycle() {
   std::ofstream(path)
       << R"({"devices":["ffff:ff:1f.7"],"cores":[0],"snapshot_core":1,"ranks":1,"capacity":4,"shm_id":1,"model_config":)"
       << model.gqa(16, 4, 128)
-      << R"(,"offset_mib":1,"allow_raw_nvme":true,"read_priority":true,"auto_calibrate":true})";
+      << R"(,"offset_mib":1,"allow_raw_nvme":true,"pool_name":"test","read_priority":true})";
   char name[] = "ckv-meta", socket[] = "/tmp/meta.sock";
   char create[] = "--create-blobstore";
   char automatic[] = "--auto-calibrate";
   char* args[] = {name, create, path, socket};
-  auto fresh = Profile::service(4, args);
+  reject([&] { Profile::service(4, args); });
   args[1] = automatic;
   reject([&] { Profile::service(4, args); });
   char* normal[] = {name, path, socket};
   auto load = Profile::service(3, normal);
   std::filesystem::remove_all(folder);
-  check(!load.sizing.ssd_count && !load.create_blobstore);
-  check(fresh.create_blobstore);
-  check(fresh.storage_identity() == load.storage_identity());
+  check(!load.sizing.ssd_count && !load.formatting());
+  auto fresh = load;
+  fresh.action = Profile::Action::Format;  // Simulate the offline tool after its scan.
 
   std::array<char, 4096 * 5> media{};
   std::array<char, 4096> buf{};
@@ -153,10 +153,11 @@ void lifecycle() {
   };
   reject([&] { init(load); });
   check(init(fresh) && reads == 1);
-  media.back() = 1;
-  check(init(fresh) && reads == 1);
+  media[4095] = 1;
+  reject([&] { init(fresh); });
+  media[4095] = 0;
   std::memcpy(media.data(), "non-spdk", 8);
-  check(init(fresh) && reads == 1);
+  reject([&] { init(fresh); });
   reject([&] { init(load); });
   std::memcpy(media.data(), "SPDKBLOB", 8);
   check(!init(load) && reads == 1);

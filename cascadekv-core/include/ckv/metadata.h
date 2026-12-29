@@ -77,6 +77,8 @@ class Metadata {
 
  private:
   std::vector<Ticket> call(uint32_t op, const std::string& payload);
+  std::vector<Ticket> request_keys(uint32_t op, const std::vector<std::string>& keys);
+  void acknowledge(uint32_t op, const std::vector<Ticket>& tickets);
   std::string pool_;
   WorkerPlan plan_;
   int rank_;

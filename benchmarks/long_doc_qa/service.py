@@ -102,7 +102,7 @@ def serve(a, out, b, baseline, limit):
                 mp = start(out, launch["meta"], "meta.log", env, a)
                 for i in range(240):
                     if mp.poll() is not None:
-                        raise RuntimeError("meta exited")
+                        raise RuntimeError(f"metadata exited ({mp.returncode}), see {out / 'meta.log'}")
                     if (out / "meta.sock").is_socket():
                         break
                     time.sleep(1)
@@ -110,6 +110,8 @@ def serve(a, out, b, baseline, limit):
                     raise TimeoutError("meta did not start")
             ep = start(out, launch["cmd"], "engine.log", env, a)
             for i in range(420):
+                if mp is not None and mp.poll() is not None:
+                    raise RuntimeError(f"metadata exited ({mp.returncode}), see {out / 'meta.log'}")
                 if ep.poll() is not None:
                     raise RuntimeError("engine exited: " + str(ep.returncode))
                 try:
@@ -125,8 +127,11 @@ def serve(a, out, b, baseline, limit):
             print("READY", out.name, mem(), flush=True)
             yield url
         finally:
-            stop(ep)
-            stop(mp)
+            try:
+                stop(ep)
+            finally:
+                early_exit = mp is not None and mp.poll() is not None
+                stop(mp)
             for i in range(40):
                 if not cg("cgroup.procs"):
                     break
@@ -134,6 +139,11 @@ def serve(a, out, b, baseline, limit):
 
             if cg("cgroup.procs"):
                 raise RuntimeError("server processes still running in delegated group")
+
+        # Only validate shutdown on the success path. Preserve client/startup errors.
+        if mp is not None and (early_exit or mp.returncode != 0):
+            reason = "exited early" if early_exit else "shutdown failed"
+            raise RuntimeError(f"metadata {reason} ({mp.returncode}), see {out / 'meta.log'}")
 
 
 def measure(a, b, out):

@@ -142,6 +142,9 @@ the same pool in terminal 1 with the original configuration.
 "$CKV_PREFIX/bin/ckv-meta" "$conf/io.json" "$conf/metadata.sock"
 ```
 
+Keep the adjacent `metadata.sock.lock` file. For crash recovery or a
+busy path, see [Restart the metadata socket](configuration.md#restart-the-metadata-socket).
+
 Wait for `CascadeKV metadata ready`, then restart vLLM in terminal 2
 with the same command and environment from [step 3](#3-start-the-services-for-the-first-time).
 Look for `CascadeKV recovered 2 committed blocks` in terminal 1.
@@ -277,6 +280,18 @@ To
 keep the same pool directory. Each shared Qwen split needs about 48 MiB
 in `/dev/shm`.
 
+### Shared read timeouts
+
+When ranks share a chunk during a cross-TP page restore or an MLA restore,
+a waiting rank can take over an unclaimed chunk after 100 ms. Once a
+rank claims the chunk, it owns the buffer until its read completes.
+If the chunk is still in progress 30 seconds after the waiting rank
+queued its request, that rank reports a restore timeout. It leaves the
+owner's buffer and completion flag intact.
+
+Check the other ranks and storage for stalls. Stop all workers before
+restarting the metadata service and vLLM with the same pool.
+
 ### How shared MLA restores work
 
 With DeepSeek-V2-Lite at TP=2, 4 or 8, all GPUs hold the same MLA data.
@@ -285,8 +300,8 @@ Only rank 0 copies it back to the host and writes it to disk.
 On restore, ranks take turns reading whole blocks in extent ID order.
 The assigned rank reads the block in chunks into shared host memory.
 Each rank can copy a chunk to its GPU as soon as that chunk is ready.
-Waiting for a peer uses no SSD queue credit. After 100 ms a peer can take over an
-unstarted read. The slot is reusable after all GPU copies finish.
+Waiting for a peer uses no SSD queue credit. The slot is reusable after
+all GPU copies finish. See [shared read timeouts](#shared-read-timeouts).
 
 See [MLA transfer settings](configuration.md#control-mla-transfers) to
 use the default scatter kernel or opt in to batch DMA.

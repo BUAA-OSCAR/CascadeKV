@@ -93,13 +93,15 @@ void config() {
         << extra << "}";
     return Profile::load(path.c_str());
   };
-  auto p = profile(R"("snapshot_core":0)");
+  reject([&] { profile(R"("snapshot_core":0)"); });
+  reject([&] { profile(R"("snapshot_core":0,"store_gib":12)"); });
+  reject([&] { profile(R"("snapshot_core":0,"pool_name":"")"); });
+  auto p = profile(R"("snapshot_core":0,"pool_name":"qa")");
   check(p.snapshot_interval_ms == 5000);
-  check(!p.named_store());
   auto automatic = profile(R"("snapshot_core":0,"pool_name":"qa")");
   auto fixed = profile(R"("snapshot_core":0,"pool_name":"qa","store_gib":12)");
   const auto session = automatic.identity();
-  check(automatic.named_store() && automatic.auto_store && !automatic.store_gib);
+  check(automatic.auto_store && !automatic.store_gib);
   size_named_store(automatic, automatic.offset_bytes + (12ull << 30) + stripe - 1);
   check(automatic.store_gib == 12 && automatic.identity() == session);
   check(automatic.storage_identity() == fixed.storage_identity());
@@ -122,7 +124,7 @@ void config() {
   runtime.capacity++;
   check(p.storage_identity() != runtime.storage_identity());
   check(p.identity() ==
-        profile(R"("snapshot_core":2,"snapshot_interval_ms":50)").identity());
+        profile(R"("snapshot_core":2,"snapshot_interval_ms":50,"pool_name":"qa")").identity());
   reject([&] { profile(R"("snapshot_core":1)"); });
   reject([&] { profile(R"("snapshot_core":2,"index_path":"/tmp/map")"); });
   reject([&] { profile(R"("snapshot_core":2,"snapshot_interval_ms":0)"); });
@@ -143,26 +145,17 @@ int main() {
                                       target.transfer(false, off, dst, n);
                                     });
   };
-  // CKV2: two blocks share a real Blob ID. The descriptor may even list
-  // blobs in descending ID order. Neither affects the committed IDs.
+  // Snapshots use descriptor slots regardless of the data blob order.
   {
-    Profile p{};
-    p.store_gib = 12;
-    p.capacity = 3;
-    SPDKStorageAddress entries[] = {{99, 4096}, {99, 8192}, {42, 12288}};
     struct NamedDisk : Disk {
-      SPDKStorageMap map;
-      NamedDisk(const Profile& p, const SPDKStorageAddress* addr)
-          : map(p, addr) {
-        page_tags = true;
-      }
+      NamedDisk() { page_tags = true; }
       uint64_t persistent_id(uint64_t ref) const override {
-        return map.persistent_id(ref);
+        return checked_extent(3, ref);
       }
       uint64_t runtime_id(uint64_t id) const override {
-        return map.runtime_id(id);
+        return checked_extent(3, id);
       }
-    } named(p, entries);
+    } named;
     Snapshot snapshot(named, capacity, "named");
     const auto a = KVLayout::pack_extent(2, 2);
     const auto b = KVLayout::pack_extent(8, 1);

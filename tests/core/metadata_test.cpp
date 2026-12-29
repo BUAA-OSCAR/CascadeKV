@@ -57,7 +57,7 @@ void exercise(const char* exe, const std::string& path, bool replicated,
   auto cfg = path + "/io.json", socket = path + "/meta", a = path + "/a",
        b = path + "/b";
   std::ofstream(cfg)
-      << R"({"allow_raw_nvme":true,"snapshot_core":2,"devices":["ffff:ff:1f.7"],"cores":[0,1],"ranks":2,"capacity":)"
+      << R"({"allow_raw_nvme":true,"pool_name":"test","snapshot_core":2,"devices":["ffff:ff:1f.7"],"cores":[0,1],"ranks":2,"capacity":)"
       << capacity << R"(,"offset_mib":1,"shm_id":)" << getpid()
       << R"(,"read_priority":true,"model_config":)"
       << (replicated ? model.mla(27, 512, 64) : model.gqa(16, 8, 128)) << "}";
@@ -282,7 +282,7 @@ void portable(const char* exe, const std::string& path, bool mla) {
     auto socket = cfg + std::to_string(keys.size());
     {
       std::ofstream f(cfg);
-      f << R"({"devices":["ffff:ff:1f.7"],"allow_raw_nvme":true,"snapshot_core":9,)"
+      f << R"({"devices":["ffff:ff:1f.7"],"allow_raw_nvme":true,"pool_name":"test","snapshot_core":9,)"
         << R"("offset_mib":1,"shm_id":1,"read_priority":false,"capacity":8,)"
         << R"("model_config":")" << model << R"(","staging_gib":1,"ranks":)" << tp
         << R"(,"mla_batch_dma":)" << (keys.empty() ? "true" : "false")
@@ -349,7 +349,7 @@ void recovery(const char* exe, const std::string& path) {
   auto key = std::string("a\0b", 3);
   for (int pass = 0; pass < 3; ++pass) {
     std::ofstream(cfg)
-        << R"({"allow_raw_nvme":true,"snapshot_core":2,"devices":["ffff:ff:1f.7"],"cores":[0,1],"ranks":2,"capacity":8,"offset_mib":1,"shm_id":)"
+        << R"({"allow_raw_nvme":true,"pool_name":"test","snapshot_core":2,"devices":["ffff:ff:1f.7"],"cores":[0,1],"ranks":2,"capacity":8,"offset_mib":1,"shm_id":)"
         << getpid() + pass << R"(,"model_config":)" << model.gqa(8, 2, 128)
         << R"(,"read_priority":)" << (pass ? "false" : "true") << R"(})";
     auto socket = path + "/restart" + std::to_string(pass);
@@ -406,7 +406,7 @@ void snapshot_recovery(const char* exe, const std::string& path) {
     // Use a short timer to test periodic capture and delayed slot reuse.
     // For other boots, only a clean shutdown can produce a checkpoint.
     std::ofstream out(cfg);
-    out << R"({"allow_raw_nvme":true,"snapshot_core":2,"devices":["ffff:ff:1f.7"],"cores":[0,1],"ranks":2,"capacity":8,"offset_mib":1,"shm_id":)"
+    out << R"({"allow_raw_nvme":true,"pool_name":"test","snapshot_core":2,"devices":["ffff:ff:1f.7"],"cores":[0,1],"ranks":2,"capacity":8,"offset_mib":1,"shm_id":)"
         << getpid() << R"(,"model_config":)" << model.gqa(8, 2, 128)
         << R"(,"read_priority":true)";
     if (pass != 4)
@@ -524,7 +524,7 @@ int main(int argc, char** argv) try {
   TestModel fixture;
   auto load = [&](std::string value, const char* device = "ffff:ff:1f.7") {
     std::ofstream(profile)
-        << R"({"allow_raw_nvme":true,"snapshot_core":2,"devices":[")" << device
+        << R"({"allow_raw_nvme":true,"pool_name":"test","snapshot_core":2,"devices":[")" << device
         << R"("],"cores":[0],"ranks":1,"capacity":1,"offset_mib":1,"shm_id":1,"model_config":)"
         << fixture.mla(27, 512, 64) << R"(,"read_priority":true)"
         << (value.empty() ? "" : R"(,"read_qd":)" + value) << "}";
@@ -535,7 +535,7 @@ int main(int argc, char** argv) try {
   const auto shape_path = fixture.path;
   auto staged = [&](uint32_t ranks, const std::string& extra = "") {
     std::ofstream(profile)
-        << R"({"allow_raw_nvme":true,"snapshot_core":2,"devices":["ffff:ff:1f.7"],"cores":[0)"
+        << R"({"allow_raw_nvme":true,"pool_name":"test","snapshot_core":2,"devices":["ffff:ff:1f.7"],"cores":[0)"
         << (ranks == 2 ? ",1" : "") << R"(],"ranks":)" << ranks
         << R"(,"capacity":4096,"offset_mib":1,"shm_id":1,"read_priority":true,"model_config":)"
         << shape_path << extra << "}";

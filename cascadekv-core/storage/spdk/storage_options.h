@@ -39,9 +39,8 @@ struct StorageOptions {
   static constexpr uint64_t max_store_gib = 65536;
   uint64_t store_gib = 0;
   bool auto_store = false;
-  bool named_store() const { return auto_store || store_gib != 0; }
   std::string pool_name;
-  bool create_blobstore = false;    // Refuse an existing Blobstore signature.
+  bool formatting() const { return action == Action::Format; }
 };
 inline uint64_t fence_count(uint64_t block) { return 1 + (block - 1) / stripe; }
 struct Address {

@@ -45,7 +45,6 @@ class OfflinePool final : public PoolDevice, private BlobDisk {
   std::unique_ptr<void, decltype(&spdk_dma_free)> buffer{nullptr,
                                                          spdk_dma_free};
   std::vector<SPDKStorageAddress> addresses;
-  const SPDKStorageMap mapping;
   std::deque<Op> pending;
   std::map<uint64_t, Page> overlay;
   // Unload while the transport, completion queue and overlay are still alive.
@@ -87,16 +86,14 @@ class OfflinePool final : public PoolDevice, private BlobDisk {
       : stride(cfg.disk_bytes()),
         readonly(mode == PoolMode::Inspect),
         media(open_media(cfg)),
-        addresses(cfg.extent_count()),
-        mapping(cfg, addresses.data()) {
-    if (cfg.action == Profile::Action::Probe || cfg.create_blobstore) {
+        addresses(cfg.extent_count()) {
+    if (cfg.action == Profile::Action::Probe || cfg.formatting()) {
       buffer.reset(spdk_dma_malloc(window, 4096, nullptr));
       if (!buffer) throw std::bad_alloc();
       media->check_prefix(buffer.get());
       const auto bytes = BlobPool::size(cfg);
-      if (cfg.named_store())
-        std::printf("store_gib=%lu devices=%zu offset_mib=%lu\n",
-                    cfg.store_gib, cfg.devices.size(), cfg.offset_bytes >> 20);
+      std::printf("store_gib=%lu devices=%zu offset_mib=%lu\n",
+                  cfg.store_gib, cfg.devices.size(), cfg.offset_bytes >> 20);
       // Hold the same exclusive claim through the scan and initialization.
       for (uint64_t pos = 0; pos < bytes;) {
         size_t n = std::min<uint64_t>(window, bytes - pos);
@@ -115,10 +112,10 @@ class OfflinePool final : public PoolDevice, private BlobDisk {
     snapshot_tag = blobs->snapshot_tag;
   }
   uint64_t persistent_id(uint64_t ref) const override {
-    return mapping.persistent_id(ref);
+    return checked_extent(addresses.size(), ref);
   }
   uint64_t runtime_id(uint64_t id) const override {
-    return mapping.runtime_id(id);
+    return checked_extent(addresses.size(), id);
   }
   void transfer(bool write, uint64_t off, void* data, size_t n) override {
     if (write && readonly) throw std::logic_error("read-only snapshot");
@@ -141,10 +138,7 @@ class OfflinePool final : public PoolDevice, private BlobDisk {
 }  // namespace
 
 std::unique_ptr<PoolDevice> open_pool_device(Profile& cfg, PoolMode mode) {
-  if (cfg.named_store() && mode == PoolMode::Create)
-    cfg.action = Profile::Action::Create;
-  cfg.create_blobstore = cfg.named_store() ? cfg.action == Profile::Action::Format
-                                       : mode == PoolMode::Create;
+  if (mode == PoolMode::Create) cfg.action = Profile::Action::Create;
   return std::make_unique<OfflinePool>(cfg, mode);
 }
 }  // namespace ckv

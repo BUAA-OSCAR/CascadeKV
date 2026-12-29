@@ -54,8 +54,7 @@ std::vector<IndexRow> Snapshot::load(std::string* inspect_prefix) {
     Record r;
     auto* src = bytes.data() + i * stride();
     std::memcpy(&r, src, sizeof(r));
-    // The on-disk writer stays separate from the CKV2 extent ID so
-    // CKV1 records can still hold a full 64-bit Blobstore ID.
+    // The writer TP is stored separately from the one-based extent ID.
     uint8_t writer = 0;
     if (device.page_tags) {
       // Preserve the existing wire offsets: length[15:0], TP[23:16],

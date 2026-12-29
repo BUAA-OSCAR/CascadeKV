@@ -13,9 +13,27 @@ from benchmarks.common import read
 from benchmarks.common.metrics import summarize
 
 
+def conditions(run, root):
+    fields = ("cpu_affinity", "initial_cache_state", "initial_committed_blocks")
+    if not any(name in run for name in fields):
+        return None  # Historical results have no verified placement or cache state.
+    mask = run.get("cpu_affinity")
+    if not isinstance(mask, str) or not all(cpu.isdecimal() for cpu in mask.split(",")):
+        raise ValueError(f"missing or invalid CPU affinity in {root}")
+    count = run.get("initial_committed_blocks", 0 if run["system"] != "cascadekv" else None)
+    if type(count) is not int or count < 0:
+        raise ValueError(f"missing or invalid initial committed block count in {root}")
+    if count and (run["backend"] != "spdk" or run.get("create_pool") is not False):
+        raise ValueError(f"unexpected populated initial cache in {root}")
+    if run.get("initial_cache_state") != ("populated" if count else "cold"):
+        raise ValueError(f"inconsistent initial cache state in {root}")
+    return mask, count
+
+
 def compare(roots):
     records = []
     reference = None
+    reference_conditions = None
     for root in roots:
         run = read(root / "run.json")
         engine = read(root / "engine.json")
@@ -38,6 +56,10 @@ def compare(roots):
         timing = root / "timing.json"
         summary = summarize(read(root / "requests.json"), run["workload"],
                             read(timing) if timing.exists() else None)
+        observed = conditions(run, root)
+        if reference is not None and observed != reference_conditions:
+            raise ValueError(f"CPU affinity or initial cache state differs in {root}")
+        reference_conditions = observed
         key = (run["model"], run["workload"], run["gpus"], run["numa_node"],
                cfg["io"]["cores"], cfg["io"]["snapshot_core"], engine, summary["inputs"])
         if reference is not None and key != reference:
@@ -53,7 +75,10 @@ def compare(roots):
             records.append(dict(model=run["model"], workload=run["workload"],
                                 system=system, backend=run["backend"], phase=phase,
                                 async_restore=async_restore, read_qd=run.get("read_qd"),
-                                pool_name=run.get("pool_name"),
+                                cpu_affinity=run.get("cpu_affinity"),
+                                pool_name=run.get("pool_name"), create_pool=run.get("create_pool"),
+                                initial_cache_state=run.get("initial_cache_state"),
+                                initial_committed_blocks=run.get("initial_committed_blocks"),
                                 **summary["phases"][phase], read_bytes=b["read_bytes"],
                                 ssd_gib_s=b["ssd_gib_s"], e2e_gib_s=b["e2e_gib_s"],
                                 directory=str(root)))
@@ -63,9 +88,10 @@ def compare(roots):
     for row in records:
         refs = [r["prefill_ms"] for r in records if r["system"] == "cascadekv"
                 and r["phase"] == row["phase"]]
+        verified = row["cpu_affinity"] is not None
         row["cascadekv_gain_pct"] = (
             round(100 * (1 - refs[0] / row["prefill_ms"]), 3)
-            if row["system"] != "cascadekv" and len(refs) == 1 else None
+            if verified and row["system"] != "cascadekv" and len(refs) == 1 else None
         )
     return records
 

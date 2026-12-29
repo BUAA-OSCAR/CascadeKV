@@ -8,6 +8,13 @@ import time
 from contextlib import contextmanager
 
 
+def check_cpu_affinity(mask, pid=0):
+    """Verify the effective Linux CPU list after numactl has applied the binding."""
+    actual = ",".join(map(str, sorted(os.sched_getaffinity(pid))))
+    if actual != mask:
+        raise RuntimeError(f"CPU affinity mismatch: expected {mask}, got {actual}")
+
+
 @contextmanager
 def process(command, logfile, env, shutdown_timeout=30):
     with logfile.open("w") as log:

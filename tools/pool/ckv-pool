@@ -48,7 +48,7 @@ def main():
             )
         if name == "delete":
             cmd.add_argument("--confirm-name", required=True)
-        if name in ("create", "mkfs"):
+        if name == "mkfs":
             cmd.add_argument(
                 "--create-blobstore",
                 action="store_true",
@@ -85,6 +85,9 @@ def main():
         backend = cfg.get("backend", "spdk")
         if backend not in ("io_uring", "spdk"):
             parser.error("expected an io_uring or spdk service profile")
+        if (backend == "spdk" and ("capacity" in cfg or "capacity_gib" in cfg)
+                and not cfg.get("pool_name")):
+            parser.error("SPDK model profiles require pool_name")
         for folder in dirs:
             exe = folder / ("ckv-pool-" + backend)
             if exe.is_file() and os.access(exe, os.X_OK):
@@ -97,10 +100,7 @@ def main():
         backend, exe = helper(args.config)
         op = args.command
         cfg = json.loads(args.config.read_text())
-        store_only = "capacity" not in cfg and "capacity_gib" not in cfg
-        named = backend == "spdk" and (
-            "pool_name" in cfg or "store_gib" in cfg or store_only
-        )
+        named = backend == "spdk"
         if op in ("mkfs", "delete", "list") and not named:
             parser.error("use a named SPDK pool or a store-only profile")
         if op == "delete":
@@ -167,14 +167,6 @@ def main():
                 return subprocess.call([exe, "probe", args.config])
         if op == "mkfs" and not args.create_blobstore:
             parser.error("mkfs requires --create-blobstore on a dedicated range")
-        if op == "create" and backend == "spdk" and not named:
-            if not args.create_blobstore:
-                parser.error(
-                    "raw creation requires --create-blobstore and a dedicated range"
-                )
-            op = "create-blobstore"
-        elif op == "create" and args.create_blobstore:
-            parser.error("only mkfs can format a named store")
         return subprocess.call([exe, op, args.config])
 
     src_backend, src = helper(args.src)

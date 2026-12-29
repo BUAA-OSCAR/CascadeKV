@@ -12,6 +12,7 @@
 #include <cstring>
 #include <map>
 #include <chrono>
+#include <thread>
 #include <stdexcept>
 #include <unistd.h>
 
@@ -403,7 +404,7 @@ void staging_budget() {
 
 // Submit rank 0 first for every chunk. Each TP1 block should have just
 // one TP2 reader, including when the designated owner submits second.
-void shared_pages() {
+void shared_pages(bool stall = false) {
   Scratch tmp;
   TestModel model;
   auto path = tmp.path / "io.json";
@@ -449,6 +450,26 @@ void shared_pages() {
     for (auto& io : ranks) {
       void* ptr = nullptr;
       REQUIRE(!layout.split.map(io.get(), ref, &ptr));
+    }
+    if (stall) {
+      // Rank 1 claims the piece but stops polling. No takeover or second
+      // physical read is safe after the claim, even after timeout.
+      submit(owner, 0, false);
+      submit(1 - owner, 0, true);
+      auto* peer = ranks[1 - owner].get();
+      ckv_result result{};
+      REQUIRE(!ckv_poll(peer, &result, 1));
+      std::this_thread::sleep_for(std::chrono::seconds(30));
+      REQUIRE(ckv_poll(peer, &result, 1) == 1);
+      REQUIRE(result.status == -ETIMEDOUT && result.joined && !result.completed_bytes);
+      REQUIRE(!ckv_read_bytes(peer));
+      drain(owner, false);
+      submit(1 - owner, 0, true);
+      drain(1 - owner, true);
+      REQUIRE(!ckv_read_bytes(peer));
+      REQUIRE(ckv_read_bytes(ranks[owner].get()) == 2 * chunk);
+      for (auto& io : ranks) REQUIRE(!layout.split.unmap(io.get(), ref));
+      return;
     }
     for (unsigned i = 0; i < 4; ++i) {
       submit(0, i, owner != 0);
@@ -643,7 +664,12 @@ void layouts() {
   REQUIRE(!fs::exists(dir / "layout") && !fs::exists(dir / "metadata"));
   REQUIRE(fs::file_size(dir / "data.bin") == 9);
 }
-int main() try {
+int main(int argc, char** argv) try {
+  if (argc == 2 && !std::strcmp(argv[1], "--stall")) {
+    shared_pages(true);
+    return 0;
+  }
+  REQUIRE(argc == 1);
   layouts();
   shared_pages();
   for (unsigned tp : {2u, 4u, 8u}) shared_mla(tp);

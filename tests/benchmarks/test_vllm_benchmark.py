@@ -77,11 +77,14 @@ class VLLMBenchmark(unittest.TestCase):
                 "        return [NS(**row, finished=True, metrics=metrics,\n"
                 "                   outputs=[NS(token_ids=[0] * 16)]) for row in batch]\n"
             )
-            subprocess.run(
-                [sys.executable, "-B", ROOT / "benchmarks/replay.py", root, "8"],
-                cwd=root, env=dict(os.environ, PYTHONPATH=tmp, MOONCAKE_URING_READ_METRICS="0"),
-                check=True, timeout=15,
-            )
+            cmd = [sys.executable, "-B", ROOT / "benchmarks/replay.py", root, "8"]
+            env = dict(os.environ, PYTHONPATH=tmp, MOONCAKE_URING_READ_METRICS="0")
+            bad = subprocess.run(cmd + ["-1"], cwd=root, env=env, capture_output=True, timeout=15)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn(b"CPU affinity mismatch", bad.stderr)
+            self.assertFalse((root / "offline.json").exists())
+            mask = ",".join(map(str, sorted(os.sched_getaffinity(0))))
+            subprocess.run(cmd + [mask], cwd=root, env=env, check=True, timeout=15)
             rows = read(root / "offline.json")
             self.assertEqual(len(rows), 90)
             self.assertEqual(len({row["sha256"] for row in rows}), 30)

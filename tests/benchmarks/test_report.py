@@ -45,9 +45,50 @@ class Report(unittest.TestCase):
             write(ref / "requests.json", [dict(r, prefill_ms=0.75) for r in rows])
             write(ref / "bandwidth.json", [dict(case="cascadekv", backend="io_uring",
                          phase="all", read_bytes=123, ssd_gib_s=2, e2e_gib_s=1)])
+            legacy_rows = compare([ref, *paths])
+            self.assertTrue(all(r["cascadekv_gain_pct"] is None for r in legacy_rows))
+            for p in [ref, *paths]:
+                run = read(p / "run.json")
+                run.update(cpu_affinity="2,3", initial_cache_state="cold")
+                if p == ref:
+                    run.update(initial_committed_blocks=0)
+                write(p / "run.json", run)
+                if p == ref:
+                    with self.assertRaisesRegex(ValueError, "CPU affinity"):
+                        compare([ref, *paths])
             result = compare([ref, *paths])
             self.assertEqual([r["async_restore"] for r in result], [True, False, False])
             self.assertEqual([r["cascadekv_gain_pct"] for r in result], [None, 25, 25])
+            self.assertEqual(result[0]["cpu_affinity"], "2,3")
+            self.assertEqual(result[0]["initial_committed_blocks"], 0)
+            self.assertEqual(result[1]["initial_cache_state"], "cold")
+            original = read(ref / "run.json")
+            for change in [dict(cpu_affinity="2,3,4"),
+                           dict(initial_cache_state="populated", initial_committed_blocks=5),
+                           dict(initial_cache_state="populated")]:
+                with self.subTest(change=change):
+                    write(ref / "run.json", dict(original, **change))
+                    with self.assertRaisesRegex(ValueError, "CPU affinity|initial cache"):
+                        compare([ref, *paths])
+            write(ref / "run.json", original)
+            reopened = root / "reopened"
+            shutil.copytree(ref, reopened)
+            spdk = dict(original, backend="spdk", pool_name="test", create_pool=False,
+                        initial_cache_state="populated", initial_committed_blocks=5)
+            write(reopened / "run.json", spdk)
+            data = read(reopened / "bandwidth.json")
+            data[0]["backend"] = "spdk"
+            write(reopened / "bandwidth.json", data)
+            with self.assertRaisesRegex(ValueError, "initial cache state"):
+                compare([reopened, *paths])
+            repeat = root / "repeat"
+            shutil.copytree(reopened, repeat)
+            checked = compare([reopened, repeat])[0]
+            self.assertIs(checked["create_pool"], False)
+            self.assertEqual(checked["initial_committed_blocks"], 5)
+            write(repeat / "run.json", dict(spdk, initial_committed_blocks=7))
+            with self.assertRaisesRegex(ValueError, "initial cache state"):
+                compare([reopened, repeat])
             old = root / "sync"
             shutil.copytree(ref, old)
             extra = engine["kv_transfer_config"]["kv_connector_extra_config"]

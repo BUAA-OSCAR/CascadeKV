@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ..common import ROOT, bandwidth, read, write
 from ..common.metrics import token_hash, tpot_ms
+from ..common.processes import check_cpu_affinity
 
 VLLM_PROMPT_TOKENS = 100_000
 
@@ -66,7 +67,7 @@ def measure(root, env, binding, prompt_tokens):
     node, mask = binding
     command = [
         "numactl", f"--physcpubind={mask}", f"--membind={node}",
-        sys.executable, str(ROOT / "benchmarks/replay.py"), str(root), str(prompt_tokens),
+        sys.executable, str(ROOT / "benchmarks/replay.py"), str(root), str(prompt_tokens), mask,
     ]
     with (root / "engine.log").open("w") as log:
         subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
@@ -76,6 +77,8 @@ def measure(root, env, binding, prompt_tokens):
 def main():
     root = Path(sys.argv[1])
     prompt_tokens = int(sys.argv[2]) if len(sys.argv) > 2 else VLLM_PROMPT_TOKENS
+    if len(sys.argv) > 3:
+        check_cpu_affinity(sys.argv[3])
     results, timing = offline(read(root / "engine.json"), prompt_tokens)
     write(root / "timing.json", timing)
     write(root / "offline.json", results)

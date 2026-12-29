@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "test_pool.h"
+#include "wire.h"
 #include "ckv/slots.h"
 
 #include <unistd.h>
@@ -15,9 +16,91 @@
     if (!(condition)) throw std::runtime_error(#condition); \
   } while (false)
 
+// Cross a real SOCK_SEQPACKET boundary on both write and restore. The last
+// block is outside the first packet, and a local hit can shift that boundary.
+static void long_prefix() {
+  using namespace cascadekv;
+  constexpr int limit = ckv::max_keys;
+  constexpr int blocks = limit + 1;
+  constexpr int tokens = blocks * kBlock;
+  TestPool pool(2 * blocks, 1);
+  Index index("long", pool.capacity, 1, 16, true, pool.cfg, pool.socket, "test");
+  auto worker = pool.client("long", 0);
+  std::vector<std::string> keys;
+  for (int i = 0; i < blocks; ++i) keys.push_back(std::to_string(i));
+  std::vector<uint32_t> pages(tokens / 16);
+  std::iota(pages.begin(), pages.end(), 0);
+
+  CHECK(!index.lookup("cold", keys, tokens, 0));
+  index.allocate("cold", pages, 0);
+  index.advance("cold", {}, 0, tokens);
+  auto saved = index.finish_step().writes;
+  CHECK(saved.size() == blocks);
+  for (int i = 0; i < blocks; ++i) {
+    CHECK(saved[i].pages[0] == uint32_t(i * kBlock / 16));
+    worker.commit(TestPool::ticket(saved[i]));
+  }
+  index.drop("cold");
+  CHECK(index.lookup("exact", keys, limit * kBlock, 0) == limit * kBlock - 1);
+  index.drop("exact");
+  CHECK(index.lookup("local", keys, tokens, kBlock) == tokens - kBlock - 1);
+  index.drop("local");
+  CHECK(index.lookup("hit", keys, tokens, 0) == tokens - 1);
+  index.allocate("hit", pages, tokens - 1);
+  auto plan = index.finish_step();
+  CHECK(plan.groups.size() == 1 && plan.groups[0].second == blocks);
+  CHECK(plan.reads.size() == blocks);
+  std::vector<ckv::Ticket> tickets;
+  for (int i = 0; i < blocks; ++i) {
+    CHECK(plan.reads[i].version == saved[i].version);
+    tickets.push_back(TestPool::ticket(plan.reads[i]));
+  }
+  worker.release(tickets);
+  index.drop("hit");
+
+  // A later hit must never bridge a miss in the first packet.
+  keys[limit - 1] = "missing";
+  CHECK(index.lookup("gap", keys, tokens, 0) == (limit - 1) * kBlock);
+  index.drop("gap");
+  keys[limit - 1] = std::to_string(limit - 1);
+  keys.back() = "missing";
+  CHECK(index.lookup("tail", keys, tokens, 0) == limit * kBlock);
+  index.drop("tail");
+}
+
+// All lookups pin one physical slot. A single leaked lease prevents reuse.
+static void batch_cleanup() {
+  TestPool pool(1, 1);
+  auto scheduler = pool.client("cleanup", -1);
+  auto worker = pool.client("cleanup", 0);
+  std::vector<std::string> keys(2 * ckv::max_keys + 1, "key");
+  keys.back().clear();
+  try {
+    scheduler.reserve(keys);
+    CHECK(false);
+  } catch (const std::invalid_argument&) {
+  }
+  auto write = scheduler.reserve({"key"}).at(0);
+  CHECK(write.generation);
+  worker.commit(write);
+  try {
+    scheduler.acquire(keys);
+    CHECK(false);
+  } catch (const std::invalid_argument&) {
+  }
+  keys.back() = "key";
+  auto pins = scheduler.acquire(keys);
+  CHECK(pins.size() == keys.size());
+  scheduler.cancel(pins);
+  worker.release(scheduler.acquire(keys));
+  CHECK(scheduler.reserve({"replacement"}).at(0).generation);
+}
+
 int main(int argc, char** argv) {
   CHECK(argc == 2);
   TestPool::executable = argv[1];
+  long_prefix();
+  batch_cleanup();
   using namespace cascadekv;
   std::string path = "test-index-" + std::to_string(getpid());
   TestPool t(2, 2);

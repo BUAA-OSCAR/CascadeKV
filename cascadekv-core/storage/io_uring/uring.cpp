@@ -14,6 +14,7 @@
 
 namespace {
 using Clock = std::chrono::steady_clock;
+constexpr auto shared_read_timeout = std::chrono::seconds(30);
 struct Request;
 struct Completion {
   Request* parent;
@@ -267,7 +268,7 @@ struct ckv_io {
             }
             rc = q->pooled->result(q->flight);
           }
-          if (rc == -EAGAIN && Clock::now() - q->queued < std::chrono::seconds(30))
+          if (rc == -EAGAIN && Clock::now() - q->queued < shared_read_timeout)
             return false;
           q->error = rc == -EAGAIN ? -ETIMEDOUT : rc;
         } else {
@@ -287,8 +288,14 @@ struct ckv_io {
             return false;
           }
         }
-        if (state == 1) return false;
-        if (state != 2) q->error = -EIO;
+        if (state == 1) {
+          // The owner may still be DMA-writing this buffer. Fail only this
+          // waiter and leave the fence and the owner's lease untouched.
+          if (Clock::now() - q->queued < shared_read_timeout) return false;
+          q->error = -ETIMEDOUT;
+        } else if (state != 2) {
+          q->error = -EIO;
+        }
       } else if (q->fence) {
         __atomic_store_n(q->fence, q->error ? 3u : 2u, __ATOMIC_RELEASE);
       }

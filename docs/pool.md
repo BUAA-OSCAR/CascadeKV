@@ -282,9 +282,12 @@ build/spdk/ckv-fsck --config qwen-spdk.json
 - To permanently remove a named pool, stop all users, check the store and
   explicitly confirm the name, for example
   `ckv-pool delete --config qwen-spdk.json --confirm-name qwen-longqa`.
-- A model profile with neither `store_gib` nor `pool_name` opens the original
-  single-pool SPDK layout. Export and verify it on separate storage before
-  provisioning a new named store. There is no in-place conversion.
+- SPDK model profiles require a valid `pool_name` for service, calibration,
+  inspection, copy and verification. Store-level operations such as
+  `ckv-mkfs`, `ckv-pool list` and `ckv-fsck` can use a store-only profile.
+  The old single-pool format is unsupported as both source and destination.
+  Adding a name cannot convert it. Keep any old data on its original range
+  and provision named pools on separate unused space.
 
 ### Repair a named SPDK store
 

@@ -22,6 +22,7 @@ def storage(root, model_config, capacity, **options):
         json.dumps(
             dict(
                 allow_raw_nvme=True,
+                pool_name="test",
                 devices=["ffff:ff:1f.7"],
                 cores=[0],
                 snapshot_core=1,

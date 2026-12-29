@@ -87,7 +87,7 @@ Edit the generated `io.json`.
 | `cores`, `snapshot_core` | Choose two available CPU IDs. Use one for I/O and the other for snapshots. |
 | `offset_mib` | Start on each SSD. The template skips the first 1 GiB. Set to 0 only on a dedicated blank SSD. |
 | `store_gib` | Omit to use the available striped space, or limit the total store size in GiB. |
-| `pool_name` | The generator uses the model example directory name. Choose a unique name for each pool. |
+| `pool_name` | Required for a model pool. The generator uses the model example directory name. |
 | `capacity_gib` | The model pool reserves 1 TiB of KV data by default. Allow extra space for metadata and partially filled blobs. |
 | `allow_raw_nvme` | Set to `true` only after confirming that the selected range can be erased. |
 
@@ -108,6 +108,13 @@ skip both commands. For devices shared with another range, review the
 ckv-mkfs --config "$conf/io.json" --dry-run
 ckv-mkfs --config "$conf/io.json" --create-blobstore
 ```
+
+CascadeKV supports **named SPDK pools only**. Both `ckv-meta` and
+`ckv-calibrate` require an existing named pool and reject
+`--create-blobstore`. Remove that flag from old launch scripts.
+Adding `pool_name` to an old single-pool profile cannot convert its data.
+Leave the old range untouched and [prepare a new store](pool.md#prepare-a-named-spdk-store)
+on a separate unused range if needed.
 
 Create the model pool once. Skip `create` if the pool already exists.
 
@@ -165,6 +172,9 @@ the same pool in terminal 1 without the creation flag.
 ```bash
 ckv-meta "$conf/io.json" "$conf/metadata.sock"
 ```
+
+Keep the adjacent `metadata.sock.lock` file. For crash recovery or a
+busy path, see [Restart the metadata socket](configuration.md#restart-the-metadata-socket).
 
 Wait for `CascadeKV metadata ready`, then restart vLLM in terminal 2
 with the same command and environment from [step 3](#3-start-the-services-for-the-first-time).

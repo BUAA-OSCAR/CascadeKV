@@ -10,7 +10,7 @@ namespace ckv {
 using namespace calibration;
 
 static void calibrate(Profile& p, ckv_io_t* io, BlobPool& blobs,
-               const SPDKStorageAddress* map, const Plan& plan) {
+               const Plan& plan) {
   auto max_blocks = std::min(p.extent_count(),
       std::max<uint64_t>(1, pool / p.block_bytes));
   auto ids = spdk_snapshot::probe_ids(p.capacity, max_blocks,
@@ -18,8 +18,7 @@ static void calibrate(Profile& p, ckv_io_t* io, BlobPool& blobs,
                                         blobs.checkpoint(false, off, dst, n);
                                       });
   std::vector<uint64_t> blocks;
-  const SPDKStorageMap mapping(p, map);
-  for (auto id : ids) blocks.push_back(mapping.runtime_id(id));
+  for (auto id : ids) blocks.push_back(checked_extent(p.extent_count(), id));
   std::pair<double, double> h2d;
   {
     CudaProbe gpu;
@@ -100,9 +99,8 @@ static void calibrate(Profile& p, ckv_io_t* io, BlobPool& blobs,
 
 void offline_probe(Profile& cfg, const Options& opts) {
   Plan plan(stripe, cfg.devices.size(), cfg.block_bytes, cfg.read_qd, opts);
-  with_calibration_pool(cfg, [&](ckv_io_t* io, BlobPool& blobs,
-                                   const SPDKStorageAddress* map) {
-    calibrate(cfg, io, blobs, map, plan);
+  with_calibration_pool(cfg, [&](ckv_io_t* io, BlobPool& blobs) {
+    calibrate(cfg, io, blobs, plan);
   });
 }
 }  // namespace ckv

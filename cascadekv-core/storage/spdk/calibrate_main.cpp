@@ -12,16 +12,16 @@ int main(int argc, char** argv) try {
   auto start = calibration::Clock::now();
   if (argc < 2 || std::string(argv[1]) == "--help") {
     std::fprintf(stderr,
-        "Usage: ckv-calibrate [--create-blobstore] INPUT.json [--gpu 0] "
+        "Usage: ckv-calibrate INPUT.json [--gpu 0] "
         "[--rounds 5] [--threshold 0.95] [--control-kib N]\n"
-        "Requires exclusive access. --create-blobstore checks only the SPDK "
-        "signature and may overwrite other data.\n"
+        "Requires exclusive access to an existing pool.\n"
         "Writes calibration.json to stdout. Never redirect over the input.\n");
     return argc < 2 ? 2 : 0;
   }
-  const bool create = std::string(argv[1]) == "--create-blobstore";
-  if (create) { --argc; ++argv; }
-  if (argc < 2 || argv[1][0] == '-')
+  if (std::string(argv[1]) == "--create-blobstore")
+    throw std::invalid_argument(
+        "expected an existing pool. Use ckv-mkfs and ckv-pool offline.");
+  if (argv[1][0] == '-')
     throw std::invalid_argument("expected SPDK input profile, see --help");
   auto opts = calibration::options(argc, argv);
   Json root(json_object_from_file(argv[1]), json_object_put);
@@ -30,7 +30,6 @@ int main(int argc, char** argv) try {
   Config io{root.get()};
   if (io.has("io")) io = {io.field("io", json_type_object)};
   auto cfg = Profile::from_config(io, nullptr);
-  cfg.create_blobstore = create;
   // DPDK/SPDK may log to stdout. Only emit JSON after it shuts down.
   int output = dup(STDOUT_FILENO);
   if (output < 0 || dup2(STDERR_FILENO, STDOUT_FILENO) < 0)

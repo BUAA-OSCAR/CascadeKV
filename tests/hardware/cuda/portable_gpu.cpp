@@ -29,7 +29,6 @@ int main(int argc, char** argv) try {
   size_t bytes = cfg.block_bytes;
   auto engine = "cross-tp-" + std::to_string(getpid());
   ckv::Metadata index(argv[2], argv[1], engine, "portable-test", -1, tp, 4);
-  std::vector<ckv::Ticket> held;
   if (phase == "bounded") {
     auto a = index.acquire({"a"});
     CHECK(cfg.staging.mla_slots == 1 && a.size() == 1 && a[0].flight);
@@ -40,8 +39,11 @@ int main(int argc, char** argv) try {
     index.cancel(joined);
   }
   if (overflow) {
-    held = index.acquire({"a"});
+    auto held = index.acquire({"a"});
     CHECK(held.size() == 1 && held[0].flight && cfg.staging.mla_slots == 1);
+    // A full read pool ends the prefix. Retry after freeing its only slot.
+    CHECK(index.acquire({key}).empty());
+    index.cancel(held);
   }
   auto found = index.acquire({key});
   if (phase == "miss") {
@@ -52,7 +54,7 @@ int main(int argc, char** argv) try {
   auto ticket = read ? found.at(0) : index.reserve({key}).at(0);
   CHECK(ticket.generation && (!read || bool(ticket.stage) == staged));
   if (read && mla && !staged)
-    CHECK(bool(ticket.flight) == (cfg.staging.mla_slots && !overflow));
+    CHECK(bool(ticket.flight) == bool(cfg.staging.mla_slots));
   Op op{ticket.generation, ticket.slot, phase == "skip" ? 37u : 0u,
         {}, ticket.lease, ticket.flight, ticket.stage};
   for (int i = 0; i < 16; ++i) op.pages[i] = (i * 7 + (read ? 5 : 1)) % 16;
@@ -173,7 +175,6 @@ int main(int argc, char** argv) try {
     CHECK(physical == (staged ? 0 : mla ? total : cfg.disk_bytes()));
     std::printf("verified one logical read: %lu bytes\n", physical);
   }
-  if (overflow) index.cancel(held);
   std::printf("PASS %s tp=%d key=%s rank_bytes=%zu chunk=%lu\n", argv[3], tp,
               argv[4], bytes, cfg.chunk_bytes());
 } catch (const std::exception& e) {

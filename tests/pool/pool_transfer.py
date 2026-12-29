@@ -113,9 +113,30 @@ def test(root, build, model, mla):
     assert not (root / "other").exists()
     # A dry-run now opens the destination read-only after explicit creation.
     assert not image.exists()
-    run(tool, "create", "--config", raw, failure="--create-blobstore")
+    for op in ("create", "info", "check"):
+        run(tool, op, "--config", raw, failure="pool_name")
+    run(tool, "create", "--config", raw, "--create-blobstore", failure="unrecognized")
+    run(tool, "copy", "--src", src, "--dst", raw, failure="pool_name")
+    run(root.parent / "ckv-pool-spdk", "info", raw, failure="pool_name")
     assert not image.exists()
-    run(tool, "create", "--config", raw, "--create-blobstore")
+    raw.write_text(json.dumps(dict(json.loads(raw.read_text()), pool_name="test", store_gib=4)))
+    # Even with a blank header, mkfs must reject a nonzero final byte.
+    dirty = root / "nonzero.bin"
+    os.environ["CKV_TEST_IMAGE"] = str(dirty)
+    os.environ["CKV_TEST_NONZERO_TAIL"] = "1"
+    try:
+        run(tool, "mkfs", "--config", raw, "--create-blobstore",
+            failure="nonzero target range")
+    finally:
+        del os.environ["CKV_TEST_NONZERO_TAIL"]
+        os.environ["CKV_TEST_IMAGE"] = str(image)
+    with dirty.open("rb") as media:
+        assert media.read(4096) == bytes(4096)
+        media.seek(-1, os.SEEK_END)
+        assert media.read() == b"X"
+
+    run(tool, "mkfs", "--config", raw, "--create-blobstore")
+    run(tool, "create", "--config", raw)
     run(tool, "copy", "--src", src, "--dst", raw, "--dry-run")
     # Fail a payload write after the import marker is durable.
     os.environ["CKV_TEST_IO_ERROR"] = "1"

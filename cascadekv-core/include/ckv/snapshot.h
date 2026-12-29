@@ -30,7 +30,7 @@ struct SnapshotDevice {
   virtual bool retire(std::vector<uint32_t>&) { return false; }
   virtual void start_checkpoint() {}
   uint32_t retire_threshold = 0;
-  // Named pools persist stable extent IDs. Legacy SPDK pools use Blob IDs.
+  // SPDK pools persist stable extent IDs in descriptor order.
   virtual uint64_t persistent_id(uint64_t ref) const = 0;
   virtual uint64_t runtime_id(uint64_t id) const = 0;
   virtual void transfer(bool write, uint64_t offset, void* data,

@@ -19,7 +19,7 @@ struct FileMedia final : OfflineMedia {
     const char* file = std::getenv("CKV_TEST_IMAGE");
     if (!file) throw std::runtime_error("CKV_TEST_IMAGE required");
     auto flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW;
-    if (cfg.create_blobstore) flags |= O_CREAT | O_EXCL;
+    if (cfg.formatting()) flags |= O_CREAT | O_EXCL;
     fd = open(file, flags, 0600);
     struct stat st{};
     if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
@@ -31,8 +31,12 @@ struct FileMedia final : OfflineMedia {
       size_named_store(cfg, std::stoull(mib) << 20);
     }
     off_t bytes = BlobPool::size(cfg);
-    if (cfg.create_blobstore ? ftruncate(fd, bytes) : st.st_size > bytes || (!cfg.auto_store && st.st_size != bytes))
+    if (cfg.formatting() ? ftruncate(fd, bytes) : st.st_size > bytes || (!cfg.auto_store && st.st_size != bytes))
       throw std::runtime_error("wrong test image size");
+    // Seed only a newly created private test image, beyond the header scan.
+    if (cfg.formatting() && std::getenv("CKV_TEST_NONZERO_TAIL") &&
+        pwrite(fd, "X", 1, bytes - 1) != 1)
+      throw std::runtime_error("cannot seed nonzero test image");
     spdk_env_opts opts{};
     opts.opts_size = sizeof(opts);
     spdk_env_opts_init(&opts);

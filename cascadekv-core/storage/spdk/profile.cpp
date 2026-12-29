@@ -44,20 +44,20 @@ void load_store_size(Profile& p, Config cfg) {
 
 void Profile::load_storage(Config cfg, const char*) {
   load_devices(*this, cfg);
-  if (cfg.has("store_gib") || cfg.has("pool_name")) {
-    load_store_size(*this, cfg);
-    pool_name = cfg.text("pool_name");
-    if (pool_name.empty() || pool_name.size() > 95 ||
-        pool_name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP"
-                                    "QRSTUVWXYZ0123456789-_.") !=
-            std::string::npos ||
-        pool_name == "." || pool_name == ".." ||
-        pool_name.size() != size_t(json_object_get_string_len(
-                                cfg.field("pool_name", json_type_string))))
-      throw std::invalid_argument("invalid pool_name");
-    if (!disk_bytes() || disk_bytes() > (1ull << 30))
-      throw std::invalid_argument("KV block exceeds SPDK data cluster");
-  }
+  if (!cfg.has("pool_name"))
+    throw std::invalid_argument("SPDK requires pool_name. Single-pool stores are unsupported.");
+  load_store_size(*this, cfg);
+  pool_name = cfg.text("pool_name");
+  if (pool_name.empty() || pool_name.size() > 95 ||
+      pool_name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP"
+                                  "QRSTUVWXYZ0123456789-_.") !=
+          std::string::npos ||
+      pool_name == "." || pool_name == ".." ||
+      pool_name.size() != size_t(json_object_get_string_len(
+                              cfg.field("pool_name", json_type_string))))
+    throw std::invalid_argument("invalid pool_name");
+  if (!disk_bytes() || disk_bytes() > (1ull << 30))
+    throw std::invalid_argument("KV block exceeds SPDK data cluster");
   capacity = cfg.capacity_blocks(disk_bytes());
   if (store_gib && capacity > (store_gib << 30) / disk_bytes())
     throw std::invalid_argument("capacity exceeds store_gib");
@@ -70,26 +70,12 @@ std::string Profile::storage_identity(bool session) const {
   auto id = "spdk/" + shape_id() + "/" + std::to_string(capacity) + "/" +
             std::to_string(offset_bytes);
   for (const auto& addr : devices) id += "/" + addr;
-  if (named_store()) {
-    // Workers join before probing PCI. Snapshots always use the resolved size.
-    const auto size = session && auto_store ? "auto" : std::to_string(store_gib);
-    id += "/v2/" + size + "/" + pool_name;
-  }
+  // Workers join before probing PCI. Snapshots always use the resolved size.
+  const auto size = session && auto_store ? "auto" : std::to_string(store_gib);
+  id += "/v2/" + size + "/" + pool_name;
   return id;
 }
 std::string Profile::session_suffix() const {
   return "/" + std::to_string(shm_id);
-}
-
-Profile Profile::service(int argc, char** argv) {
-  const bool create = argc == 4 && std::string_view(argv[1]) == "--create-blobstore";
-  if (argc != 3 && !create)
-    throw std::invalid_argument(
-        "usage: ckv-meta [--create-blobstore] io.json /absolute/path/to/socket");
-  auto cfg = load(argv[argc - 2]);
-  cfg.create_blobstore = create;
-  std::fprintf(stderr, "CascadeKV chunk source=%s chunk_bytes=%lu\n",
-               cfg.sizing.ssd_count ? "calibration.json" : "default", cfg.chunk_bytes());
-  return cfg;
 }
 }  // namespace ckv

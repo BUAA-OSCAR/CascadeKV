@@ -43,6 +43,21 @@ cross-backend tests alone. These use temporary files and a simulated SPDK
 device. To test io_uring alone, omit `-DCKV_POOL_SPDK_TEST_DIR` in a fresh
 build. Other labels are `core`, `spdk` and `io_uring`.
 
+Run `ctest --test-dir "$s" -R '^metadata_socket$' --output-on-failure`
+or substitute `"$u"` for the io_uring build. The [socket tests](core/metadata_socket.py)
+restart the service after `SIGKILL`, race two restarts and verify that
+live listeners, replaced paths, unrelated files and unsafe locks survive.
+They use an in-memory SPDK test device or a temporary io_uring pool.
+
+The `index` test covers 1,024 and 1,025 blocks, prefix gaps and lease
+cleanup across several messages. The `uring_shared_timeout` test pauses
+a reader for 30 seconds, then checks that a late completion is safe.
+The SPDK tests check that service startup and calibration reject format
+requests. They reject unnamed profiles and the old single-pool store type,
+check that mkfs refuses an image with only the last byte set, and copy
+both page and MLA data through a named pool.
+These tests use temporary files or memory and require no raw devices.
+
 Both backends test [offline calibration](../docs/configuration.md#offline-calibration),
 the 1 MiB fallback, invalid files and reuse after configuration changes.
 The [io_uring GPU test](../docs/io_uring.md#verify) in `offline` mode runs

@@ -38,13 +38,4 @@ std::string Profile::session_suffix() const {
   // A detached copy shares its UUID, never its live worker session.
   return pool_uuid.empty() ? "" : "|path/" + storage_path;
 }
-
-Profile Profile::service(int argc, char** argv) {
-  if (argc != 3 || argv[1][0] == '-')
-    throw std::invalid_argument("usage: ckv-meta io.json /absolute/path/to/socket");
-  auto cfg = load(argv[1]);
-  std::fprintf(stderr, "CascadeKV chunk source=%s chunk_bytes=%lu\n",
-               cfg.sizing.ssd_count ? "calibration.json" : "default", cfg.chunk_bytes());
-  return cfg;
-}
 }  // namespace ckv

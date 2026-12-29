@@ -168,6 +168,9 @@ struct ckv_io final : ckv::BlobDisk {
   template <bool media_only = false>
   void init(const ckv::Profile& profile, int worker, const char* pool,
             bool offline = false) {
+    // Raw creation must go through OfflinePool's exclusive blank-range scan.
+    if (!media_only && profile.formatting())
+      throw std::invalid_argument("Blobstore creation requires offline pool tools");
     cfg = profile;
     const bool metadata = worker < 0;
     if (!pool || std::strncmp(pool, "shared-", 7))
@@ -492,12 +495,12 @@ struct ckv_io final : ckv::BlobDisk {
 
 namespace ckv {
 void with_calibration_pool(
-    const Profile& cfg, const std::function<void(ckv_io_t*, BlobPool&, const SPDKStorageAddress*)>& probe) {
+    const Profile& cfg, const std::function<void(ckv_io_t*, BlobPool&)>& probe) {
   ckv_io io;
   auto id = "shared-offline-" + std::to_string(getpid());
   io.init(cfg, -1, id.c_str(), true);
   try {
-    probe(&io, *io.blobs, io.addresses);
+    probe(&io, *io.blobs);
   } catch (...) {
     // Abort in-flight DMA before checkpoint cleanup polls this queue.
     // Calibration IDs are integers, not Blobstore callback pointers.
@@ -526,10 +529,10 @@ class NvmeSnapshot final : public SnapshotDevice {
     __atomic_store_n(io.split_count(), uint64_t(count), __ATOMIC_RELEASE);
   }
   uint64_t persistent_id(uint64_t ref) const override {
-    return SPDKStorageMap(io.cfg, io.addresses).persistent_id(ref);
+    return checked_extent(io.cfg.extent_count(), ref);
   }
   uint64_t runtime_id(uint64_t id) const override {
-    return SPDKStorageMap(io.cfg, io.addresses).runtime_id(id);
+    return checked_extent(io.cfg.extent_count(), id);
   }
   void transfer(bool write, uint64_t offset, void* data,
                 size_t bytes) override {

@@ -208,11 +208,37 @@ std::vector<Ticket> Metadata::call(uint32_t op, const std::string& payload) {
   if (reply[0]) throw std::runtime_error(std::string(reply.data() + 1, n - 1));
   return decode({reply.data() + 1, size_t(n - 1)});
 }
+std::vector<Ticket> Metadata::request_keys(
+    uint32_t op, const std::vector<std::string>& keys) {
+  if (keys.empty()) return {};
+  if (keys.size() <= max_keys) return call(op, pack(keys));
+
+  // A reservation changes the directory. Reject malformed later batches
+  // before taking any write slots. Lookup leases can instead be cancelled.
+  if (op == Reserve)
+    for (const auto& key : keys) validate_key(key);
+  std::vector<Ticket> result;
+  result.reserve(keys.size());
+  try {
+    for (size_t i = 0; i < keys.size(); i += max_keys) {
+      const size_t count = std::min(max_keys, keys.size() - i);
+      auto batch = call(op, pack(keys.data() + i, count));
+      result.insert(result.end(), batch.begin(), batch.end());
+      // A short lookup ends the contiguous prefix, even if later keys hit.
+      // Reserve always returns one ticket per key, including skipped writes.
+      if (op == Lookup && batch.size() < count) break;
+    }
+  } catch (...) {
+    if (op == Lookup) cancel(result);
+    throw;
+  }
+  return result;
+}
 std::vector<Ticket> Metadata::acquire(const std::vector<std::string>& keys) {
-  return keys.empty() ? std::vector<Ticket>{} : call(Lookup, pack(keys));
+  return request_keys(Lookup, keys);
 }
 std::vector<Ticket> Metadata::reserve(const std::vector<std::string>& keys) {
-  return keys.empty() ? std::vector<Ticket>{} : call(Reserve, pack(keys));
+  return request_keys(Reserve, keys);
 }
 uint64_t Metadata::evictions() {
   return call(Evictions, {}).at(0).generation;
@@ -252,10 +278,16 @@ void Metadata::flush() {
       reply != op)
     throw std::runtime_error("metadata completion fence failed");
 }
+void Metadata::acknowledge(uint32_t op, const std::vector<Ticket>& tickets) {
+  for (size_t i = 0; i < tickets.size(); i += max_keys) {
+    const size_t bytes = std::min(max_keys, tickets.size() - i) * sizeof(Ticket);
+    call(op, {reinterpret_cast<const char*>(tickets.data() + i), bytes});
+  }
+}
 void Metadata::release(const std::vector<Ticket>& t) {
-  if (!t.empty()) call(Release, encode(t));
+  acknowledge(Release, t);
 }
 void Metadata::cancel(const std::vector<Ticket>& t) {
-  if (!t.empty()) call(Cancel, encode(t));
+  acknowledge(Cancel, t);
 }
 }  // namespace ckv

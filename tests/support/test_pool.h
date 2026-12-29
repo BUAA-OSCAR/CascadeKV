@@ -26,7 +26,7 @@ struct TestPool {
     cfg = root + "/io.json";
     socket = root + "/meta";
     std::ofstream(cfg)
-        << R"({"allow_raw_nvme":true,"devices":["ffff:ff:1f.7"],"cores":[0)"
+        << R"({"allow_raw_nvme":true,"pool_name":"test","devices":["ffff:ff:1f.7"],"cores":[0)"
         << (ranks == 2 ? ",1" : "") << R"(],"snapshot_core":2,"ranks":)"
         << ranks << R"(,"capacity":)" << capacity
         << R"(,"offset_mib":1,"shm_id":1,"read_priority":true,"model_config":)"

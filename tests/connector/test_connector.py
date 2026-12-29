@@ -33,6 +33,7 @@ class ConnectorTest(unittest.TestCase):
             json.dumps(
                 dict(
                     allow_raw_nvme=True,
+                    pool_name="test",
                     devices=["ffff:ff:1f.7"],
                     cores=[0, 1],
                     snapshot_core=2,

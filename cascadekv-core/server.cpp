@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Single writer for a node-local pool. KVCache transfers stay in workers.
 #include "wire.h"
+#include "metadata_socket.h"
 #include "ckv/snapshot.h"
 #include "ckv/flight.h"
 #include "ckv/profile.h"
@@ -540,19 +541,13 @@ class Directory {
   }
 };
 int serve(Profile config, const std::string& path) {
-  auto addr = address(path);
+  MetadataSocket endpoint(path);
   Directory directory(std::move(config));
   int server = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  if (server < 0)
+    throw std::system_error(errno, std::generic_category(), "metadata socket");
   umask(0077);
-  if (server < 0 ||
-      bind(server, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0)
-    throw std::system_error(errno, std::generic_category(),
-                            "bind metadata socket");
-  struct Cleanup {
-    const std::string& path;
-    ~Cleanup() { unlink(path.c_str()); }
-  } cleanup{path};
-  if (listen(server, 128)) throw std::runtime_error("listen failed");
+  endpoint.listen_on(server);
   signal(SIGTERM, stop);
   signal(SIGINT, stop);
   std::unordered_map<int, Peer> peers;

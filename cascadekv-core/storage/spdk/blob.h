@@ -8,8 +8,6 @@
 #include <stdexcept>
 #include <cstring>
 
-struct spdk_thread;
-
 namespace ckv {
 // One entry per KV block, indexed by extent ID - 1. Several entries
 // can refer to the same thick blob. No process-local SPDK pointers.
@@ -18,38 +16,15 @@ struct SPDKStorageAddress {
   uint64_t logical;  // Block start in bytes on the logical device.
 };
 
-// CKV2 persists the one-based slot in descriptor order. Only CKV1 has
-// a sorted, one-blob-per-extent table and needs a reverse lookup.
-class SPDKStorageMap {
-  const SPDKStorageAddress* entries;
-  size_t count;
-  bool named;
+// Snapshots persist one-based slots in descriptor order, independent of Blob IDs.
+inline uint64_t checked_extent(size_t count, uint64_t id) {
+  if (!id || id > count)
+    throw std::runtime_error("invalid SPDK extent ID");
+  return id;
+}
 
-  uint64_t checked(uint64_t ref) const {
-    if (!ref || ref > count) throw std::runtime_error("invalid SPDK extent ID");
-    return ref;
-  }
-
- public:
-  SPDKStorageMap(const Profile& cfg, const SPDKStorageAddress* map)
-      : entries(map), count(cfg.extent_count()), named(cfg.named_store()) {}
-  uint64_t persistent_id(uint64_t ref) const {
-    checked(ref);
-    return named ? ref : entries[ref - 1].blob_id;
-  }
-  uint64_t runtime_id(uint64_t id) const {
-    if (named) return checked(id);
-    auto end = entries + count;
-    auto it = std::lower_bound(
-        entries, end, id, [](auto& a, uint64_t x) { return a.blob_id < x; });
-    if (it == end || it->blob_id != id)
-      throw std::runtime_error("unknown KVCache blob");
-    return it - entries + 1;
-  }
-};
-
-// Check only the first 4 KiB of the configured range. SPDK validates the
-// type and CRC on load. A failed load must never fall back to creation.
+// OfflinePool scans the full range under the device claim before creation.
+// Recheck the header here. Never create on a failed load.
 template <class Read>
 bool initialize_pool(const Profile& cfg, uint64_t pages, void* buffer,
                      size_t bytes, Read read) {
@@ -57,12 +32,15 @@ bool initialize_pool(const Profile& cfg, uint64_t pages, void* buffer,
     throw std::invalid_argument("invalid Blobstore verification range");
   read(0, 1);
   const bool exists = std::memcmp(buffer, "SPDKBLOB", 8) == 0;
-  if (cfg.create_blobstore && exists)
-    throw std::runtime_error("refusing to overwrite an existing SPDK Blobstore");
-  if (!cfg.create_blobstore && !exists)
-    throw std::runtime_error(
-        "no SPDK Blobstore found; --create-blobstore can overwrite existing data");
-  return cfg.create_blobstore;
+  if (cfg.formatting()) {
+    auto* p = static_cast<const unsigned char*>(buffer);
+    if (std::any_of(p, p + 4096, [](auto byte) { return byte != 0; }))
+      throw std::runtime_error("refusing to format nonzero store header");
+    return true;
+  }
+  if (!exists)
+    throw std::runtime_error("no SPDK Blobstore found. Check the profile and range.");
+  return false;
 }
 
 // Equal striping is limited by the smallest namespace, after the per-drive
@@ -90,11 +68,10 @@ struct BlobDisk {
 // cluster map until all I/O drains, before the primary unloads the store.
 struct BlobPool {
   std::string
-      snapshot_tag;  // Empty for CKV1, bound to store and pool UUIDs in CKV2.
+      snapshot_tag;  // Bound to the store and pool UUIDs.
   static uint64_t size(const Profile& cfg);
   static std::unique_ptr<BlobPool> open(Profile&, BlobDisk&,
-                                        SPDKStorageAddress* map,
-                                        spdk_thread* owner = nullptr);
+                                        SPDKStorageAddress* map);
   static void complete(void* token, int status);
   virtual void checkpoint(bool write, uint64_t offset, void* data,
                           size_t bytes) = 0;
@@ -102,5 +79,5 @@ struct BlobPool {
 };
 // The standalone calibrator owns the primary exclusively for this callback.
 void with_calibration_pool(const Profile&,
-                           const std::function<void(ckv_io_t*, BlobPool&, const SPDKStorageAddress*)>&);
+                           const std::function<void(ckv_io_t*, BlobPool&)>&);
 }  // namespace ckv

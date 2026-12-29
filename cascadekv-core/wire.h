@@ -31,16 +31,23 @@ inline sockaddr_un address(const std::string& path) {
   memcpy(addr.sun_path, path.c_str(), path.size() + 1);
   return addr;
 }
-inline std::string pack(const std::vector<std::string>& keys) {
+inline void validate_key(const std::string& key) {
+  if (key.empty() || key.size() > 120)
+    throw std::invalid_argument("invalid key size");
+}
+inline std::string pack(const std::string* keys, size_t count) {
   std::string out;
-  if (keys.size() > max_keys) throw std::length_error("too many keys");
-  for (auto& key : keys) {
-    if (key.empty() || key.size() > 120)
-      throw std::invalid_argument("invalid key size");
+  if (count > max_keys) throw std::length_error("too many keys");
+  for (size_t i = 0; i < count; ++i) {
+    const auto& key = keys[i];
+    validate_key(key);
     out.push_back(char(key.size()));
     out += key;
   }
   return out;
+}
+inline std::string pack(const std::vector<std::string>& keys) {
+  return pack(keys.data(), keys.size());
 }
 inline std::vector<std::string> unpack(const std::string& bytes) {
   std::vector<std::string> out;

@@ -146,6 +146,11 @@ Keep results off the measured disk and choose fresh parents for a repeat.
 
 ## Verify results
 
+CascadeKV cases require `ckv-meta` to stay alive until engine shutdown
+and then exit with status zero. An early exit, a failed snapshot or a
+forced kill fails the case. Inspect `meta.log` for details. The runner
+writes neither `result.json` nor a successful sibling `.rc` in these cases.
+
 Each successful case writes `result.json`, logs, per-request usage, prompt
 hashes and resource counters for the phases it ran. Full runs also write
 CSV timings. Split runs record committed counts before and after the run.

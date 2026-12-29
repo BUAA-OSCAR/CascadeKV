@@ -136,4 +136,16 @@ uint64_t Profile::chunk_bytes() const {
   return select_chunk_size(block_bytes, sizing).bytes;
 }
 
+Profile Profile::service(int argc, char** argv) {
+  if (argc > 1 && std::string_view(argv[1]) == "--create-blobstore")
+    throw std::invalid_argument(
+        "expected an existing pool. Use ckv-mkfs and ckv-pool offline.");
+  if (argc != 3 || argv[1][0] == '-')
+    throw std::invalid_argument("usage: ckv-meta io.json /absolute/path/to/socket");
+  auto cfg = load(argv[1]);
+  std::fprintf(stderr, "CascadeKV chunk source=%s chunk_bytes=%lu\n",
+               cfg.sizing.ssd_count ? "calibration.json" : "default", cfg.chunk_bytes());
+  return cfg;
+}
+
 }  // namespace ckv

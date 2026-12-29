@@ -40,6 +40,11 @@ the corresponding value from [NVIDIA's list](https://developer.nvidia.com/cuda/g
 Edit `io.json` for a service. For CascadeKV benchmarks, edit the
 `io` object in the benchmark JSON.
 
+SPDK model profiles require a `pool_name` in an existing
+[named store](pool.md#prepare-a-named-spdk-store). The optional
+`store_gib` sets the size of the entire store, while `capacity_gib`
+sets the KV budget of one pool.
+
 ### Size the cache
 
 The service, offline vLLM and ShareGPT templates use the budgets below.
@@ -60,6 +65,13 @@ size.
 If you need an exact block count, use `capacity` **instead of**
 `capacity_gib`. For example, `"capacity": 1024` and `"capacity_gib": 48`
 give Qwen2.5-14B the same 1,024 blocks. Set only one of these fields.
+
+Each KV block covers 256 tokens. The metadata client sends up to 1,024
+block keys per message and automatically splits longer requests. For
+example, a 262,400-token prompt with no local hits has 1,025 complete
+blocks. Lookup stops at the first missing or unavailable block, even if
+later blocks are cached. The model context limit and vLLM memory limits
+still apply.
 
 ### Choose a model
 
@@ -214,6 +226,33 @@ last completed snapshot. To check recovery, follow the restart steps for
 [io_uring](io_uring.md#5-restart-and-check-the-cache-hit) or
 [SPDK](spdk.md#5-restart-and-check-the-cache-hit).
 
+### Restart the metadata socket
+
+Use an absolute socket path in a private local directory owned by the
+service user (mode `0700`). The quick starts create one with `mktemp -d`.
+For `metadata.sock`, reserve the adjacent file `metadata.sock.lock` for
+`ckv-meta`. The service takes an exclusive lock before opening storage.
+The file stays on disk after exit. Its presence alone does not mean a
+service is running. Never remove or replace it while the service runs.
+The lock covers one socket path. Keep only one service per pool.
+
+After a crash, restart `ckv-meta` with the same path. In a private
+directory the service can reclaim a socket it previously recorded.
+It checks the owner, file type, device, inode and change time, probes
+the socket with a nonblocking `SOCK_SEQPACKET` connection and requires
+`ECONNREFUSED`. It checks the identities again before removing the stale
+entry and retries the bind once. Normal shutdown also checks that the
+socket and lock still belong to this instance.
+
+If the lock is held, check for an existing service. If the socket cannot
+be verified (for example, after upgrading from a version without a lock
+record), startup stops without removing it. Check the service logs and
+`ss -xlpn`. Confirm the old service has stopped and the path belongs to
+it before moving the stale entry aside. Alternatively, choose a fresh
+private socket path and update `metadata_socket` in `connector.json`.
+Wait for `CascadeKV metadata ready` before starting workers. A socket
+file can survive a crash.
+
 ## Connect vLLM to CascadeKV
 
 In `connector.json`, keep `"kv_role": "kv_both"` so the same vLLM
@@ -223,9 +262,17 @@ instance can save and restore prefixes. Set the following fields under
 | Setting | What to set |
 | --- | --- |
 | `io_config` | Path to the same I/O profile you pass to `ckv-meta`. Use an absolute path if the services start in different directories. |
-| `metadata_socket` | The absolute socket path passed as the last argument to `ckv-meta`. |
+| `metadata_socket` | The [absolute socket path](#restart-the-metadata-socket) passed as the last argument to `ckv-meta`. |
 | `cache_namespace` | A stable name for this model and its weights. Use a separate namespace and pool when switching weights. |
 | `async_restore` | Defaults to `true`. vLLM can run other ready requests while a prefix loads. For synchronous restores, set `false` and start vLLM with `--no-async-scheduling`. |
+
+With asynchronous restore, vLLM can schedule other ready requests while
+a request waits for remote KV. Synchronous restore blocks the current
+forward pass. The 30-second shared read timeout applies to a waiting
+worker for one claimed chunk. It does not cap end-to-end request latency.
+In vLLM 0.18.0 the connector propagates a restore exception to the worker.
+This can stop the engine. Do not rely on automatic recomputation of just
+the affected request.
 
 Older configurations used `stage` to select how much of the cache pipeline
 to run. Remove that key from `kv_connector_extra_config`, even when its
@@ -258,7 +305,7 @@ CUDA_VISIBLE_DEVICES=0 "$CKV_PREFIX/bin/ckv-calibrate" "$conf/io.json" > "$conf/
 
 **SPDK** needs exclusive access to an [existing named pool](pool.md#prepare-a-named-spdk-store).
 The probe reads committed blobs. On an empty pool it writes scratch data
-to allocated blobs without changing the snapshot. The command below does not format a store.
+to allocated blobs without changing the snapshot. It never formats a store.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ckv-calibrate "$conf/io.json" > "$conf/calibration.json.tmp" &&

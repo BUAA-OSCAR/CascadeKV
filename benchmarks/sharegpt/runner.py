@@ -9,7 +9,7 @@ import urllib.request
 
 from ..common import bandwidth
 from ..common.metrics import tpot_ms
-from ..common.processes import port_open, process, wait_for
+from ..common.processes import check_cpu_affinity, port_open, process, wait_for
 from . import client, dataset
 
 REQUEST = re.compile(r"online-ae-(?:populate|measure)-s\d{5}-t\d{2,}")
@@ -102,6 +102,7 @@ def measure(root, config, env, binding, source, history, port):
     log = root / "server.log"
     with process(prefix + server(config, port), log, env) as proc:
         wait_for(proc, healthy, 1200)
+        check_cpu_affinity(mask, proc.pid)
         bandwidth.check_mooncake(env)
         endpoint = url + "/v1/chat/completions"
         prompts = client.run(

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Exercise the real SPDK Blobstore on an in-memory device with no PCI access.
 #include "blob.h"
+#include "snapshot_format.h"
 
 #include <sched.h>
+#include <sys/mman.h>
 #include <spdk/blob.h>
 #include <spdk/env.h>
 #include <spdk/thread.h>
@@ -19,15 +21,22 @@ void check(bool ok) {
 }
 
 struct Memory : BlobDisk {
-  std::vector<char> media;
+  // A named store spans GiB clusters. Back only pages touched by the test.
+  size_t size;
+  char* media;
   std::deque<void*> completions;
-  size_t reads = 0;
-  explicit Memory(uint64_t bytes) : media(bytes) {}
+  size_t writes = 0;
+  explicit Memory(size_t bytes) : size(bytes) {
+    media = static_cast<char*>(mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    check(media != MAP_FAILED);
+  }
+  ~Memory() override { munmap(media, size); }
   void submit(bool write, uint64_t offset, void* data, size_t n,
               void* token) override {
-    check(n && offset <= media.size() && n <= media.size() - offset);
-    if (!write) ++reads;
-    auto* start = media.data() + offset;
+    check(n && offset <= size && n <= size - offset);
+    if (write) ++writes;
+    auto* start = media + offset;
     if (write)
       std::memcpy(start, data, n);
     else
@@ -70,7 +79,7 @@ struct Reader : spdk_bs_dev {
                                           uint64_t(n) * 4096, cb);
   }
   explicit Reader(Memory& m) : spdk_bs_dev{}, mem(m) {
-    blockcnt = mem.media.size() / 4096;
+    blockcnt = mem.size / 4096;
     blocklen = phys_blocklen = 4096;
     create_channel = [](spdk_bs_dev* d) {
       return reinterpret_cast<spdk_io_channel*>(d);
@@ -109,7 +118,7 @@ struct Reader : spdk_bs_dev {
     std::fill(page.begin(), page.end(), 37);
     spdk_blob_io_write(blob, ch, page.data(), 0, 1, finish, this);
     wait();
-    check(!std::memcmp(page.data(), mem.media.data() + address.logical, 4096));
+    check(!std::memcmp(page.data(), mem.media + address.logical, 4096));
     spdk_bs_free_io_channel(ch);
     spdk_blob_close(blob, finish, this);
     wait();
@@ -138,73 +147,72 @@ int main() try {
   opts.lcore_map = core.c_str();
   check(!spdk_env_init(&opts));
   Profile cfg{};
-  cfg.ranks = 2;
-  cfg.capacity = 160;
+  cfg.ranks = 1;
+  cfg.layers = 48;
+  cfg.kv_heads = 8;
+  cfg.head_dim = 128;
+  cfg.capacity = 22;  // 21 blocks per 1 GiB blob, then one in the next.
   cfg.devices = {"ram"};
-  cfg.block_bytes = 33 * 4096;
+  cfg.block_bytes = 48ull << 20;
+  cfg.pool_name = "qwen";
+  cfg.store_gib = 5;
   Memory disk(BlobPool::size(cfg));
-  std::vector<SPDKStorageAddress> original(cfg.extent_count()),
-      reloaded(original.size());
+  std::vector<SPDKStorageAddress> original(cfg.capacity), reloaded(cfg.capacity);
+  auto refuse = [&] {
+    auto before = disk.writes;
+    bool rejected = false;
+    try { BlobPool::open(cfg, disk, original.data()); }
+    catch (const std::runtime_error&) { rejected = true; }
+    check(rejected && before == disk.writes);
+  };
+  refuse();
+  cfg.action = Profile::Action::Format;
+  std::memcpy(disk.media, "SPDKBLOB", 8);
+  refuse();
+  std::memcpy(disk.media, "non-spdk", 8);
+  refuse();
+  std::memset(disk.media, 0, 8);
+  BlobPool::open(cfg, disk, nullptr);
+  cfg.action = Profile::Action::Create;
+  BlobPool::open(cfg, disk, nullptr);
+  cfg.action = Profile::Action::Open;
   std::array<char, 8192> index{};
   index.fill(23);
+  std::string tag;
   {
-    auto refuse = [&] {
-      auto before = disk.media;
-      bool rejected = false;
-      try { BlobPool::open(cfg, disk, original.data()); }
-      catch (const std::runtime_error&) { rejected = true; }
-      check(rejected && before == disk.media);
-    };
-    refuse();  // Default open must not format even an all-zero device.
-    cfg.create_blobstore = true;
-    std::memcpy(disk.media.data(), "SPDKBLOB", 8);
-    refuse();  // Even a signature alone protects the existing pool.
-    std::memcpy(disk.media.data(), "non-spdk", 8);
-    disk.media.back() = 1;  // Explicit creation accepts unrelated bytes.
     auto pool = BlobPool::open(cfg, disk, original.data());
+    tag = pool->snapshot_tag;
+    check(!tag.empty());
     pool->checkpoint(true, 0, index.data(), index.size());
-    auto& last = original.back();
-    std::memset(disk.media.data() + last.logical + cfg.block_bytes - 4096, 42,
-                4096);
+    check(original[0].blob_id == original[1].blob_id);
+    check(original[0].blob_id != original.back().blob_id);
+    std::memset(disk.media + original.back().logical + cfg.disk_bytes() - 4096,
+                42, 4096);
   }
-  cfg.create_blobstore = false;
-  Reader(disk).verify(original.back(), cfg.block_bytes);
-  {
-    disk.reads = 0;
+  Reader(disk).verify(original.back(), cfg.disk_bytes());
+  for (unsigned tp : {2u, 4u, 8u, 1u}) {
+    cfg.ranks = tp;
+    cfg.block_bytes = (48ull << 20) / tp;
     auto pool = BlobPool::open(cfg, disk, reloaded.data());
-    check(disk.reads < original.size() / 4);
+    check(pool->snapshot_tag == tag);
     std::array<char, 8192> copy{};
     pool->checkpoint(false, 0, copy.data(), copy.size());
     check(index == copy);
-    const SPDKStorageMap legacy(cfg, reloaded.data());
     for (size_t i = 0; i < original.size(); ++i) {
-      check(legacy.persistent_id(i + 1) == original[i].blob_id);
-      check(legacy.runtime_id(original[i].blob_id) == i + 1);
       check(original[i].blob_id == reloaded[i].blob_id);
       check(original[i].logical == reloaded[i].logical);
     }
+    check(disk.media[reloaded.back().logical + cfg.disk_bytes() - 1] == 42);
   }
-  // A portable Qwen block stays one 48 MiB blob across TP changes.
-  cfg.format = Profile::Format::Pages;
-  cfg.capacity = 1;
-  cfg.ranks = 1;
-  cfg.block_bytes = 48ull << 20;
-  cfg.create_blobstore = true;
-  Memory pages(BlobPool::size(cfg));
-  SPDKStorageAddress addr{};
-  {
-    auto pool = BlobPool::open(cfg, pages, &addr);
-    std::memset(pages.media.data() + addr.logical, 0x5a, cfg.disk_bytes());
-  }
-  cfg.create_blobstore = false;
-  for (unsigned tp : {2, 4, 8, 1}) {
-    cfg.ranks = tp;
-    cfg.block_bytes = (48ull << 20) / tp;
-    SPDKStorageAddress next{};
-    auto pool = BlobPool::open(cfg, pages, &next);
-    check(next.blob_id == addr.blob_id && next.logical == addr.logical);
-    check(pages.media.at(next.logical + cfg.disk_bytes() - 1) == 0x5a);
-  }
+  // A pool name cannot turn an old store into a named store. Keep the
+  // superblock checksum valid so the store type is the reason to fail.
+  constexpr char prefix[] = "CKV2-";
+  auto* type = std::search(disk.media, disk.media + 4092, prefix, prefix + 5);
+  check(type != disk.media + 4092);
+  type[3] = '1';
+  auto crc = spdk_snapshot::crc(disk.media, 4092);
+  std::memcpy(disk.media + 4092, &crc, sizeof(crc));
+  refuse();
   spdk_env_fini();
 } catch (const std::exception& e) {
   std::fprintf(stderr, "%s\n", e.what());

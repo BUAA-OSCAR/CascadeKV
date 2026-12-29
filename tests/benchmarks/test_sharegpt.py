@@ -92,14 +92,16 @@ class ShareGPT(unittest.TestCase):
             patch.object(runner, "port_open", return_value=False),
             patch.object(runner, "process") as process,
             patch.object(runner, "wait_for"),
+            patch("os.sched_getaffinity", return_value={2, 3}) as affinity,
             patch.object(client, "run", return_value={}) as run,
         ):
             root = Path(tmp)
             (root / "server.log").touch()
             engine = dict(model="m", trust_remote_code=True, async_scheduling=False)
-            rows = runner.measure(root, engine, {}, (1, "2-3"), root / "data", root / "history", 18019)
+            rows = runner.measure(root, engine, {}, (1, "2,3"), root / "data", root / "history", 18019)
+            affinity.assert_called_once_with(process.return_value.__enter__.return_value.pid)
             command = process.call_args.args[0]
-            self.assertEqual(command[:3], ["numactl", "--physcpubind=2-3", "--membind=1"])
+            self.assertEqual(command[:3], ["numactl", "--physcpubind=2,3", "--membind=1"])
             self.assertIn("vllm.entrypoints.openai.api_server", command)
             self.assertIn("--no-async-scheduling", command)
             run.assert_called_once_with("http://127.0.0.1:18019/v1/chat/completions", "m",

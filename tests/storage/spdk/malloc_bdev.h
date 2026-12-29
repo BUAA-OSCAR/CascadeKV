@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include "blob.h"
+#include "ckv/profile.h"
 #include "ckv/io.h"
 
 #include <spdk/accel.h>
@@ -16,15 +16,13 @@ extern "C" {
 
 // One SPDK thread moves from the initializing worker to its I/O owner.
 // The metadata service uses the test snapshot device in a separate process.
-class MallocBdev final : public ckv::BlobDisk {
-  ckv::Profile profile;
+class MallocBdev final {
+  uint64_t stride = 0;
   unsigned rank = 0;
   spdk_thread* thread = nullptr;
   spdk_bdev* bdev = nullptr;
   spdk_bdev_desc* desc = nullptr;
   spdk_io_channel* channel = nullptr;
-  std::vector<ckv::SPDKStorageAddress> addresses;
-  std::unique_ptr<ckv::BlobPool> pool;
   bool env = false, threads = false, buffers = false, accel = false,
        devices = false;
 
@@ -37,17 +35,6 @@ class MallocBdev final : public ckv::BlobDisk {
     bool done = false;
     fn([](void* ctx) { *static_cast<bool*>(ctx) = true; }, &done);
     while (!done) poll_disk();
-  }
-
-  static void metadata_done(spdk_bdev_io* io, bool ok, void* token) {
-    spdk_bdev_free_io(io);
-    ckv::BlobPool::complete(token, ok ? 0 : -EIO);
-  }
-  void submit(bool write, uint64_t offset, void* data, size_t bytes,
-              void* token) override {
-    auto issue = write ? spdk_bdev_write : spdk_bdev_read;
-    int rc = issue(desc, channel, data, offset, bytes, metadata_done, token);
-    if (rc) ckv::BlobPool::complete(token, rc);
   }
 
   struct Pending {
@@ -64,7 +51,7 @@ class MallocBdev final : public ckv::BlobDisk {
  public:
   void init(const ckv::Profile& cfg, unsigned worker_rank) {
     rank = worker_rank;
-    profile = cfg;
+    stride = cfg.block_bytes;
     if (cfg.priority)
       throw std::invalid_argument("malloc bdev requires read_priority=false");
     cpu_set_t mask;
@@ -102,7 +89,8 @@ class MallocBdev final : public ckv::BlobDisk {
     devices = true;
     malloc_bdev_opts disk{};
     disk.block_size = disk.physical_block_size = 4096;
-    disk.num_blocks = ckv::BlobPool::size(cfg) / disk.block_size;
+    // Each rank owns a volatile device. No persistent store or directory.
+    disk.num_blocks = cfg.extent_count() * (stride / disk.block_size);
     check(create_malloc_disk(&bdev, &disk), "create malloc bdev");
     check(spdk_bdev_open_ext(
               spdk_bdev_get_name(bdev), true,
@@ -110,12 +98,6 @@ class MallocBdev final : public ckv::BlobDisk {
           "open bdev");
     channel = spdk_bdev_get_io_channel(desc);
     if (!channel) throw std::runtime_error("get bdev channel");
-    addresses.resize(cfg.extent_count());
-    profile.create_blobstore = true;  // Private, newly allocated RAM disk.
-    pool = ckv::BlobPool::open(profile, *this, addresses.data(), thread);
-    // Drop initialization traffic so the final channel statistics reflect KV data only.
-    spdk_bdev_io_stat stat{};
-    spdk_bdev_get_io_stat(bdev, channel, &stat, SPDK_BDEV_RESET_STAT_ALL);
     std::fprintf(stderr,
                  "CascadeKV rank=%u %s no_pci=1 WRR=off staging=spdk_dma "
                  "block_size=4096 blocks=%lu\n",
@@ -124,18 +106,18 @@ class MallocBdev final : public ckv::BlobDisk {
   }
 
   void bind() { spdk_set_thread(thread); }
-  void poll_disk() override { spdk_thread_poll(thread, 0, 0); }
+  void poll_disk() { spdk_thread_poll(thread, 0, 0); }
   int transfer(bool write, uintptr_t block, uint64_t pos, void* data,
                uint64_t n, uint64_t id, std::deque<ckv_result>& done) {
     auto* p = new Pending{&done, {id, 0, n}};
     auto issue = write ? spdk_bdev_write : spdk_bdev_read;
-    int rc = issue(desc, channel, data, addresses[block - 1].logical + pos, n,
+    int rc = issue(desc, channel, data, (block - 1) * stride + pos, n,
                    data_done, p);
     if (rc) delete p;
     return rc;
   }
 
-  ~MallocBdev() override {
+  ~MallocBdev() {
     if (thread) {
       bind();
       if (channel) {
@@ -146,7 +128,6 @@ class MallocBdev final : public ckv::BlobDisk {
                      "writes=%lu bytes_written=%lu\n",
                      rank, stat.num_read_ops, stat.bytes_read,
                      stat.num_write_ops, stat.bytes_written);
-        pool.reset();
         spdk_put_io_channel(channel);
       }
       if (desc) spdk_bdev_close(desc);
