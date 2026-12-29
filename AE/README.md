@@ -23,32 +23,29 @@ all three workloads, including the private Coding Agent trace.
 | vLLM `async_scheduling` | Enabled for CascadeKV and all baselines | Disabled for CascadeKV and all baselines |
 | GDS buffer per GPU | 8 GiB | 12 GiB to accommodate cuFile buffers |
 
-Only aggregate results are available for the submission. The camera-ready
-runs for Figures 7–8 used TP2, BF16, eager execution, GPU prefix caching,
-25 GiB of private staging per rank and 1 MiB chunks. In our latest
-two-GPU, four-SSD [calibration](Figure7-8/README.md#block-and-chunk-sizes),
-all three models selected **2 MiB**. See also [DeepSeek block alignment](Figure7-8/README.md#deepseek-block-alignment).
+The camera-ready runs for Figures 7–8 used TP2, BF16, eager execution,
+GPU prefix caching, 25 GiB of private staging per rank and
+[2 MiB chunks](Figure7-8/README.md#block-and-chunk-sizes).
+See also [DeepSeek block alignment](Figure7-8/README.md#deepseek-block-alignment).
 
-In the camera-ready evaluation, CascadeKV had lower mean TPOT than both
-LMCache (Disk) and Mooncake in all nine model–workload combinations.
 On the vLLM benchmark, disabling asynchronous scheduling may have contributed
 to [higher TPOT across all five systems](Figure7-8/README.md#tpot-on-the-vllm-benchmark).
-For DeepSeek, we suspect that requests waiting together in long-context
-batches contributed to the [6.75% increase in mean prefill latency](Figure7-8/README.md#deepseek-prefill-on-the-vllm-benchmark).
+For DeepSeek, [higher prefill latency](Figure7-8/README.md#deepseek-prefill-on-the-vllm-benchmark)
+may reflect changes in how vLLM schedules long-context requests.
 
-On ShareGPT, mean prefill latency fell by 35–60% for CascadeKV and 20–55%
+On ShareGPT, mean prefill latency fell by 36–59% for CascadeKV and 20–55%
 for the LMCache-based baselines compared with the submission. The C++
 refactor may benefit short prompts by reducing Python calls and metadata
 overhead. These runs cannot separate its effect from changes to the
 evaluation setup.
 
 With the same connector across stages, [Figure 9](Figure9/) shows a
-20.52–49.66% reduction in prefill latency from `base` to `full` on the
+21.57–49.77% reduction in prefill latency from `base` to `full` on the
 public workloads.
 
 ## Claims and expected runtimes
 
-Budget **17–21 hours** for all public figure runs. Estimates use earlier
+Budget **17–21 hours** for all public figure runs. Estimates use
 sequential runs on two A100 80 GB GPUs and four PM1743 SSDs.
 They exclude setup, downloads and storage-mode changes.
 
@@ -76,17 +73,17 @@ and will replace the submitted paper values.
 
 | Figure and metric | Submitted, all three | Camera-ready, all three | Camera-ready, public only |
 | --- | ---: | ---: | ---: |
-| 7 · Prefill reduction vs Disk | 4.9–50.1% | 14.2–41.5% | 14.2–28.6% |
-| 7 · Prefill reduction vs Mooncake | 8.0–64.9% | 33.4–73.8% | 33.4–54.8% |
-| 8 · E2E bandwidth vs Disk | 1.18–4.71× | 1.88–2.21× | 1.88–2.21× |
-| 8 · E2E bandwidth vs Mooncake | 3.19–46.32× | 2.77–3.60× | 2.77–3.60× |
-| 9 · Prefill reduction, Full vs Base | 24.70–53.04% | 20.52–49.66% | 20.52–49.66% |
+| 7 · Prefill reduction vs Disk | 4.9–50.1% | 14.3–45.4% | 14.3–27.6% |
+| 7 · Prefill reduction vs Mooncake | 8.0–64.9% | 34.3–75.1% | 34.3–53.5% |
+| 8 · E2E bandwidth vs Disk | 1.18–4.71× | 1.80–2.16× | 1.80–2.16× |
+| 8 · E2E bandwidth vs Mooncake | 3.19–46.32× | 2.81–3.37× | 2.81–3.37× |
+| 9 · Prefill reduction, Full vs Base | 24.70–53.04% | 21.57–49.77% | 21.57–49.77% |
 
 **Mooncake in Figure 8.** For the camera-ready runs, we shifted more of
 the [50 GiB per rank](Figure7-8/README.md#tp2-memory-budgets) to Mooncake Store
 (38 GiB) and limited each SSD bucket to one key. On DeepSeek × ShareGPT,
 Mooncake's E2E bandwidth rose from 0.348 to 6.895 GiB/s and CascadeKV's
-from 16.12 to 21.47 GiB/s. This narrowed the ratio from 46.32× to 3.11×.
+from 16.12 to 20.94 GiB/s. This narrowed the ratio from 46.32× to 3.04×.
 Both systems changed between evaluations.
 
 Figure 10 isolates a single block. [Figure 11](Figure11/) collects 100 valid pairs per backend at

@@ -235,7 +235,7 @@ def report(parent, figure, model, workload, *, backends=None, recompute=False):
             stage = "full" if case == "cascadekv" else case
             sync = extra.get("async_restore") is False and extra.get("stage") == stage
         else:
-            # LMCache 0.4.3 defaults to synchronous loading in older runs.
+            # LMCache 0.4.3 defaults to synchronous loading.
             sync = (
                 read(root / "lmcache.yaml").get("enable_async_loading", False) is False
             )

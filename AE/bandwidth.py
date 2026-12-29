@@ -97,7 +97,7 @@ def transfers(root, case):
     import numpy as np
 
     if case == "cascadekv":
-        # Honor the recorded TP size. Legacy AE runs used two ranks.
+        # Default to TP2 if the engine configuration omits the rank count.
         engine = root / "engine.json"
         ranks = read(engine).get("tensor_parallel_size", 2) if engine.exists() else 2
         if type(ranks) is not int or ranks < 1:
@@ -191,7 +191,7 @@ def measure(root, case, workload, *, tpot_ms=None, save=True):
 
 
 def report(parent, cases, workload, *, recompute=None, output=None):
-    # Preserve the Figure 7 report for legacy runs without bandwidth traces.
+    # Figure 7 can report latency without Figure 8 bandwidth measurements.
     if recompute is None and not any(
         (parent / case / "bandwidth.json").exists() for case in cases
     ):
@@ -209,7 +209,7 @@ def report(parent, cases, workload, *, recompute=None, output=None):
         if any("e2e_bytes" not in row for row in data):
             raise ValueError(f"missing e2e_bytes in {case}/bandwidth.json")
         for row in data:
-            row.setdefault("tpot_ms", None)  # Older traces have no decode timings.
+            row.setdefault("tpot_ms", None)  # Leave TPOT blank without decode timings.
             if case == "cpu" and not row["e2e_bytes"] and row["e2e_gib_s"] is None:
                 row["e2e_gib_s"] = "N/A"
         rows.extend(data)

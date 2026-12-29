@@ -67,7 +67,7 @@ The case directories stay unchanged. The two CSVs go under
 ## Block and chunk sizes
 
 Figures 7–8 and Figure 9 Full use 256-token blocks and read at QD 4
-per rank. In our latest calibration on two A100 GPUs and four PM1743 SSDs
+per rank. In our calibration on two A100 GPUs and four PM1743 SSDs
 (TP2, BF16), SPDK selected **2 MiB for all three models**.
 
 | Model | Block per rank (MiB) | Calibrated chunk (MiB) | Chunks per block |
@@ -81,8 +81,7 @@ independently, so the [95% bandwidth threshold](../README.md#figures-79)
 can yield a different size. Check the per-rank `chunk` in the run summary,
 `engine.log` (vLLM) or `server.log` (ShareGPT).
 
-The archived standalone results used 1 MiB chunks before automatic
-calibration was introduced. [Figure 10](../Figure10/) sweeps chunk sizes
+[Figure 10](../Figure10/) sweeps chunk sizes
 independently for a single block at QD 1.
 
 ## TP2 memory budgets
@@ -106,7 +105,7 @@ LMCache Disk also saves partial blocks (`save_unfull_chunk: true`).
 With a 4 KiB filesystem block, only lengths divisible by 32 tokens pass
 its size check for `O_DIRECT`. Other tails use buffered I/O. ShareGPT turns
 have variable lengths, while a 100,000-token prompt leaves an aligned
-160-token tail. In the archived LMCache Disk runs, 344 of 1,006 ShareGPT reads
+160-token tail. In the LMCache Disk runs, 344 of 1,006 ShareGPT reads
 fell back to buffered I/O. None of the 14,612 reads on the vLLM benchmark
 triggered this fallback, so it cannot explain the performance gap there.
 
@@ -119,8 +118,7 @@ first token, ms), engine TTFT (queue entry to first token, ms), TPOT
 (ms/token) and prefill reduction (%) against each baseline.
 
 In the camera-ready runs, CascadeKV had the lowest mean TPOT on ShareGPT
-for all three models. On the vLLM benchmark, its TPOT was lower than
-Disk and Mooncake and higher than GDS for all three models.
+for all three models.
 
 ### TPOT on the vLLM benchmark
 
@@ -137,10 +135,9 @@ explain part of the increase, though the runs do not isolate its effect.
 
 ### DeepSeek prefill on the vLLM benchmark
 
-CascadeKV mean prefill increased from 4.720 to 5.039 s (+6.75%) while
-E2E bandwidth changed from 22.85 to 22.88 GiB/s. We suspect that batch
-scheduling and shared waits during long-context prefill contributed to
-the increase. Further analysis is needed to determine the exact cause.
+CascadeKV's mean prefill latency increased from 4.720 to 5.185 s while
+E2E bandwidth rose from 22.85 to 23.15 GiB/s. These runs do not isolate
+the effect of scheduling long-context requests.
 
 ### Figure 8 bandwidth
 
@@ -149,7 +146,7 @@ ms/token for each phase. For each request, `tpot_ms` is the engine time
 from the first to the last output token divided by 15 for a 16-token
 completion. Each request contributes equally, including cache misses.
 `requests.json` stores per-request values and `prefill.csv` includes the
-overall mean. Older runs without decode timings leave TPOT blank.
+overall mean.
 
 - **SSD read bandwidth** measures KVCache throughput from SSDs to CPU memory
   while at least one SSD read is outstanding. GDS reads directly into GPU memory.

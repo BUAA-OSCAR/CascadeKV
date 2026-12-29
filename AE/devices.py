@@ -31,8 +31,7 @@ def spdk_profile(path=None, count=4):
             raise ValueError(f"{addr} uses {driver.name}, expected SPDK mode")
         lock = Path("/dev/shm") / f"ckv-disk-{addr}"
         if lock.exists():
-            # A previous privileged run may own this file. Check for an
-            # active kernel lock without opening the worker's private file.
+            # Check the kernel lock without opening a potentially root-owned file.
             st = lock.stat()
             device = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
             if device in Path("/proc/locks").read_text().split():

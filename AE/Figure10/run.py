@@ -86,7 +86,7 @@ def main():
             )
         )
         for block, ticks in SIZES.items():
-            # Rotate first position across rounds. Each process uses the original serial/pipeline order.
+            # Rotate chunk sizes across rounds. Each size runs serial mode first.
             sizes = [int(n * MIB) for n in ticks]
             ordered = []
             for i in range(2 + args.rounds):
