@@ -84,6 +84,12 @@ class PoolSelection(unittest.TestCase):
                 )
                 self.assertEqual(raw["client"], files["client"])
                 self.assertFalse((root / "pool").exists())
+            self.assertNotIn("calibration.json", raw["service"]["files"])
+            data = dict(ssd_gib_s=8, h2d_gib_s=16, control_us=1, dseq_kib=128)
+            write(root / "calibration.json", data)
+            calibrated = self.preview("--io-config", config)
+            self.assertEqual(calibrated["service"]["files"]["calibration.json"], data)
+            self.assertNotIn("calibration.json", calibrated["baseline"]["files"])
             del profile["store_gib"]
             profile["read_qd"] = 32
             config.write_text(json.dumps(profile))

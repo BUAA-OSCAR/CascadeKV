@@ -9,8 +9,7 @@
 namespace ckv {
 using namespace calibration;
 
-// Only the primary calls this function, before it publishes the worker socket.
-void calibrate(Profile& p, ckv_io_t* io, BlobPool& blobs,
+static void calibrate(Profile& p, ckv_io_t* io, BlobPool& blobs,
                const SPDKStorageAddress* map, const Plan& plan) {
   auto max_blocks = std::min(p.extent_count(),
       std::max<uint64_t>(1, pool / p.block_bytes));
@@ -97,5 +96,13 @@ void calibrate(Profile& p, ckv_io_t* io, BlobPool& blobs,
   });
   if (ckv_free(io, region)) throw std::runtime_error("cannot free calibration staging");
   p.chunk_bytes();
+}
+
+void offline_probe(Profile& cfg, const Options& opts) {
+  Plan plan(stripe, cfg.devices.size(), cfg.block_bytes, cfg.read_qd, opts);
+  with_calibration_pool(cfg, [&](ckv_io_t* io, BlobPool& blobs,
+                                   const SPDKStorageAddress* map) {
+    calibrate(cfg, io, blobs, map, plan);
+  });
 }
 }  // namespace ckv

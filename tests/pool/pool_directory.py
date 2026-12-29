@@ -45,7 +45,6 @@ def test(root, uring, spdk):
             model_config=str(model),
             capacity=capacity or (170 if mla else 6),
             read_priority=False,
-            auto_calibrate=False,
         )
         if raw:
             cfg.update(

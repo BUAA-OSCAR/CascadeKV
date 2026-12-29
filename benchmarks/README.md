@@ -152,13 +152,25 @@ temporary cache directories on exit. Persistent services keep their pools.
 
 ### Calibrate before launch
 
-To avoid repeating io_uring calibration, match the first GPU, I/O CPU
-and NUMA node to the template. Use the output only for CascadeKV io_uring.
+Both vLLM Benchmark and ShareGPT use **1 MiB** chunks capped at one KV
+block unless you supply offline measurements. For io_uring, place
+`calibration.json` beside `--config` (or the bundled `benchmark.json`).
+Use the same GPU and CPU placement as the run.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 numactl --physcpubind=48 --membind=1 \
-  "$CKV_PREFIX/bin/ckv-calibrate" "$work/input.json" --gpu 0 --rounds 5 > "$work/calibrated.json"
+  "$CKV_PREFIX/bin/ckv-calibrate" "$work/input.json" --gpu 0 --rounds 5 > "$work/calibration.json.tmp" &&
+  mv "$work/calibration.json.tmp" "$work/calibration.json"
 ```
+
+When using `--spdk-profile`, only its directory is searched. Use a
+separate directory as shown below. For an existing named pool, run the
+[SPDK calibrator](../docs/configuration.md#offline-calibration) on its
+full service profile and put the result beside `devices.json`.
+
+`--dry-run` reports `chunk_source` and includes any measurements. Real
+runs copy them beside the generated `io.json` in the output directory.
+The runners never calibrate at startup. LMCache and Mooncake ignore this file.
 
 ### SPDK
 
@@ -168,8 +180,9 @@ Install [SPDK tools](../docs/spdk.md#1-build-and-install) with `ckv-meta` and
 installation prefix. Stop other users of these devices first.
 
 ```bash
-cp examples/spdk.json "$work/devices.json"
-raw=(--config "$work/input.json" --spdk-profile "$work/devices.json")
+mkdir -p "$work/spdk"
+cp examples/spdk.json "$work/spdk/devices.json"
+raw=(--config "$work/input.json" --spdk-profile "$work/spdk/devices.json")
 bash "$ex/run-vllm.sh" "${raw[@]}" --dry-run
 ```
 
@@ -206,7 +219,7 @@ bash "$ex/run-vllm.sh" "${raw[@]}" --output "$work/spdk-repeat"
 
 Start with `total_time_s` in `summary.json` or the CSV. This is elapsed
 time for the entire workload, including queueing and overlapping requests.
-Model loading, calibration and service startup are excluded. `timing.json`
+Model loading and service startup are excluded. `timing.json`
 stores the raw monotonic clock readings in nanoseconds.
 
 - **vLLM** times one `generate` call for all 90 requests, from batch

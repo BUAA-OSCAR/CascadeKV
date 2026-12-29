@@ -16,7 +16,7 @@ int main(int argc, char** argv) try {
         "[--rounds 5] [--threshold 0.95] [--control-kib N]\n"
         "Requires exclusive access. --create-blobstore checks only the SPDK "
         "signature and may overwrite other data.\n"
-        "Redirect stdout to a NEW profile, never over the input.\n");
+        "Writes calibration.json to stdout. Never redirect over the input.\n");
     return argc < 2 ? 2 : 0;
   }
   const bool create = std::string(argv[1]) == "--create-blobstore";
@@ -39,7 +39,7 @@ int main(int argc, char** argv) try {
   if (std::fflush(stdout) || dup2(output, STDOUT_FILENO) < 0)
     throw std::runtime_error("cannot restore stdout");
   close(output);
-  calibration::output(root.get(), io.obj, cfg.block_bytes, cfg.sizing, start);
+  calibration::output(cfg.block_bytes, cfg.sizing, start);
   return 0;
 } catch (const std::exception& e) {
   std::fprintf(stderr, "ckv-calibrate: %s\n", e.what());

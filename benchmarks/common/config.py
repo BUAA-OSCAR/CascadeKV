@@ -18,12 +18,14 @@ EXAMPLES = {
 def select_storage(cfg, spdk=None, *, model="qwen2.5", workload="vllm_benchmark"):
     """Resolve storage without changing the workload or staging budget."""
     io = cfg["io"].copy()
+    io.pop("chunk_sizing", None)
+    io.pop("auto_calibrate", None)
     if spdk is not None:
         required = {"devices", "offset_mib", "shm_id", "allow_raw_nvme", "read_priority"}
-        optional = {"chunk_sizing", "pool_name", "store_gib"}
+        optional = {"pool_name", "store_gib"}
         if not required <= spdk.keys() or spdk.keys() - required - optional:
             raise ValueError("use the device settings in examples/spdk.json")
-        for key in ("storage_path", "chunk_sizing", "mla_read_pool_mib"):
+        for key in ("storage_path", "mla_read_pool_mib"):
             io.pop(key, None)
         io.update(spdk, backend="spdk")
     if io["backend"] not in ("spdk", "io_uring"):

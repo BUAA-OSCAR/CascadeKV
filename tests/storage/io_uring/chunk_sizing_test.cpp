@@ -73,59 +73,50 @@ int main() try {
   expect(select_chunk_size(48 * MiB, p).bytes == MiB / 2);
   p.ssd_count = 3;
   expect(select_chunk_size(48 * MiB, p).bytes == 768 * 1024);
-  char path[] = "/tmp/ckv-sizing-XXXXXX";
-  int fd = mkstemp(path);
-  expect(fd >= 0);
-  close(fd);
+  char dir[] = "/tmp/ckv-sizing-XXXXXX";
+  expect(mkdtemp(dir));
+  auto folder = std::filesystem::path(dir);
+  auto path = (folder / "io.json").string();
+  auto file = folder / "calibration.json";
   TestModel model;
   auto uncalibrated =
       [&](bool latent, int qd, const char* extra) {
         std::ofstream(path)
-            << R"({"backend":"io_uring","storage_path":"/tmp/test",)"
+            << R"({"backend":"io_uring","storage_path":)" << (folder / "pool") << ","
             << R"("cores":[0],"ranks":1,"capacity":1,"snapshot_core":1,)"
             << R"("read_priority":true,"model_config":)"
             << (latent ? model.mla(27, 512, 64) : model.gqa(48, 8, 128))
             << R"(,"read_qd":)" << qd << extra << "}";
-        return Profile::load(path);
+        return Profile::load(path.c_str());
       };
   for (auto qd : {1, 32, 128}) {
     auto full = uncalibrated(false, qd, "");
     expect(full.chunk_bytes() == MiB && full.block_bytes / full.chunk_bytes() == 48);
-    expect(uncalibrated(false, qd, R"(,"chunk_sizing":{})").chunk_bytes() ==
-           MiB);
     auto mla = uncalibrated(true, qd, "");
     expect(mla.chunk_bytes() == MiB && mla.block_bytes % MiB == 608 * 1024);
   }
-  auto bare =
-      uncalibrated(false, 32, R"(,"chunk_sizing":{"method":"calibrated"})");
-  expect(bare.chunk_bytes() == MiB);
-  auto inferred = uncalibrated(
-      false, 32,
-      R"(,"chunk_sizing":{"control_us":0.25,"ssd_gib_s":8,"h2d_gib_s":16,)"
-      R"("dseq_kib":128,"ssd_count":2,"stripe_kib":128})");
-  expect(inferred.chunk_bytes() == MiB / 2);
-  for (auto extra : {R"(,"chunk_sizing":{"method":"legacy"})",
-                     R"(,"chunk_sizing":{"seq_kib":1024})",
-                     R"(,"chunk_sizing":{"control_us":20})",
-                     R"(,"chunk_sizing":{"method":"unknown"})",
-                     R"(,"chunk_sizing":null)"}) {
+  // Only the adjacent file supplies measurements. Old embedded data and
+  // automatic-probe switches cannot trigger a probe or change the fallback.
+  auto legacy = uncalibrated(false, 32, R"(,"auto_calibrate":true,"chunk_sizing":{})");
+  expect(legacy.chunk_bytes() == MiB && !std::filesystem::exists(file));
+  const std::string valid = R"({"ssd_gib_s":8,"h2d_gib_s":16,"dseq_kib":128,"control_us":1})";
+  for (const auto& bad : std::vector<std::string>{
+           "", "[]", "{", "{}", "null", "{\"control_us\":20}",
+           valid + " extra", valid + std::string(8192, ' ')}) {
+    std::ofstream(file) << bad;
     bool rejected = false;
     try {
-      uncalibrated(false, 32, extra);
-    } catch (const std::invalid_argument&) {
-      rejected = true;
+      uncalibrated(false, 32, "");
+    } catch (const std::invalid_argument& e) {
+      rejected = std::string(e.what()).find("calibration.json") != std::string::npos;
     }
     expect(rejected);
   }
   auto load = [&](int qd, const char* fields) {
-    std::ofstream(path)
-        << R"({"backend":"io_uring","storage_path":"/tmp/test",)"
-        << R"("cores":[0],"ranks":1,"capacity":1,"snapshot_core":1,)"
-        << R"("read_priority":true,"model_config":)" << model.mla(27, 512, 64)
-        << R"(,"read_qd":)" << qd
-        << R"(,"chunk_sizing":{"method":"calibrated","ssd_count":2,"stripe_kib":128,)"
-        << R"("ssd_gib_s":22,"h2d_gib_s":24,"dseq_kib":128,)" << fields << "}}";
-    return Profile::load(path);
+    std::ofstream(file)
+        << R"({"ssd_count":2,"stripe_kib":128,)"
+        << R"("ssd_gib_s":22,"h2d_gib_s":24,"dseq_kib":128,)" << fields << "}";
+    return uncalibrated(true, qd, "");
   };
   auto a = load(1, R"("control_us":20)");
   auto b = load(128, R"("control_us":20)");
@@ -150,16 +141,14 @@ int main() try {
       load(32, s);
     } catch (const std::invalid_argument& e) {
       std::string msg(e.what());
-      expect(msg.find("Remove incomplete chunk_sizing") != std::string::npos);
-      expect(msg.find("ckv-calibrate io.json > io.calibrated.json") != std::string::npos);
-      expect(msg.find("1 MiB fallback") != std::string::npos);
+      expect(msg.find("calibration.json") != std::string::npos);
       expect(msg.find("control_us") != std::string::npos ||
              msg.find("seq_kib") != std::string::npos);
       bad = true;
     }
     expect(bad);
   }
-  unlink(path);
+  std::filesystem::remove_all(folder);
   return 0;
 } catch (const std::exception& e) {
   fprintf(stderr, "%s\n", e.what());

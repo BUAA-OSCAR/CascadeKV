@@ -69,6 +69,11 @@ a parent and appends `qwen-ck` or `deepseek-ck`. For a pool with custom
 capacity, use its TP=1 service profile with `--io-config` instead of the
 parent. Use `--pool-dir` to override a relocated profile's `storage_path`.
 
+For either CascadeKV backend, put [offline measurements](../../docs/configuration.md#offline-calibration)
+in `calibration.json` beside `--io-config`. The runner copies the file beside
+the generated `io.json` for each phase. Without a profile or measurements,
+it uses 1 MiB chunks capped at one KV block. No phase runs calibration.
+
 ### SPDK
 
 Use an [already formatted named store](../../docs/pool.md#prepare-a-named-spdk-store).

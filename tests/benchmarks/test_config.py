@@ -90,6 +90,34 @@ class Capacity(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "pool_name"):
                 select_storage(cfg, dict(spdk, pool_name=name))
 
+    def test_offline_calibration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            config = base / "input.json"
+            config.write_bytes((ROOT / "examples/qwen2.5-14b/benchmark.json").read_bytes())
+            device = base / "spdk" / "devices.json"
+            device.parent.mkdir()
+            device.write_bytes((ROOT / "examples/spdk.json").read_bytes())
+            runner = [sys.executable, ROOT / "benchmarks/benchmark.py", "--dry-run",
+                      "--config", config]
+
+            def preview(*args):
+                return json.loads(subprocess.check_output([*runner, *args]))
+
+            self.assertEqual(preview()["chunk_source"], "default")
+            data = dict(ssd_gib_s=8, h2d_gib_s=16, control_us=0.25, dseq_kib=128)
+            (base / "calibration.json").write_text(json.dumps(data))
+            for workload in ("vllm_benchmark", "sharegpt"):
+                case = preview("--workload", workload)
+                self.assertEqual(case["calibration.json"], data)
+                self.assertNotIn("chunk_sizing", case["io"])
+            self.assertNotIn("calibration.json", preview("--system", "lmcache"))
+            self.assertEqual(preview("--spdk-profile", device)["chunk_source"], "default")
+            (device.parent / "calibration.json").write_text(json.dumps(data))
+            self.assertEqual(preview("--spdk-profile", device)["calibration.json"], data)
+            (base / "calibration.json").write_text("{}")
+            self.assertNotEqual(subprocess.run(runner, capture_output=True).returncode, 0)
+
     def test_cli_previews(self):
         root = ROOT
         runner = root / "benchmarks/benchmark.py"

@@ -26,7 +26,7 @@ def run(build, layout):
             config = dict(backend="io_uring", storage_path=str(pool), capacity=4, ranks=tp,
                           model_config=str(model),
                           cores=cores[:tp], snapshot_core=cores[tp],
-                          auto_calibrate=False, read_priority=True)
+                          read_priority=True)
             if batch_dma:
                 config["mla_batch_dma"] = True
             if mla and tp == 2:
@@ -35,10 +35,14 @@ def run(build, layout):
                 config["staging_gib"] = 1
             if phase in ("async", "multi"):
                 del config["mla_read_pool_mib"]  # exercise automatic shared pool sizing
+            calibration = root / "calibration.json"
             if calibrated:
-                config["chunk_sizing"] = dict(
+                measurements = dict(
                     ssd_gib_s=8, h2d_gib_s=16, control_us=0.25,
                     dseq_kib=128, ssd_count=2, stripe_kib=128)
+                calibration.write_text(json.dumps(measurements))
+            else:
+                calibration.unlink(missing_ok=True)
             path.write_text(json.dumps(config))
             sock = root / f"{phase}-{key}-{tp}.sock"
             owner = subprocess.Popen([build / "ckv-meta", path, sock])

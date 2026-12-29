@@ -62,7 +62,6 @@ def test(root, build, model, mla):
             snapshot_core=cores[tp],
             model_config=str(model),
             read_priority=False,
-            auto_calibrate=False,
             snapshot_interval_ms=100,
         )
         if backend == "io_uring":

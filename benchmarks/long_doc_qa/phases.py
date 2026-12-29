@@ -11,6 +11,8 @@ from pathlib import Path
 
 from examples.profiles import SPDK_READ_QD
 
+from ..common import calibration_files
+
 
 def documents(n, length):
     text = " ".join(["hi"] * length)
@@ -80,10 +82,13 @@ def configure(a, parser):
         elif not a.ssd_dir and not a.dry_run:
             parser.error("io_uring requires --pool-dir, --ssd-dir or storage_path")
     a.profile = profile
+    a.calibration = calibration_files(a.io_config)
 
 
 def service_profile(a, example, pool):
     io = a.profile.copy() if a.profile else dict(example, capacity_gib=512)
+    io.pop("chunk_sizing", None)
+    io.pop("auto_calibrate", None)
     io["model_config"] = str(a.model_dir / "config.json")
     if not a.profile or a.override_cores:
         io.update(cores=[a.cores[0]], snapshot_core=a.cores[1])

@@ -163,20 +163,6 @@ std::unique_ptr<SnapshotDevice> open_snapshot_device(Profile& cfg,
   auto device = std::make_unique<FileDevice>(cfg, name);
   std::fprintf(stderr, "CascadeKV io_uring layout=%s ranks=%u block_bytes=%lu disk_bytes=%lu\n",
                cfg.pages() ? "page" : "mla", cfg.ranks, cfg.block_bytes, cfg.disk_bytes());
-  if (!cfg.calibration_input.empty()) {
-    file::load_pool_calibration(cfg, device->pool.root, device->pool.access);
-    if (!cfg.sizing.ssd_count)
-      throw std::runtime_error("missing published calibration");
-    std::fprintf(stderr, "CascadeKV calibrated pool chunk_bytes=%lu\n", cfg.chunk_bytes());
-  } else if (cfg.calibrated_pool) {
-    std::fprintf(stderr, "CascadeKV reused pool calibration chunk_bytes=%lu\n", cfg.chunk_bytes());
-  } else if (cfg.sizing.ssd_count) {
-    std::fprintf(stderr, "CascadeKV using offline calibration, skipping probe, chunk_bytes=%lu\n",
-                 cfg.chunk_bytes());
-  } else {
-    std::fprintf(stderr, "CascadeKV automatic calibration disabled, using fallback chunk_bytes=%lu\n",
-                 cfg.chunk_bytes());
-  }
   return device;
 }
 

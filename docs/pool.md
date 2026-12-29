@@ -195,8 +195,8 @@ the target filesystem. Use the same model settings as the SPDK source.
 "${pool[@]}" verify --src qwen-spdk.json --dst qwen-export.json
 ```
 
-After `verify` reports the expected matched block count, recalibrate for
-the target if the hardware changed. Start `ckv-meta` and vLLM with the
+After `verify` reports the expected matched block count, you can [recalibrate](configuration.md#offline-calibration)
+for the target if the hardware changed. Start `ckv-meta` and vLLM with the
 destination profile, the original model weights, cache namespace and hash
 settings. Replay a known prompt and check the cached token count.
 

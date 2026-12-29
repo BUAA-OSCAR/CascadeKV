@@ -14,7 +14,7 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from benchmarks.common import ROOT, bandwidth, baselines, read, write
+from benchmarks.common import ROOT, bandwidth, baselines, calibration_files, read, write
 from benchmarks.common.config import (
     EXAMPLES,
     configure,
@@ -57,7 +57,9 @@ def main():
     native = args.system == "cascadekv"
     if not native and (args.spdk_profile or args.create_pool):
         parser.error("SPDK options apply only to CascadeKV")
-    cfg = select_storage(read(args.config or EXAMPLES[args.model] / "benchmark.json"),
+    config = args.config or EXAMPLES[args.model] / "benchmark.json"
+    calibration = calibration_files(args.spdk_profile or config) if native else {}
+    cfg = select_storage(read(config),
                          read(args.spdk_profile) if args.spdk_profile else None,
                          model=args.model, workload=args.workload)
     raw = cfg["io"]["backend"] == "spdk"
@@ -87,7 +89,8 @@ def main():
                numa_node=cfg["numa_node"])
     if native:
         extra = engine["kv_transfer_config"]["kv_connector_extra_config"]
-        run.update(async_restore=extra["async_restore"], read_qd=io.get("read_qd", 32))
+        run.update(async_restore=extra["async_restore"], read_qd=io.get("read_qd", 32),
+                   chunk_source="calibration.json" if calibration else "default")
     if raw:
         run.update(pool_name=io["pool_name"], create_pool=args.create_pool)
     if args.workload == "vllm_benchmark":
@@ -101,7 +104,7 @@ def main():
     if args.dry_run:
         preview = dict(run, engine=engine)
         if native:
-            preview.update(io=io, executable=str(meta))
+            preview.update(io=io, executable=str(meta), **calibration)
         else:
             profile, env = baselines.profile(args.system, scratch / "<temporary-pool>", io["ranks"])
             preview.update(lmcache=profile, offload=env)
@@ -146,6 +149,8 @@ def main():
         write(out / "engine.json", engine)
         if native:
             write(out / "io.json", io)
+            for name, record in calibration.items():
+                write(out / name, record)
             command = meta_command(meta, out / "io.json", socket, io)
             if args.create_pool:
                 subprocess.run([meta.with_name("ckv-pool"), "create", "--config", out / "io.json"],

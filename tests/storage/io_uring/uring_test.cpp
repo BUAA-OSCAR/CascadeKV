@@ -51,7 +51,7 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
               << std::boolalpha << priority
               << R"(,"cores":[0],"snapshot_core":1)";
   if (control_us)
-    file_config << R"(,"chunk_sizing":{"method":"calibrated","ssd_gib_s":8,)"
+    std::ofstream(tmp.path / "calibration.json") << R"({"ssd_gib_s":8,)"
                 << R"("h2d_gib_s":16,"dseq_kib":128,"ssd_count":2,)"
                 << R"("stripe_kib":128,"control_us":)" << control_us << "}";
   file_config << "}";
@@ -224,14 +224,13 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
   REQUIRE(fs::exists(path / "layout"));
   auto wrong = cfg;
   wrong.format = cfg.pages() ? Profile::Format::Mla : Profile::Format::Pages;
-  wrong.calibration_input = config.string();
   bool mixed = false;
   try {
     open_snapshot_device(wrong, name);
   } catch (const std::runtime_error& e) {
     mixed = std::string(e.what()).find("incompatible KV geometry") != std::string::npos;
   }
-  REQUIRE(mixed && !fs::exists(path / file::calibration_name(wrong)));
+  REQUIRE(mixed && !fs::exists(path / "calibration.json"));
   auto pages = cfg;
   pages.format = Profile::Format::Pages;
   pages.block_bytes = 48 * MiB;
@@ -250,8 +249,6 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
     Scratch page_tmp;
     pages.storage_path = (page_tmp.path / "pages").string();
     pages.capacity = 2;
-    pages.calibration_input.clear();
-    pages.auto_calibrate = false;
     auto page_device = open_snapshot_device(pages, name + "-pages");
     const auto page_key = pages.storage_identity();
     Snapshot s(*page_device, 2, page_key);
@@ -290,7 +287,6 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
     REQUIRE(two.disk_bytes() == latent.disk_bytes());
     REQUIRE(two.extent_count() == capacity);
     REQUIRE(two.shards() == 1);
-    REQUIRE(file::calibration_name(two) != file::calibration_name(latent));
     two.ranks = 1;
     two.block_bytes = latent.block_bytes;
     REQUIRE(two.identity() != latent.identity());
@@ -337,7 +333,7 @@ void staging_budget() {
     std::ofstream out(path);
     out << R"({"backend":"io_uring","storage_path":)" << (tmp.path / "pool")
         << R"(,"capacity":8192,"ranks":2,"cores":[0,1],"snapshot_core":2,)"
-        << R"("read_priority":true,"auto_calibrate":false,)"
+        << R"("read_priority":true,)"
         << R"("model_config":)"
         << (mla ? model.mla(27, 512, 64) : model.gqa(48, 8, 128)) << fields
         << "}";
@@ -415,7 +411,7 @@ void shared_pages() {
   out << R"({"backend":"io_uring","storage_path":)" << (tmp.path / "pool")
       << R"(,"model_config":)" << model.gqa(48, 8, 128)
       << R"(,"capacity":2,"ranks":2,"cores":[0,1],"snapshot_core":2,)"
-      << R"("read_priority":true,"auto_calibrate":false})";
+      << R"("read_priority":true})";
   out.close();
   auto cfg = Profile::load(path.c_str());
   auto name = "pages-" + std::to_string(getpid());
@@ -488,7 +484,7 @@ void shared_mla(unsigned tp) {
       << tp << R"(,"ranks":)" << tp << R"(,"cores":[)";
   for (unsigned i = 0; i < tp; ++i) out << (i ? "," : "") << i;
   out << R"(],"snapshot_core":)" << tp
-      << R"(,"read_priority":true,"auto_calibrate":false})";
+      << R"(,"read_priority":true})";
   out.close();
   auto cfg = Profile::load(path.c_str());
   auto name = "mla-" + std::to_string(tp) + "-" + std::to_string(getpid());
@@ -545,7 +541,7 @@ void layouts() {
         << size << R"(,"cores":[)";
     for (unsigned i = 0; i < tp; ++i) out << (i ? "," : "") << i;
     out << R"(],"snapshot_core":)" << tp
-        << R"(,"read_priority":true,"auto_calibrate":false})";
+        << R"(,"read_priority":true})";
     out.close();
     return Profile::load(config.c_str());
   };
@@ -556,14 +552,14 @@ void layouts() {
   };
   std::ofstream(model) << R"({"num_hidden_layers":48,"num_attention_heads":40,"hidden_size":5120,"num_key_value_heads":8})";
   // Generated profiles supply model_config instead of an explicit block size.
-  auto inferred = load(2, R"(,"capacity_gib":1,"chunk_sizing":{
-      "control_us":0.25,"ssd_gib_s":8,"h2d_gib_s":16,
-      "dseq_kib":128,"ssd_count":2,"stripe_kib":128})");
-  REQUIRE(inferred.block_bytes == 24 * MiB);
-  {
-    file::Fd fd(open(config.c_str(), O_RDONLY), "open calibration output");
-    REQUIRE(!file::validate_probe(inferred, fd).empty());
-  }
+  std::ofstream(tmp.path / "calibration.json")
+      << R"({"control_us":0.25,"ssd_gib_s":8,"h2d_gib_s":16,)"
+      << R"("dseq_kib":128,"ssd_count":2,"stripe_kib":128})";
+  auto inferred = load(2, R"(,"capacity_gib":1)");
+  REQUIRE(inferred.block_bytes == 24 * MiB && inferred.chunk_bytes() == MiB / 2);
+  REQUIRE(load(1).sizing.ssd_count == 2);
+  fs::remove(tmp.path / "calibration.json");
+  REQUIRE(load(2).chunk_bytes() == MiB);
   auto p = load(1);
   auto q = load(2);
   REQUIRE(p.pages() && p.storage_identity() == q.storage_identity());

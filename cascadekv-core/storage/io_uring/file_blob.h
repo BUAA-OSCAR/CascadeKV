@@ -8,8 +8,6 @@
 #include <system_error>
 
 namespace ckv::file {
-std::string calibration_name(const Profile&);
-std::string validate_probe(const Profile&, int fd);
 // Check file types and mount boundaries on open descriptors.
 struct PoolFiles {
   PoolFiles(int root, Profile&);
@@ -21,7 +19,6 @@ struct PoolFiles {
  private:
   dev_t device;
 };
-void load_pool_calibration(Profile&, int root, const PoolFiles&);
 
 inline void check(int rc, const std::string& context) {
   if (rc < 0) throw std::system_error(errno, std::generic_category(), context);
@@ -51,7 +48,7 @@ inline Address locate(uint64_t id, uint64_t stride) {
   return {(id - 1) / count, (id - 1) % count * stride};
 }
 // Keep the data contiguous for a single CUDA host registration. Reserve
-// fence space for any aligned chunk size, even before auto-calibration.
+// fence space for any aligned chunk size, independent of offline tuning.
 inline uint64_t mla_span(const Profile& cfg) {
   return cfg.staging_limits.read_span(cfg.block_bytes, cfg.staging.mla_slots);
 }

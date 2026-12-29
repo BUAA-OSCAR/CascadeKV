@@ -91,12 +91,12 @@ and `staging_gib` to `1` before starting the service.
 
 ### 3. Start the services for the first time
 
-**Terminal 1.** Start the metadata service. It creates the cache files,
-measures transfer speeds and saves the result for future starts. Leave
-this terminal open.
+**Terminal 1.** Start the metadata service. It creates the cache files
+and uses the default chunk size unless `calibration.json` is beside
+`io.json`. Leave this terminal open.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 "$CKV_PREFIX/bin/ckv-meta" "$conf/io.json" "$conf/metadata.sock"
+"$CKV_PREFIX/bin/ckv-meta" "$conf/io.json" "$conf/metadata.sock"
 ```
 
 **Terminal 2.** Wait for `CascadeKV metadata ready`. Repeat the
@@ -139,7 +139,7 @@ Stop vLLM in terminal 2 and wait for its worker to exit. Then stop
 the same pool in terminal 1 with the original configuration.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 "$CKV_PREFIX/bin/ckv-meta" "$conf/io.json" "$conf/metadata.sock"
+"$CKV_PREFIX/bin/ckv-meta" "$conf/io.json" "$conf/metadata.sock"
 ```
 
 Wait for `CascadeKV metadata ready`, then restart vLLM in terminal 2
@@ -159,7 +159,7 @@ curl -fsS http://127.0.0.1:8000/metrics | grep '^vllm:external_prefix_cache_hits
 Use the [shared settings](configuration.md#storage-settings) to size
 the cache, [choose a model](configuration.md#choose-a-model),
 place workers and [configure I/O scheduling](configuration.md#schedule-io).
-For faster startup, [calibrate offline](configuration.md#offline-calibration).
+To tune the default 1 MiB transfer size, [calibrate offline](configuration.md#offline-calibration).
 
 ### Storage layout
 
@@ -227,7 +227,7 @@ requires local Qwen2.5-14B weights and the CPU IDs in the sample
 repeated prompt restores 512 tokens from storage and generates the same token.
 
 ```bash
-python3 tests/storage/io_uring/uring_worker.py "$b/ckv-meta" "$b/uring_gpu_test" auto
+python3 tests/storage/io_uring/uring_worker.py "$b/ckv-meta" "$b/uring_gpu_test" offline
 python3 tests/hardware/cuda/uring_vllm.py /path/to/Qwen2.5-14B "$b/ckv-meta" "$TMPDIR"
 ```
 
@@ -261,8 +261,8 @@ and reuse cached prefixes without recomputing them.
 1. Wait for a completed snapshot, then stop vLLM and `ckv-meta`.
 2. Copy the entire pool to an empty directory or remount it at the
    destination. If the path changed, update `storage_path` in `io.json`.
-3. [Recalibrate on the destination](configuration.md#offline-calibration)
-   and use the new profile for both services. Restart them and
+3. Optionally [recalibrate on the destination](configuration.md#offline-calibration).
+   Restart both services with the same I/O profile and
    [verify a cache hit](#5-restart-and-check-the-cache-hit) with a
    previously cached prompt before removing the source copy.
 

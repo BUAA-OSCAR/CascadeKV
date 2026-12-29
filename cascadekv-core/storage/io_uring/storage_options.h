@@ -12,9 +12,5 @@ struct StorageOptions {
   std::string storage_path;
   std::string pool_uuid;
   bool nfs = false;
-  std::string calibration_input;
-  bool auto_calibrate = true;
-  bool calibrated_pool = false;
-  ChunkSizingInputs sizing{};
 };
 }  // namespace ckv

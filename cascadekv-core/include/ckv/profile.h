@@ -24,7 +24,7 @@ struct Profile : StorageOptions, KVLayout {
   int snapshot_core = -1;
   uint32_t snapshot_interval_ms = 5000;
   uint32_t read_qd = default_qd;
-  uint64_t calibration_limit() const;
+  ChunkSizingInputs sizing{};
   uint64_t chunk_bytes() const;
   std::string identity() const;
   std::string storage_identity(bool session = false) const;

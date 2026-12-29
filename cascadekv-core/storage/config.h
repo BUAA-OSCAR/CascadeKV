@@ -20,7 +20,6 @@ struct Config {
     return json_object_get_string(field(key, json_type_string));
   }
   uint32_t capacity_blocks(uint64_t logical_bytes) const;
-  bool has_chunk_measurements() const;
-  ChunkSizingInputs sizing(uint64_t members, uint64_t stripe_kib) const;
+  ChunkSizingInputs sizing() const;
 };
 }  // namespace ckv

@@ -108,6 +108,7 @@ def plan(a, out, b, baseline, port):
                 example = EXAMPLES / MODELS[m]
                 io = service_profile(a, read(example / "benchmark.json")["io"], pool)
                 files["io.json"] = io
+                files.update(a.calibration)
                 meta = [
                     str(a.ckv_prefix / "bin/ckv-meta"),
                     str(out / "io.json"),

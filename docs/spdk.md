@@ -116,10 +116,11 @@ ckv-pool list --config "$conf/io.json"
 ckv-pool create --config "$conf/io.json"
 ```
 
-Start the metadata service and leave it running.
+Start the metadata service and leave it running. It uses the default
+chunk size unless `calibration.json` is beside `io.json`.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 ckv-meta "$conf/io.json" "$conf/metadata.sock"
+ckv-meta "$conf/io.json" "$conf/metadata.sock"
 ```
 
 **Terminal 2.** Wait for `CascadeKV metadata ready`. Repeat the
@@ -162,7 +163,7 @@ Stop vLLM in terminal 2 and wait for its worker to exit. Then stop
 the same pool in terminal 1 without the creation flag.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 ckv-meta "$conf/io.json" "$conf/metadata.sock"
+ckv-meta "$conf/io.json" "$conf/metadata.sock"
 ```
 
 Wait for `CascadeKV metadata ready`, then restart vLLM in terminal 2
@@ -182,7 +183,7 @@ curl -fsS http://127.0.0.1:8000/metrics | grep '^vllm:external_prefix_cache_hits
 Use the [shared settings](configuration.md#storage-settings) to size
 the cache, [choose a model](configuration.md#choose-a-model),
 place workers and [configure I/O scheduling](configuration.md#schedule-io).
-For faster startup, [calibrate offline](configuration.md#offline-calibration).
+To tune the default 1 MiB transfer size, [calibrate offline](configuration.md#offline-calibration).
 
 ### Storage layout
 

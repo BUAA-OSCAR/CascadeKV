@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ckv/profile.h"
-#include "storage/calibration.h"
+#include "storage/config.h"
+#include <filesystem>
+#include <fstream>
+#include <cstdio>
 #include <set>
 #include <string_view>
 
@@ -32,17 +35,7 @@ uint32_t Config::capacity_blocks(uint64_t logical_bytes) const {
   return static_cast<uint32_t>(blocks);
 }
 
-bool Config::has_chunk_measurements() const {
-  if (!has("chunk_sizing")) return false;
-  Config params{field("chunk_sizing", json_type_object)};
-  const bool method = params.has("method");
-  if (method && std::string_view(params.text("method")) != "calibrated")
-    throw std::invalid_argument("unsupported chunk_sizing method");
-  // Empty or method-only profiles still need cached or fresh measurements.
-  return json_object_object_length(params.obj) > int(method);
-}
-
-ChunkSizingInputs Config::sizing(uint64_t members, uint64_t stripe_kib) const {
+ChunkSizingInputs Config::sizing() const {
   auto positive = [&](const char* key) {
     json_object* v;
     if (!json_object_object_get_ex(obj, key, &v) ||
@@ -62,15 +55,38 @@ ChunkSizingInputs Config::sizing(uint64_t members, uint64_t stripe_kib) const {
           positive("h2d_gib_s"),
           positive("control_us"),
           kib("dseq_kib"),
-          members,
-          stripe_kib,
+          has("ssd_count") ? kib("ssd_count") : 1,
+          has("stripe_kib") ? kib("stripe_kib") : kib("dseq_kib"),
           has("dseq_max_kib") ? kib("dseq_max_kib") : 0};
 }
 
 Profile Profile::load(const char* path) {
   Json json(json_object_from_file(path), json_object_put);
   if (!json) throw std::invalid_argument("cannot open storage profile");
-  return from_config({json.get()}, path);
+  auto profile = from_config({json.get()}, path);
+  // A directory has one optional measurement file. Never probe hardware,
+  // modify the file or compare it against the current session.
+  const auto file = std::filesystem::path(path).parent_path() / "calibration.json";
+  if (!std::filesystem::exists(file)) return profile;
+  try {
+    if (!std::filesystem::is_regular_file(file) || std::filesystem::file_size(file) > 8192)
+      throw std::invalid_argument("expected a small regular file");
+    std::ifstream input(file);
+    std::string data(std::istreambuf_iterator<char>{input}, {});
+    if (!input || data.empty()) throw std::invalid_argument("empty or unreadable file");
+    std::unique_ptr<json_tokener, decltype(&json_tokener_free)> parser(
+        json_tokener_new(), json_tokener_free);
+    if (!parser) throw std::bad_alloc();
+    json_tokener_set_flags(parser.get(), JSON_TOKENER_STRICT);
+    Json record(json_tokener_parse_ex(parser.get(), data.data(), data.size()), json_object_put);
+    if (!record || !json_object_is_type(record.get(), json_type_object))
+      throw std::invalid_argument("expected a JSON object");
+    profile.sizing = Config{record.get()}.sizing();
+    profile.chunk_bytes();  // Validate the measured range and alignment.
+  } catch (const std::invalid_argument& e) {
+    throw std::invalid_argument(file.string() + ": " + e.what());
+  }
+  return profile;
 }
 
 Profile Profile::from_config(Config cfg, const char* path) {
@@ -102,7 +118,6 @@ Profile Profile::from_config(Config cfg, const char* path) {
   }
   p.load_storage(cfg, path);
   p.staging = StagingPlan::make(p, cfg);
-  if (p.sizing.ssd_count) p.chunk_bytes();
   return p;
 }
 
@@ -119,10 +134,6 @@ std::string Profile::identity() const {
 uint64_t Profile::chunk_bytes() const {
   if (!sizing.ssd_count) return std::min<uint64_t>(block_bytes, 1u << 20);
   return select_chunk_size(block_bytes, sizing).bytes;
-}
-
-uint64_t Profile::calibration_limit() const {
-  return calibration::transfer_limit(block_bytes, read_qd);
 }
 
 }  // namespace ckv

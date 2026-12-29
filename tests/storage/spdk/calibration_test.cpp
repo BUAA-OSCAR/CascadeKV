@@ -21,10 +21,11 @@ void reject(F action) {
   throw std::runtime_error("expected rejection");
 }
 void lifecycle() {
-  char path[] = "/tmp/ckv-probe-XXXXXX";
-  int fd = mkstemp(path);
-  check(fd >= 0);
-  close(fd);
+  char dir[] = "/tmp/ckv-probe-XXXXXX";
+  check(mkdtemp(dir));
+  auto folder = std::filesystem::path(dir);
+  auto input_path = (folder / "io.json").string();
+  auto* path = input_path.data();
   TestModel model;
   auto budget =
       [&](bool replicated, const char* extra = "", uint64_t bytes = 8 * MiB) {
@@ -65,30 +66,28 @@ void lifecycle() {
   for (unsigned tp : {3u, 5u, 6u, 7u, 16u})
     reject([&] { profile(tp, model.mla(27, 512, 64)); });
   for (bool replicated : {false, true}) {
-    auto plain = budget(replicated, R"(,"auto_calibrate":false)");
-    check(!plain.sizing.ssd_count && plain.calibration_file.empty());
+    auto plain = budget(replicated);
+    check(!plain.sizing.ssd_count);
     check(plain.chunk_bytes() == MiB);
-    auto tiny = budget(replicated, R"(,"auto_calibrate":false)", MiB / 2);
+    auto tiny = budget(replicated, "", MiB / 2);
     check(tiny.chunk_bytes() == tiny.block_bytes && tiny.block_bytes < MiB);
   }
-  auto empty = budget(false, R"(,"auto_calibrate":false,"chunk_sizing":{})");
-  check(empty.chunk_bytes() == MiB && empty.calibration_file.empty());
-  auto pending = budget(false,
-      R"(,"auto_calibrate":true,"chunk_sizing":{"method":"calibrated"})");
-  check(!pending.sizing.ssd_count && !pending.calibration_file.empty());
-  auto measured = budget(false, R"(,"auto_calibrate":true,"chunk_sizing":{)"
-      R"("ssd_gib_s":6.865,"h2d_gib_s":24.765,"control_us":2.159,)"
-      R"("dseq_kib":128,"dseq_max_kib":8192})", 48 * MiB);
-  check(measured.calibration_file.empty() && measured.sizing.ssd_count == 1);
+  auto file = folder / "calibration.json";
+  std::ofstream(file)
+      << R"({"ssd_gib_s":6.865,"h2d_gib_s":24.765,"control_us":2.159,)"
+      << R"("dseq_kib":128,"dseq_max_kib":8192})";
+  auto measured = budget(false, "", 48 * MiB);
+  check(measured.sizing.ssd_count == 1);
   check(measured.chunk_bytes() == 2 * MiB);
   // ckv-calibrate must ignore previous measurements and probe from scratch.
   Json input(json_object_from_file(path), json_object_put);
   check(bool(input));
+  std::ofstream(file) << "broken";
   auto offline = Profile::from_config({input.get()}, nullptr);
-  check(!offline.sizing.ssd_count && offline.calibration_file.empty());
+  check(!offline.sizing.ssd_count);
   check(offline.devices == measured.devices);
-  reject([&] { budget(false, R"(,"chunk_sizing":{"control_us":1})"); });
-  reject([&] { budget(false, R"(,"chunk_sizing":{"method":"legacy"})"); });
+  reject([&] { budget(false); });
+  std::filesystem::remove(file);
   check(budget(false).capacity == 64);
   check(budget(true).capacity == 128);
   auto defaults = budget(false);
@@ -133,12 +132,11 @@ void lifecycle() {
   char* args[] = {name, create, path, socket};
   auto fresh = Profile::service(4, args);
   args[1] = automatic;
-  auto probe = Profile::service(4, args);
+  reject([&] { Profile::service(4, args); });
   char* normal[] = {name, path, socket};
   auto load = Profile::service(3, normal);
-  unlink(path);
-  check(!probe.calibration_file.empty() && !probe.create_blobstore);
-  check(!load.calibration_file.empty() && !load.create_blobstore);
+  std::filesystem::remove_all(folder);
+  check(!load.sizing.ssd_count && !load.create_blobstore);
   check(fresh.create_blobstore);
   check(fresh.storage_identity() == load.storage_identity());
 
@@ -154,7 +152,6 @@ void lifecycle() {
     });
   };
   reject([&] { init(load); });
-  reject([&] { init(probe); });
   check(init(fresh) && reads == 1);
   media.back() = 1;
   check(init(fresh) && reads == 1);
@@ -189,7 +186,8 @@ void sweep() {
   check(result.dseq_kib == 256 && result.dseq_max_kib == 512);
   Json obj(json_object_new_object(), json_object_put);
   fields(obj.get(), result);
-  auto parsed = Config{obj.get()}.sizing(2, 128);
+  check(json_object_object_length(obj.get()) == 7);
+  auto parsed = Config{obj.get()}.sizing();
   check(select_chunk_size(48 * MiB, parsed).bytes == MiB);
 }
 }  // namespace

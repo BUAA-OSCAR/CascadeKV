@@ -43,6 +43,11 @@ cross-backend tests alone. These use temporary files and a simulated SPDK
 device. To test io_uring alone, omit `-DCKV_POOL_SPDK_TEST_DIR` in a fresh
 build. Other labels are `core`, `spdk` and `io_uring`.
 
+Both backends test [offline calibration](../docs/configuration.md#offline-calibration),
+the 1 MiB fallback, invalid files and reuse after configuration changes.
+The [io_uring GPU test](../docs/io_uring.md#verify) in `offline` mode runs
+the real calibrator, then starts the service with CUDA devices hidden.
+
 ## Python tests
 
 Use Python 3.10+ with NumPy. Set `CKV_TEST_META` to the SPDK test executable

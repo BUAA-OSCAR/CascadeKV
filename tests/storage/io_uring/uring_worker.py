@@ -26,56 +26,46 @@ def run(meta, worker, mode="fallback"):
             cores=[owner], snapshot_core=next(c for c in cores if c != owner),
             read_priority=True, read_qd=32, snapshot_interval_ms=5000,
         )
-        if mode == "calibrated":
-            # Synthetic inputs select 512 KiB, or 96 pieces at QD 32.
-            io["chunk_sizing"] = dict(ssd_gib_s=8,
-                                      h2d_gib_s=16, control_us=0.25,
-                                      dseq_kib=128, ssd_count=2, stripe_kib=128)
-        elif mode in ("fallback", "retune"):
-            io["auto_calibrate"] = False
-        elif mode != "auto":
-            raise ValueError(mode)
         config.write_text(json.dumps(io))
-        saved = None
+        calibration = root / "calibration.json"
+        measurements = dict(ssd_gib_s=8, h2d_gib_s=16, control_us=0.25,
+                            dseq_kib=128, ssd_count=2, stripe_kib=128)
+        if mode == "calibrated":
+            calibration.write_text(json.dumps(measurements))
+        elif mode == "offline":
+            tool = Path(meta).with_name("ckv-calibrate")
+            data = subprocess.check_output([tool, config], timeout=60)
+            record = json.loads(data)
+            assert set(record) == set(measurements) | {"dseq_max_kib"}
+            assert record["ssd_count"] == 1 and record["stripe_kib"] == 32
+            assert 32 <= record["dseq_kib"] <= record["dseq_max_kib"]
+            calibration.write_bytes(data)
+        elif mode not in ("fallback", "retune"):
+            raise ValueError(mode)
         for phase in ("init", "write", "recover", "evict", "verify"):
             # Reopen the same snapshots under different runtime limits.
             if phase in ("recover", "verify"):
-                if mode == "calibrated":
-                    io["chunk_sizing"]["control_us"] = 1 if phase == "recover" else 0.25
-                if mode == "retune":
-                    io["chunk_sizing"] = dict(ssd_gib_s=8, h2d_gib_s=16,
-                        control_us=0.25, dseq_kib=128, ssd_count=2, stripe_kib=128)
+                if mode in ("calibrated", "retune"):
+                    measurements["control_us"] = 1 if mode == "calibrated" and phase == "recover" else 0.25
+                    calibration.write_text(json.dumps(measurements))
                 # Cross-layer restores must ignore the MLA stream setting.
                 io["mla_restore_high_priority"] = phase == "recover"
                 config.write_text(json.dumps(io))
             sock = root / f"{phase}.sock"
-            env = os.environ.copy()
-            if mode != "auto" or saved:
-                # The service must be able to reopen a pool without an available GPU.
-                env["CUDA_VISIBLE_DEVICES"] = ""
+            # Startup never needs a visible GPU, even on a brand new pool.
+            saved = calibration.read_bytes() if calibration.exists() else None
             before = config.read_bytes()
-            # The CLI flag cannot override a complete offline profile.
-            flags = ["--auto-calibrate"] if mode == "calibrated" and phase == "init" else []
-            proc = subprocess.Popen([meta, *flags, config, sock], env=env)
+            proc = subprocess.Popen([meta, config, sock], env=dict(os.environ, CUDA_VISIBLE_DEVICES=""))
             try:
-                for _ in range(1500 if mode == "auto" else 500):
+                for _ in range(500):
                     if sock.exists() or proc.poll() is not None:
                         break
                     time.sleep(.01)
                 if not sock.exists():
                     raise RuntimeError("metadata did not start")
                 assert config.read_bytes() == before
-                profile = root / "files" / f"calibration-{owner}-1-{48 << 20}-32.json"
-                if mode != "auto":
-                    assert not profile.exists()
-                else:
-                    data = profile.read_bytes()
-                    record = json.loads(data)
-                    assert record["chunk_bytes"] and record["block_bytes"] == 48 << 20
-                    assert record["chunk_sizing"]["dseq_kib"] > 0
-                    if saved:
-                        assert data == saved
-                    saved = data
+                assert not list((root / "files").glob("calibration*.json"))
+                assert (calibration.read_bytes() if calibration.exists() else None) == saved
                 if phase != "init":
                     subprocess.run([worker, config, sock, phase], check=True, timeout=22)
                 if phase == "recover":

@@ -103,7 +103,6 @@ def test(root, uring, spdk):
             capacity=count,
             model_config=str(model),
             read_priority=False,
-            auto_calibrate=False,
         )
         if raw:
             d.update(device, pool_name=name)

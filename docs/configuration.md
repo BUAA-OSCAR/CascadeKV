@@ -1,11 +1,12 @@
 # CascadeKV configuration
 
 Start with the [io_uring quickstart](io_uring.md#quickstart) or the
-[SPDK quickstart](spdk.md#quickstart). Both use the same two types of configuration files.
+[SPDK quickstart](spdk.md#quickstart). Both use two configuration files and an optional file of offline measurements.
 
 | File | Used by | What to configure |
 | --- | --- | --- |
 | [`io.json`](#storage-settings) | `ckv-meta` and the GPU workers | SSD capacity, host memory, CPU placement and snapshots |
+| [`calibration.json`](#offline-calibration) | `ckv-meta` and the GPU workers | Optional measurements for chunk sizing, beside `io.json` |
 | [`connector.json`](#connect-vllm-to-cascadekv) | vLLM via `--kv-transfer-config` | Connection to CascadeKV and how to restore prefixes |
 
 ## Choose the GPU architecture
@@ -93,8 +94,8 @@ also keep `max_num_batched_tokens` fixed.
 2. Keep `model_config` unchanged. Update `ranks`, `cores`,
    `CUDA_VISIBLE_DEVICES` and the vLLM TP size together.
    See [CPU and GPU placement](#assign-gpus-and-cpus).
-3. Recalibrate for the new TP size. On SPDK, use a new profile filename
-   to avoid loading the previous profile's calibration file.
+3. Optionally [recalibrate](#offline-calibration) for the new TP size.
+   Keep the same I/O profile path for the service and workers.
 4. Reopen the same pool and repeat the [io_uring](io_uring.md#5-restart-and-check-the-cache-hit)
    or [SPDK](spdk.md#5-restart-and-check-the-cache-hit) cache hit check.
    Compare output with a cold run at the target TP. BF16 results can
@@ -237,37 +238,51 @@ type, page size, namespace and numeric `PYTHONHASHSEED` unchanged.
 
 ## Offline calibration
 
-Both CUDA backends [choose a chunk size](#how-cascadekv-chooses-the-chunk-size)
-automatically on first use. To move that work out of startup, run
-`ckv-calibrate` once on the target hardware. Stop vLLM and `ckv-meta`
-first. Use an idle GPU and SSD, and write the result to a **new file**.
+SPDK and io_uring look for one optional `calibration.json` in the directory
+of the I/O profile, regardless of the profile's name. Without it, transfers
+use **1 MiB or one KV block, whichever is smaller**. Neither backend runs a
+performance probe, writes measurements or compares hardware, paths, TP or
+queue depth against past runs at startup. The metadata service needs no GPU for sizing.
 
-Run the command for your backend from the repository root in terminal 1.
+To tune transfer sizes, stop the workers and `ckv-meta`. Run the CUDA
+calibrator for your backend once with an idle GPU and SSD. Use the same
+`conf` as in the quickstart. Replace the measurements only on success.
 
-**io_uring.** Use the [configuration directory](io_uring.md#2-configure-the-cache)
-from the quickstart. The probe needs 256 MiB of free scratch space.
-
-```bash
-CUDA_VISIBLE_DEVICES=0 "$CKV_PREFIX/bin/ckv-calibrate" "$conf/io.json" > "$conf/io.calibrated.json"
-```
-
-**SPDK.** Use an [existing pool](spdk.md#5-restart-and-check-the-cache-hit)
-with exclusive access to the selected devices.
+**io_uring** needs 256 MiB of scratch space on the target filesystem.
+The probe writes a private temporary file.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 ckv-calibrate "$conf/io.json" > "$conf/io.calibrated.json"
+CUDA_VISIBLE_DEVICES=0 "$CKV_PREFIX/bin/ckv-calibrate" "$conf/io.json" > "$conf/calibration.json.tmp" &&
+  mv "$conf/calibration.json.tmp" "$conf/calibration.json"
 ```
 
-Once the command succeeds, use the absolute path of `io.calibrated.json`
-in **both** places. Set `io_config` in `connector.json` and pass the same
-file to `ckv-meta` when reopening the pool. Keep the socket path unchanged.
-For a benchmark, follow the [calibration example](../benchmarks/README.md#calibrate-before-launch).
+**SPDK** needs exclusive access to an [existing named pool](pool.md#prepare-a-named-spdk-store).
+The probe reads committed blobs. On an empty pool it writes scratch data
+to allocated blobs without changing the snapshot. The command below does not format a store.
 
-CUDA builds with a device probe enable automatic calibration by
-default. Both SPDK and io_uring use explicit `chunk_sizing` measurements
-first, then compatible saved measurements. With neither available and
-`"auto_calibrate": false`, both use 1 MiB chunks capped at one KV block.
-A failed calibration stops startup. It does not select the fallback.
+```bash
+CUDA_VISIBLE_DEVICES=0 ckv-calibrate "$conf/io.json" > "$conf/calibration.json.tmp" &&
+  mv "$conf/calibration.json.tmp" "$conf/calibration.json"
+```
+
+Keep passing `io.json` to `ckv-meta` and keep `io_config` in `connector.json`
+unchanged. The service logs `source=calibration.json` or `source=default`
+and `chunk_bytes`. Keep the file unchanged while the service is running.
+Move it aside before restarting to restore the default. Put profiles that
+need different measurements in separate directories. See the
+[benchmark example](../benchmarks/README.md#calibrate-before-launch).
+
+The tool writes a JSON object with measured bandwidths (`ssd_gib_s`,
+`h2d_gib_s`), CPU cost (`control_us`), the fast transfer range per member
+(`dseq_kib`, `dseq_max_kib`), member count (`ssd_count`) and stripe size
+(`stripe_kib`). The sizing algorithm uses these values with the current
+block size. An unreadable or malformed file, invalid measurements or a file
+larger than 8 KiB produces an error. Fix it, move it aside or rerun the tool.
+
+Older per-profile and pool-local calibration files and inline `chunk_sizing`
+and `auto_calibrate` settings are ignored. Remove `--auto-calibrate` from
+service commands. To reuse offline tuning, regenerate `calibration.json`
+with the current tool.
 
 ## How CascadeKV chooses the chunk size
 
@@ -277,8 +292,8 @@ block. Larger chunks reduce the number of operations the CPU must manage.
 
 Check `selected=` in the tool output (KiB) or `chunk=` in the worker
 log (bytes). For example, `selected=1024 KiB` and `chunk=1048576`
-both mean 1 MiB. Recalibrate after changing devices, CPU placement or
-queue depth.
+both mean 1 MiB. After changing devices, CPU placement or queue depth,
+you can rerun the tool to update the measurements.
 
 <details>
 <summary>Calculation and rounding</summary>

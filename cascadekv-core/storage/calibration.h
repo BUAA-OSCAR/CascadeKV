@@ -134,16 +134,15 @@ inline void fields(json_object* obj, const ChunkSizingInputs& p) {
   json_object_object_add(obj, "ssd_count", json_object_new_int64(p.ssd_count));
   json_object_object_add(obj, "stripe_kib", json_object_new_int64(p.stripe_kib));
 }
-inline void output(json_object* root, json_object* io, size_t block,
+inline void output(size_t block,
                    const ChunkSizingInputs& p, Clock::time_point start) {
   auto choice = select_chunk_size(block, p);
   std::fprintf(stderr, "Eq6=%.1f Eq7=%lu Eq8=%.1f selected=%lu KiB elapsed=%.3fs\n",
                choice.optimum / 1024, choice.minimum / 1024, choice.target / 1024,
                choice.bytes / 1024, elapsed(start));
-  auto* sizing = json_object_new_object();
-  fields(sizing, p);
-  json_object_object_add(io, "chunk_sizing", sizing);
-  if (std::puts(json_object_to_json_string_ext(root, JSON_C_TO_STRING_PRETTY)) < 0 ||
-      std::fflush(stdout)) throw std::runtime_error("cannot write calibrated profile");
+  Json record(json_object_new_object(), json_object_put);
+  fields(record.get(), p);
+  if (std::puts(json_object_to_json_string_ext(record.get(), JSON_C_TO_STRING_PRETTY)) < 0 ||
+      std::fflush(stdout)) throw std::runtime_error("cannot write calibration.json");
 }
 }  // namespace ckv::calibration

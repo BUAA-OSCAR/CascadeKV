@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "ckv/profile.h"
+#include "ckv/io.h"
+#include <functional>
 #include <algorithm>
 #include <memory>
 #include <stdexcept>
@@ -98,4 +100,7 @@ struct BlobPool {
                           size_t bytes) = 0;
   virtual ~BlobPool() = default;
 };
+// The standalone calibrator owns the primary exclusively for this callback.
+void with_calibration_pool(const Profile&,
+                           const std::function<void(ckv_io_t*, BlobPool&, const SPDKStorageAddress*)>&);
 }  // namespace ckv

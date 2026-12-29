@@ -3,6 +3,7 @@
 #include "index.h"
 #include "ckv/flight.h"
 #include "ckv/profile.h"
+#include "storage/calibration.h"
 #include <sys/wait.h>
 #include <signal.h>
 #include <unistd.h>
@@ -119,16 +120,13 @@ void exercise(const char* exe, const std::string& path, bool replicated,
   REQUIRE(w0.pool() == r0.pool());
   if (replicated) {
     // Ranks sharing an MLA window must agree on chunk boundaries.
-    auto other = path + "/smaller-chunks.json";
-    std::ifstream input(cfg);
-    std::string profile;
-    std::getline(input, profile);
-    REQUIRE(profile.back() == '}');
-    profile.pop_back();
-    std::ofstream(other)
-        << profile
-        << R"(,"chunk_sizing":{"ssd_gib_s":8,"h2d_gib_s":16,"control_us":0.25,)"
-        << R"("dseq_kib":128,"dseq_max_kib":128,"ssd_count":1,"stripe_kib":128}})";
+    auto dir = path + "/smaller-chunks";
+    std::filesystem::create_directory(dir);
+    auto other = dir + "/io.json";
+    std::filesystem::copy_file(cfg, other);
+    std::ofstream(dir + "/calibration.json")
+        << R"({"ssd_gib_s":8,"h2d_gib_s":16,"control_us":0.25,)"
+        << R"("dseq_kib":128,"dseq_max_kib":128,"ssd_count":1,"stripe_kib":128})";
     REQUIRE(Profile::load(other.c_str()).chunk_bytes() !=
             Profile::load(cfg.c_str()).chunk_bytes());
     reject([&] { Metadata mixed(socket, other, "mixed", "model", 0, 2, 1); });
@@ -610,7 +608,7 @@ int main(int argc, char** argv) try {
   p.sizing = {8, 24, 10, 1024, 4, 128};
   for (unsigned qd = 1; qd <= 256; ++qd) {
     p.read_qd = qd;
-    auto limit = p.calibration_limit();
+    auto limit = calibration::transfer_limit(p.block_bytes, p.read_qd);
     REQUIRE(limit % 4096 == 0 && limit >= (1u << 20));
     REQUIRE(limit * qd <= (256u << 20));
     if (qd <= 32) REQUIRE(limit == (8u << 20));
@@ -633,32 +631,25 @@ int main(int argc, char** argv) try {
   p.sizing.dseq_kib = 1024;
   p.sizing.dseq_max_kib = 0;
   p.block_bytes = 7776u << 10;
-  REQUIRE(p.calibration_limit() == p.block_bytes);
+  REQUIRE(calibration::transfer_limit(p.block_bytes, p.read_qd) == p.block_bytes);
   REQUIRE(p.chunk_bytes() == 1u << 20);
   p.sizing.dseq_kib = 16384;
   REQUIRE(p.chunk_bytes() == p.block_bytes);
 
-  load("4");
-  std::ifstream json(profile);
-  std::string config;
-  std::getline(json, config);
-  config.pop_back();
-  config += R"(,"auto_calibrate":true})";
-  std::ofstream(profile) << config;
-  auto automatic = Profile::load(profile.c_str());
-  REQUIRE(!automatic.calibration_file.empty() && !automatic.create_blobstore);
-  REQUIRE(!automatic.sizing.ssd_count);
-  reject([&] { save_calibration(automatic); });
-  automatic.sizing = {6.865, 24.765, 2.159, 128, 1, 128, 512};
-  save_calibration(automatic);
-  auto cached = Profile::load(profile.c_str());
-  REQUIRE(cached.calibration_file.empty());
-  REQUIRE(cached.sizing.ssd_count == 1 && cached.chunk_bytes() == 512u << 10);
-  REQUIRE(cached.identity() == automatic.identity());
-  REQUIRE(cached.storage_identity() == automatic.storage_identity());
-  config.at(config.find(",\"auto_calibrate") - 1) = '2';  // change read_qd
-  std::ofstream(profile) << config;
-  reject([&] { Profile::load(profile.c_str()); });
+  auto plain = load("4");
+  REQUIRE(!plain.sizing.ssd_count && plain.chunk_bytes() == 1u << 20);
+  std::ofstream(profile + ".calibration.json") << "obsolete";
+  REQUIRE(!load("4").sizing.ssd_count);
+  auto file = pattern + "/calibration.json";
+  std::ofstream(file) << R"({"ssd_gib_s":6.865,"h2d_gib_s":24.765,"control_us":2.159,)"
+                      << R"("dseq_kib":128,"dseq_max_kib":512,"ssd_count":1,"stripe_kib":128})";
+  auto tuned = load("32");
+  REQUIRE(tuned.chunk_bytes() == 512u << 10);
+  REQUIRE(tuned.storage_identity() == plain.storage_identity());
+  REQUIRE(load("4").chunk_bytes() == tuned.chunk_bytes());
+  REQUIRE(load("4", "ffff:ff:1e.0").chunk_bytes() == tuned.chunk_bytes());
+  std::ofstream(file) << "{}";
+  reject([&] { load("4"); });
   std::filesystem::remove_all(pattern);
 } catch (const std::exception& e) {
   std::cerr << e.what() << "\n";

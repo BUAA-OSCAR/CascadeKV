@@ -130,7 +130,7 @@ int main(int argc, char** argv) try {
     fprintf(stderr,
             "Usage: ckv-calibrate INPUT.json [--gpu 0] [--rounds 5] "
             "[--threshold 0.95] [--control-kib N]\n"
-            "Writes a calibrated copy to stdout. Use an idle GPU and "
+            "Writes calibration.json to stdout. Use an idle GPU and "
             "256 MiB of free scratch space. Never redirect over INPUT.\n");
     return argc < 2 ? 2 : 0;
   }
@@ -160,7 +160,7 @@ int main(int argc, char** argv) try {
   auto opts = options(argc, argv);
   Scratch scratch(dir);
   auto p = probe(scratch, block, qd, opts);
-  output(root.get(), io.obj, block, p, start);
+  output(block, p, start);
   return 0;
 } catch (const std::exception& e) {
   fprintf(stderr, "ckv-calibrate: %s\n", e.what());

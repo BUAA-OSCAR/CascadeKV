@@ -145,7 +145,6 @@ std::unique_ptr<PoolDevice> open_pool_device(Profile& cfg, PoolMode mode) {
     cfg.action = Profile::Action::Create;
   cfg.create_blobstore = cfg.named_store() ? cfg.action == Profile::Action::Format
                                        : mode == PoolMode::Create;
-  cfg.calibration_file.clear();
   return std::make_unique<OfflinePool>(cfg, mode);
 }
 }  // namespace ckv

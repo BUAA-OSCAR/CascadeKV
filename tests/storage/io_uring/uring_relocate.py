@@ -16,7 +16,6 @@ def main():
     parser.add_argument("meta")
     parser.add_argument("worker")
     parser.add_argument("--destination", type=Path, help="Existing scratch parent, e.g. NFS")
-    parser.add_argument("--auto", action="store_true", help="Probe the destination using CUDA")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="ckv-src-") as local, \
             tempfile.TemporaryDirectory(prefix="ckv-dst-", dir=args.destination) as target:
@@ -34,8 +33,7 @@ def main():
         config = root / "io.json"
         options = dict(backend="io_uring", ranks=1, cores=[core], snapshot_core=snapshot,
                        read_priority=True, capacity=4, model_config=str(model),
-                       auto_calibrate=False, snapshot_interval_ms=100)
-        target_options = dict(options, auto_calibrate=args.auto)
+                       snapshot_interval_ms=100)
 
         def run(pool, settings, phase=None, *, reject=False, mismatch=False):
             sock = root / (uuid.uuid4().hex + ".sock")
@@ -89,29 +87,24 @@ def main():
         alias.rename(source / "layout")
         shutil.copytree(source, copy)
         source.rename(root / "offline")
-        run(copy, target_options, "recover")
-        records = {f.name: f.read_bytes() for f in copy.glob("calibration-*.json")}
-        if args.auto:
-            assert len(records) == 1
-            sizing = json.loads(next(iter(records.values())))["chunk_sizing"]
-            assert sizing["ssd_count"] == 1 and sizing["stripe_kib"] == 32
-            assert 32 <= sizing["dseq_kib"] <= sizing["dseq_max_kib"]
-        run(copy, target_options, "recover")
-        assert records == {f.name: f.read_bytes() for f in copy.glob("calibration-*.json")}
-        direct = dict(target_options, auto_calibrate=False)
-        run(other, direct, "write")
-        run(other, direct, "recover")
+        # Old pool-local records are never consulted or modified on reopen.
+        obsolete = copy / f"calibration-{core}-1-{48 << 20}-32.json"
+        obsolete.write_text("obsolete")
+        run(copy, options, "recover")
+        assert obsolete.read_text() == "obsolete"
+        run(other, options, "write")
+        run(other, options, "recover")
         returned = root / "returned"
         shutil.copytree(other, returned)
         run(returned, options, "recover")
         other_marker = (other / "layout").read_text()
         assert other_marker != marker
         (copy / "layout").write_text(other_marker)
-        run(copy, target_options, "recover", mismatch=True)
+        run(copy, options, "recover", mismatch=True)
         (copy / "layout").write_text(marker[:-1] + "!")
-        run(copy, target_options, reject=True)
+        run(copy, options, reject=True)
         (copy / "layout").write_text(marker)
-        run(copy, target_options, "recover")
+        run(copy, options, "recover")
         print("PASS relocation, UUID isolation, marker validation and restart")
 
 

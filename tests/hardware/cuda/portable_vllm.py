@@ -60,11 +60,12 @@ def run():
                       capacity=max(8, 2 * args.prefix_blocks), ranks=tp,
                       staging_gib=1,
                       cores=args.cores[:tp], snapshot_core=args.cores[-1],
-                      read_priority=True, auto_calibrate=False,
+                      read_priority=True,
                       snapshot_interval_ms=300)
             if i:
-                io["chunk_sizing"] = dict(ssd_gib_s=8, h2d_gib_s=16,
+                measurements = dict(ssd_gib_s=8, h2d_gib_s=16,
                     control_us=0.25, dseq_kib=128, ssd_count=2, stripe_kib=128)
+                (root / "calibration.json").write_text(json.dumps(measurements))
             profile.write_text(json.dumps(io))
             layout, _ = native.profile_info(str(profile))
             _, block_bytes, _, _, writers = native.profile_geometry(str(profile))

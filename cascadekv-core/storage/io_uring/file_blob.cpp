@@ -5,57 +5,12 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
-#include <sched.h>
 #include <filesystem>
 #include <cstdio>
-#include <chrono>
 #include <string_view>
 
 namespace ckv::file {
 namespace {
-// Run the installed sibling in a short-lived process. The metadata
-// server never acquires a CUDA context. No shell or PATH lookup.
-std::string probe(const Profile& cfg) {
-  const auto exe = std::filesystem::read_symlink("/proc/self/exe").parent_path()
-                   / "ckv-calibrate";
-  if (access(exe.c_str(), X_OK))
-    throw std::runtime_error("auto_calibrate requires ckv-calibrate beside ckv-meta");
-  Fd output(memfd_create("ckv-calibration", MFD_CLOEXEC), "calibration output");
-  cpu_set_t cpu;
-  CPU_ZERO(&cpu);
-  CPU_SET(cfg.cores.front(), &cpu);
-  auto pid = fork();
-  check(pid, "start ckv-calibrate");
-  if (!pid) {
-    if (sched_setaffinity(0, sizeof(cpu), &cpu) ||
-        dup2(output, STDOUT_FILENO) < 0)
-      _exit(126);
-    execl(exe.c_str(), "ckv-calibrate", cfg.calibration_input.c_str(),
-          static_cast<char*>(nullptr));
-    _exit(127);
-  }
-  int status;
-  check(TEMP_FAILURE_RETRY(waitpid(pid, &status, 0)), "wait for ckv-calibrate");
-  if (!WIFEXITED(status) || WEXITSTATUS(status))
-    throw std::runtime_error("automatic calibration failed, check the visible GPU, "
-                             "I/O CPU, scratch mount and ckv-calibrate diagnostics");
-  check(lseek(output, 0, SEEK_SET), "rewind calibration");
-  return validate_probe(cfg, output);
-}
-
-void publish_calibration(int root, const std::string& name, const std::string& record) {
-  auto temp = name + ".tmp";
-  const char* tmp = temp.c_str();
-  Fd fd(openat(root, tmp, O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY | O_CLOEXEC,
-               0600), "create calibration");
-  auto n = TEMP_FAILURE_RETRY(write(fd, record.data(), record.size()));
-  if (n != ssize_t(record.size())) throw std::runtime_error("short calibration write");
-  check(fdatasync(fd), "sync calibration");
-  check(renameat(root, tmp, root, name.c_str()), "publish calibration");
-  check(fsync(root), "sync calibration directory");
-}
-
 int directory(const std::string& path, bool create) {
   if (create && mkdir(path.c_str(), 0700) == 0) {
     auto parent = std::filesystem::path(path).parent_path();
@@ -98,7 +53,6 @@ Pool::Pool(Profile& cfg, const std::string& name, bool owner, PoolMode mode)
       access(root, cfg) {
   if (name.empty() || name.size() > 128 || name.find('/') != std::string::npos)
     throw std::invalid_argument("bad pool name");
-  std::string calibration;
   if (owner) {
     check(flock(root, LOCK_EX | LOCK_NB), "pool already open");
     fresh = std::filesystem::is_empty(cfg.storage_path);
@@ -107,21 +61,6 @@ Pool::Pool(Profile& cfg, const std::string& name, bool owner, PoolMode mode)
     if (!fresh && mode == PoolMode::Create)
       throw std::runtime_error("refusing to replace an existing pool");
     if (!fresh) access.read_layout(root, cfg, true);
-    // Pools cache separate calibrations for different sessions.
-    if (!cfg.calibration_input.empty()) {
-      std::fprintf(stderr,
-          "CascadeKV: no matching offline measurements. Starting automatic "
-          "calibration on CPU %d, visible GPU 0 (256 MiB temporary file).\n"
-          "CascadeKV: startup waits for calibration. To skip it next time, "
-          "prepare a profile offline with ckv-calibrate io.json > io.calibrated.json\n",
-          cfg.cores.front());
-      const auto start = std::chrono::steady_clock::now();
-      calibration = probe(cfg);
-      const auto elapsed = std::chrono::steady_clock::now() - start;
-      std::fprintf(stderr, "CascadeKV: automatic calibration completed in %.3f s, "
-                           "saving calibration for reuse.\n",
-                   std::chrono::duration<double>(elapsed).count());
-    }
   }
   if (fresh) access.create_layout(root, cfg);
   if (!owner) access.read_layout(root, cfg, true);
@@ -156,8 +95,6 @@ Pool::Pool(Profile& cfg, const std::string& name, bool owner, PoolMode mode)
     remaining -= blocks;
   }
   if (fresh) check(fsync(data), "sync blob directory");
-  if (!calibration.empty())
-    publish_calibration(root, calibration_name(cfg), calibration);
   // Offline tools retain the exclusive locks and do not need worker staging.
   if (mode != PoolMode::Live) return;
   // Probe DIO on hosts with older statx headers. Metadata and workers

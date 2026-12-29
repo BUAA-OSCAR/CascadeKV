@@ -10,7 +10,6 @@ struct Profile;
 struct Config;
 void load_devices(Profile&, Config);
 void load_store_size(Profile&, Config);
-void save_calibration(const Profile&);
 
 constexpr uint64_t stripe = 128 * 1024;
 constexpr uint64_t staging_page = 2ull << 20;
@@ -43,8 +42,6 @@ struct StorageOptions {
   bool named_store() const { return auto_store || store_gib != 0; }
   std::string pool_name;
   bool create_blobstore = false;    // Refuse an existing Blobstore signature.
-  std::string calibration_file;
-  ChunkSizingInputs sizing{};
 };
 inline uint64_t fence_count(uint64_t block) { return 1 + (block - 1) / stripe; }
 struct Address {

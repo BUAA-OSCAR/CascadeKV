@@ -68,7 +68,6 @@ def main():
         # Keep the trace fixture small even when the service template changes.
         cfg.pop("capacity_gib", None)
         cfg.update(capacity=132, staging_gib=1)
-        cfg["auto_calibrate"] = False
         cfg["storage_path"] = str(root / "pool")
         cfg["model_config"] = str(args.model.resolve() / "config.json")
         from cascadekv import _cascadekv as native
