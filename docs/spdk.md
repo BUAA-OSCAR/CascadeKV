@@ -95,6 +95,9 @@ before creating it.
 
 ### 3. Start the services for the first time
 
+Already have a [named store](pool.md#prepare-a-named-spdk-store)? Start
+`ckv-meta` with the model profile and no creation flag.
+
 **Terminal 1.** Create a new pool on the dedicated SSD. Leave `ckv-meta`
 running. Use `--create-blobstore` only once. For an existing pool, use
 the [restart command](#5-restart-and-check-the-cache-hit).
@@ -167,7 +170,12 @@ For faster startup, [calibrate offline](configuration.md#offline-calibration).
 
 ### Storage layout
 
-Use a dedicated NVMe range for each pool. The generated profile sets
+The quickstart uses one pool per dedicated NVMe range. To keep several
+models on the same devices, [prepare a named store](pool.md#prepare-a-named-spdk-store)
+and choose one pool at startup. Use the offline tools to create named
+pools. Never pass a creation flag to the service for a named store.
+
+The generated profile sets
 `model_config` so a new pool can [change TP](configuration.md#reuse-a-pool-across-tp-sizes).
 
 ### Staging memory

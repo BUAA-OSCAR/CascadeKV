@@ -9,7 +9,10 @@
 #include "claims.h"
 #include "ckv/snapshot.h"
 #include "blob.h"
+#ifdef CKV_POOL_OFFLINE
 #include "offline.h"
+#include "format_guard.h"
+#endif
 #include "../calibration.h"
 #include <sys/mman.h>
 #include <linux/mman.h>
@@ -29,7 +32,7 @@
 #include <thread>
 
 namespace ckv {
-void calibrate(Profile&, ckv_io_t*, BlobPool&, const BlobAddress*,
+void calibrate(Profile&, ckv_io_t*, BlobPool&, const SPDKStorageAddress*,
                const calibration::Plan&);
 }
 
@@ -92,7 +95,7 @@ struct Affinity {
 
 struct ckv_io final : ckv::BlobDisk {
   std::unique_ptr<ckv::BlobPool> blobs;
-  ckv::BlobAddress* addresses = nullptr;
+  ckv::SPDKStorageAddress* addresses = nullptr;
   static constexpr auto address_zone = "ckv-blob-map-v1";
   ckv::Profile cfg;
   int rank;
@@ -166,9 +169,9 @@ struct ckv_io final : ckv::BlobDisk {
     int i = self.index(id);
     if (i >= 0) self.drives[i].ctrl = ctrl;
   }
+  template <bool media_only = false>
   void init(const ckv::Profile& profile, int worker, const char* pool,
-            const ckv::calibration::Options* offline = nullptr,
-            bool media_only = false) {
+            const ckv::calibration::Options* offline = nullptr) {
     cfg = profile;
     const bool metadata = worker < 0;
     std::optional<ckv::calibration::Plan> plan;
@@ -254,8 +257,8 @@ struct ckv_io final : ckv::BlobDisk {
         throw std::runtime_error("cannot allocate NVMe queues");
     }
     // The offline tool supplies its own BlobDisk to isolate metadata writes.
-    if (media_only) return;
-    addresses = reinterpret_cast<ckv::BlobAddress*>(
+    if constexpr (media_only) return;
+    addresses = reinterpret_cast<ckv::SPDKStorageAddress*>(
         map_zone(address_zone, cfg.extent_count() * sizeof(*addresses) + sizeof(uint64_t)));
     if (spdk_process_is_primary()) {
       blobs = ckv::BlobPool::open(cfg, *this, addresses);
@@ -352,7 +355,7 @@ struct ckv_io final : ckv::BlobDisk {
              uint64_t pos, uint64_t bytes, uint64_t* id) {
     // The calibration primary addresses untagged physical blobs directly.
     const bool page = cfg.pages() && rank >= 0;
-    const auto writer = page ? uint32_t(block >> 32) : cfg.ranks;
+    const auto writer = page ? cfg.writer_tp(block) : cfg.ranks;
     if (page) {
       if (!ckv::Profile::page_tp(writer) || (write && writer != cfg.ranks))
         return -EINVAL;
@@ -509,18 +512,17 @@ class NvmeSnapshot final : public SnapshotDevice {
   NvmeSnapshot(Profile& cfg, const std::string& pool) {
     io.init(cfg, -1, pool.c_str());
     cfg.sizing = io.cfg.sizing;
+    snapshot_tag = io.blobs->snapshot_tag;
   }
   void prepare_splits(uint32_t count) override {
     if (count) io.init_shared(count);
     __atomic_store_n(io.split_count(), uint64_t(count), __ATOMIC_RELEASE);
   }
   uint64_t persistent_id(uint64_t ref) const override {
-    if (!ref || ref > io.cfg.extent_count())
-      throw std::runtime_error("invalid blob reference");
-    return io.addresses[ref - 1].id;
+    return SPDKStorageMap(io.cfg, io.addresses).persistent_id(ref);
   }
   uint64_t runtime_id(uint64_t id) const override {
-    return blob_ref(io.addresses, io.cfg.extent_count(), id);
+    return SPDKStorageMap(io.cfg, io.addresses).runtime_id(id);
   }
   void transfer(bool write, uint64_t offset, void* data,
                 size_t bytes) override {
@@ -528,12 +530,26 @@ class NvmeSnapshot final : public SnapshotDevice {
   }
 };
 }  // namespace
+#ifdef CKV_POOL_OFFLINE
 std::unique_ptr<OfflineMedia> open_media(const Profile& cfg) {
   struct NvmeMedia final : OfflineMedia {
     ckv_io io;
     explicit NvmeMedia(const Profile& cfg) {
       auto name = "shared-transfer-" + std::to_string(getpid());
-      io.init(cfg, -1, name.c_str(), nullptr, true);
+      io.init<true>(cfg, -1, name.c_str());
+    }
+    void check_prefix(void* page) override {
+      // This helper owns all qpairs exclusively. Only issue reads here.
+      for (size_t i = 0; i < io.drives.size(); ++i) {
+        auto& d = io.drives[i];
+        const auto start = d.start;
+        for (uint64_t pos = 0; pos < start; pos += 1ull << 20) {
+          d.start = pos;
+          transfer(false, i * stripe, page, 4096);
+          d.start = start;
+          check_prior_header(page, pos, start);
+        }
+      }
     }
     void transfer(bool write, uint64_t off, void* data, size_t n) override {
       if (io.failed) throw std::runtime_error("offline qpair failed");
@@ -554,6 +570,7 @@ std::unique_ptr<OfflineMedia> open_media(const Profile& cfg) {
   };
   return std::make_unique<NvmeMedia>(cfg);
 }
+#endif
 
 std::unique_ptr<SnapshotDevice> open_snapshot_device(Profile& cfg,
                                                      const std::string& pool) {

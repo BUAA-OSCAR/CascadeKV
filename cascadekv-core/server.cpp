@@ -81,7 +81,7 @@ class Directory {
       page_private = plan.private_bytes;
     }
     for (const auto& row : rows) {
-      if (cfg.pages() && !cfg.valid_writer(row.extent >> 32))
+      if (cfg.pages() && !cfg.valid_writer(cfg.writer_tp(row.extent)))
         throw std::runtime_error("stored TP does not match KV geometry");
       const auto id = cfg.physical(row.extent);
       if (!id || id > count || used[id - 1])

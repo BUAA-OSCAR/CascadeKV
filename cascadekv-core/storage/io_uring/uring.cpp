@@ -105,7 +105,7 @@ struct ckv_io {
     if (fatal) return fatal;
     if (free.empty()) return -EAGAIN;
     if (sequence == CKV_MLA_WAITER - 1) return -EOVERFLOW;
-    auto writer = cfg.pages() ? id >> 32 : cfg.ranks;
+    auto writer = cfg.pages() ? cfg.writer_tp(id) : cfg.ranks;
     if (cfg.pages() && (!ckv::Profile::page_tp(writer) || (write && writer != cfg.ranks)))
       return -EINVAL;
     const bool pooled =

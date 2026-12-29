@@ -40,11 +40,24 @@ struct FileMedia final : OfflineMedia {
     if (spdk_env_init(&opts)) throw std::runtime_error("SPDK test init failed");
     started = true;
   }
+  void check_prefix(void*) override {}
   void transfer(bool write, uint64_t off, void* p, size_t n) override {
     if (write && n > (4u << 20) && std::getenv("CKV_TEST_IO_ERROR"))
       throw std::runtime_error("injected transfer failure");
+    // Crash injection is only in the private-file test transport. Kill the
+    // process without closing the Blobstore, on either side of publication.
+    const char* stop = std::getenv("CKV_TEST_CRASH_DIRECTORY");
+    bool header = stop && write && n == 4096 && !std::memcmp(p, "CCKVDIR2", 8);
+    if (header && !std::strcmp(stop, "before")) {
+      std::fprintf(stderr, "crashed before directory commit\n");
+      _exit(82);
+    }
     auto done = write ? pwrite(fd, p, n, off) : pread(fd, p, n, off);
     if (done != ssize_t(n)) throw std::runtime_error("short test image transfer");
+    if (header && !std::strcmp(stop, "after")) {
+      std::fprintf(stderr, "crashed after directory commit\n");
+      _exit(83);
+    }
   }
   ~FileMedia() override {
     if (started) spdk_env_fini();

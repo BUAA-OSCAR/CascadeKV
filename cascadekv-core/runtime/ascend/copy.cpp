@@ -14,7 +14,7 @@ Block Mapping::prepare(void* host, const int64_t* slots, int tokens, int skip,
     runs[count++] = {slots[t], t, next};
     t = next;
   }
-  return {host, runs, count, tokens, 0, uint32_t(extent >> 32)};
+  return {host, runs, count, tokens, 0, ckv::KVLayout::writer_tp(extent)};
 }
 
 // Each Ascend plane owns its own [slot][head bytes] tensor. Intersect

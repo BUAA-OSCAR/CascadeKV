@@ -89,7 +89,8 @@ struct Worker::State {
     }
     ++it->second.users;
     if (shared_mla) return {uintptr_t(it->second.addr), CKV_SPLIT_REGION, 0};
-    auto range = ckv::page_range(bytes, g.ranks, g.rank, ref >> 32, 0, bytes);
+    auto range = ckv::page_range(bytes, g.ranks, g.rank,
+                                 ckv::KVLayout::writer_tp(ref), 0, bytes);
     return {uintptr_t(it->second.addr) + range.source, CKV_SPLIT_REGION, 0};
   }
   void return_split(uint64_t ref) {
@@ -602,7 +603,7 @@ struct Worker::State {
             uint64_t offset = slot * bytes;
             uint64_t span = bytes;
             if (kv.pages()) {
-              const auto writer = inputs[k].block_id >> 32;
+              const auto writer = kv.writer_tp(inputs[k].block_id);
               if (!kv.page_tp(writer) || writer >= kv.ranks)
                 throw std::runtime_error("invalid shared page writer");
               const auto range =
@@ -665,7 +666,8 @@ struct Worker::State {
         auto length = std::min(chunk, bytes - (k % pieces) * chunk);
         if (kv.pages() && kv.shared_read(inputs[k / pieces].block_id))
           length = ckv::page_range(bytes, g.ranks, g.rank,
-                                   inputs[k / pieces].block_id >> 32, 0, length)
+                                   kv.writer_tp(inputs[k / pieces].block_id),
+                                   0, length)
                        .length;
         if (bandwidth && inputs[k / pieces].block_id && !row.joined)
           samples.push_back({static_cast<int64_t>(length), row.start, row.burst,

@@ -45,6 +45,24 @@ void check_mapping(unsigned writer, unsigned reader, unsigned rank,
 }  // namespace
 
 int main() {
+  using Layout = ckv::KVLayout;
+  constexpr uint64_t last = (1ull << 56) - 1;
+  for (unsigned writer : {0, 1, 2, 4, 8}) {
+    for (uint64_t id : {uint64_t{1}, uint64_t{1} << 32, last}) {
+      auto ref = Layout::pack_extent(writer, id);
+      check(ref == ((uint64_t(writer) << 56) | id));
+      check(Layout::writer_tp(ref) == writer && Layout::extent_id(ref) == id);
+    }
+  }
+  auto invalid = [](uint64_t writer, uint64_t id) {
+    try {
+      Layout::pack_extent(writer, id);
+      return false;
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+  };
+  check(invalid(1, 0) && invalid(2, last + 1) && invalid(257, 1));
   for (unsigned writer : {1, 2, 4, 8})
     for (unsigned reader : {1, 2, 4, 8})
       for (unsigned rank = 0; rank < reader; ++rank) {

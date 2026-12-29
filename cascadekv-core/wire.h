@@ -19,7 +19,7 @@ enum Method : uint32_t {
   ReadDone,
   Flush,
 };
-constexpr char protocol[] = "extent-map-v4";
+constexpr char protocol[] = "extent-map-v5";
 constexpr size_t max_keys = 1024;
 constexpr size_t max_packet = 128 * 1024;
 inline sockaddr_un address(const std::string& path) {

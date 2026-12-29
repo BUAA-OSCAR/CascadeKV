@@ -34,7 +34,12 @@ uint32_t seal(Header h) {
   return checksum(&h, sizeof(h));
 }
 
-struct FileDevice final : PoolDevice {
+#ifdef CKV_POOL_OFFLINE
+using FileBase = PoolDevice;
+#else
+using FileBase = SnapshotDevice;
+#endif
+struct FileDevice final : FileBase {
   file::Pool pool;
   const Profile profile;
   const int core;
@@ -85,17 +90,11 @@ struct FileDevice final : PoolDevice {
       check(fsync(pool.root), "sync pool directory");
     }
   }
+#ifdef CKV_POOL_OFFLINE
   void block(bool write, uint64_t id, size_t pos, void* data, size_t n) override {
-    if (!id || id > count || pos >= stride || !n || n > stride - pos)
-      throw std::out_of_range("outside file extent");
-    auto a = file::locate(id, stride);
-    int fd = pool.files.at(a.file);
-    auto off = a.offset + pos;
-    auto done = write ? TEMP_FAILURE_RETRY(pwrite(fd, data, n, off))
-                      : TEMP_FAILURE_RETRY(pread(fd, data, n, off));
-    if (done < 0) check(-1, "offline direct I/O");
-    if (size_t(done) != n) throw std::runtime_error("short offline direct I/O");
+    pool.offline_io(profile, write, id, pos, data, n);
   }
+#endif
   void release_split(uint64_t ref) override {
     // No new lease can start until the metadata owner returns. Punching
     // also clears the ready words before the next acquire of this extent.
@@ -119,11 +118,17 @@ struct FileDevice final : PoolDevice {
 
   uint64_t persistent_id(uint64_t id) const override {
     if (!profile.physical(id) || profile.physical(id) > count ||
-        (profile.pages() && !Profile::page_tp(id >> 32)))
+        (profile.pages() && !Profile::page_tp(Profile::writer_tp(id))))
       throw std::runtime_error("invalid file extent or writer TP");
     return id;
   }
-  uint64_t runtime_id(uint64_t id) const override { return persistent_id(id); }
+  uint64_t runtime_id(uint64_t id) const override {
+    // Older page snapshots packed TP above a 32-bit ID. Their high byte
+    // is always zero, which is never a valid new page writer.
+    if (profile.pages() && !Profile::writer_tp(id) && Profile::page_tp(id >> 32))
+      id = Profile::pack_extent(id >> 32, uint32_t(id));
+    return persistent_id(id);
+  }
 
   // Map the two header pages and two logical banks to independent files.
   void transfer(bool write, uint64_t off, void* buf, size_t size) override {
@@ -179,6 +184,7 @@ Snapshot::Snapshot(SnapshotDevice& d, uint32_t n, std::string id)
     throw std::invalid_argument("invalid snapshot geometry");
 }
 
+#ifdef CKV_POOL_OFFLINE
 std::unique_ptr<PoolDevice> open_pool_device(Profile& cfg, PoolMode mode) {
   return std::make_unique<FileDevice>(cfg, "offline", mode);
 }
@@ -192,11 +198,14 @@ bool pristine(SnapshotDevice& device) {
   return !std::memcmp(&a, &virgin, sizeof(a)) && !std::memcmp(&b, &empty, sizeof(b));
 }
 
+#endif
+
 std::vector<IndexRow> Snapshot::load(std::string* inspect_prefix) {
   broken = true;
   generation = 0;
   std::vector<IndexRow> best;
   bool virgin = false;
+  unsigned valid_banks = 0;
   for (unsigned i = 0; i < 2; ++i) {
     Header h{};
     std::vector<char> payload;
@@ -236,17 +245,20 @@ std::vector<IndexRow> Snapshot::load(std::string* inspect_prefix) {
       taken[r.slot] = true;
       uint64_t id;
       std::memcpy(&id, src + sizeof(r), sizeof(id));
-      device.runtime_id(id);
+      id = device.runtime_id(id);
       if (!refs.emplace(static_cast<FileDevice&>(device).profile.physical(id))
                .second)
         throw std::runtime_error("duplicate extent");
       rows.push_back({r.slot, r.version, {r.key, r.length}, id});
     }
+    ++valid_banks;
     if (h.generation > generation) {
       generation = h.generation;
       best.swap(rows);
     }
   }
+  if (device.strict_check && valid_banks < 2 && !(generation == 1 && virgin))
+    throw std::runtime_error("degraded file snapshot banks");
   if (!generation && !virgin) throw std::runtime_error("no valid A/B snapshot");
   broken = false;
   std::sort(best.begin(), best.end(),

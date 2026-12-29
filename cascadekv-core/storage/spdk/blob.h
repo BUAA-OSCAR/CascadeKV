@@ -9,19 +9,43 @@
 struct spdk_thread;
 
 namespace ckv {
-// Fixed thick blobs. This table contains no process-local SPDK pointers.
-struct BlobAddress {
-  uint64_t id;
-  uint64_t logical;
+// One entry per KV block, indexed by extent ID - 1. Several entries
+// can refer to the same thick blob. No process-local SPDK pointers.
+struct SPDKStorageAddress {
+  uint64_t blob_id;  // Actual SPDK Blob ID, including its generation.
+  uint64_t logical;  // Block start in bytes on the logical device.
 };
 
-inline uint64_t blob_ref(const BlobAddress* map, size_t count, uint64_t id) {
-  auto end = map + count;
-  auto it = std::lower_bound(map, end, id,
-                             [](auto& a, uint64_t x) { return a.id < x; });
-  if (it == end || it->id != id) throw std::runtime_error("unknown KVCache blob");
-  return it - map + 1;
-}
+// CKV2 persists the one-based slot in descriptor order. Only CKV1 has
+// a sorted, one-blob-per-extent table and needs a reverse lookup.
+class SPDKStorageMap {
+  const SPDKStorageAddress* entries;
+  size_t count;
+  bool named;
+
+  uint64_t checked(uint64_t ref) const {
+    if (!ref || ref > count) throw std::runtime_error("invalid SPDK extent ID");
+    return ref;
+  }
+
+ public:
+  SPDKStorageMap(const Profile& cfg, const SPDKStorageAddress* map)
+      : entries(map), count(cfg.extent_count()), named(cfg.store_gib != 0) {}
+  uint64_t persistent_id(uint64_t ref) const {
+    checked(ref);
+    return named ? ref : entries[ref - 1].blob_id;
+  }
+  uint64_t runtime_id(uint64_t id) const {
+    if (named) return checked(id);
+    auto end = entries + count;
+    auto it = std::lower_bound(entries, end, id, [](auto& a, uint64_t x) {
+      return a.blob_id < x;
+    });
+    if (it == end || it->blob_id != id)
+      throw std::runtime_error("unknown KVCache blob");
+    return it - entries + 1;
+  }
+};
 
 // Check only the first 4 KiB of the configured range. SPDK validates the
 // type and CRC on load. A failed load must never fall back to creation.
@@ -50,9 +74,10 @@ struct BlobDisk {
 // The primary owns all Blobstore handles. Workers may use the immutable
 // cluster map until all I/O drains, before the primary unloads the store.
 struct BlobPool {
+  std::string snapshot_tag;  // Empty for CKV1, bound to store and pool UUIDs in CKV2.
   static uint64_t size(const Profile& cfg);
   static std::unique_ptr<BlobPool> open(const Profile&, BlobDisk&,
-                                        BlobAddress* map,
+                                        SPDKStorageAddress* map,
                                         spdk_thread* owner = nullptr);
   static void complete(void* token, int status);
   virtual void checkpoint(bool write, uint64_t offset, void* data,

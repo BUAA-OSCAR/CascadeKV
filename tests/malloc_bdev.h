@@ -23,7 +23,7 @@ class MallocBdev final : public ckv::BlobDisk {
   spdk_bdev* bdev = nullptr;
   spdk_bdev_desc* desc = nullptr;
   spdk_io_channel* channel = nullptr;
-  std::vector<ckv::BlobAddress> addresses;
+  std::vector<ckv::SPDKStorageAddress> addresses;
   std::unique_ptr<ckv::BlobPool> pool;
   bool env = false, threads = false, buffers = false, accel = false,
        devices = false;

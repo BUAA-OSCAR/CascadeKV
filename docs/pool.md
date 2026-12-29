@@ -1,102 +1,262 @@
-# Copy a KV cache between io_uring and SPDK
+# Manage KV cache pools offline
 
-Use `ckv-pool` to copy the last committed snapshot and its KV blocks
-between a file pool and an SPDK Blobstore. The source stays intact.
-The copy runs offline without loading model weights or running inference.
+Copy saved prefixes between io_uring files and SPDK blobs without running
+the model again. On SPDK, a **store** owns a range of one or more devices.
+A **pool** holds the cache for one model. Several pools can share a store,
+but only one service can use the device set at a time.
 
-## Before copying
+| Task | Start here |
+| --- | --- |
+| Keep several models on the same SPDK devices | [Prepare a named store](#prepare-a-named-spdk-store) |
+| Copy a pool to another backend | [Copy and verify](#copy-and-verify) |
+| Add missing prefixes to a populated pool | [Merge into an existing pool](#merge-into-an-existing-pool) |
+| Check a store or recover from an interruption | [Recovery and checks](#recovery-and-checks) |
 
-1. Wait for a completed snapshot. Stop vLLM workers and `ckv-meta` on
-   both sides. Keep them stopped until verification finishes.
-2. Prepare two **service profiles** (`io.json`), one for each backend.
-   Use the source pool's actual settings. On the destination, choose
-   the same model and KV layout, and provide enough capacity for all
-   committed blocks plus the eviction reserve. The TP counts may differ
-   for supported layouts. Keep the model configuration file accessible.
-3. Use separate storage for the source and destination. To repurpose the
-   same SSD, first make and verify a copy on another device. Keep that
-   copy until you have verified the final pool.
+Wait for the last checkpoint, then stop the workers and `ckv-meta` on both
+sides. Keep the source until verification passes and a request hits the
+destination cache. Skip formatting if the target store already exists.
 
-The tool uses the same dependencies and device permissions as the
-[io_uring](io_uring.md#1-build-and-install) and
-[SPDK](spdk.md#1-build-and-install) builds. In a shell with both sets of
-dependencies available, build both helpers from the same revision.
+## Build
 
-```bash
-cmake -S . -B build/uring -DCKV_STORAGE_BACKEND=io_uring
-cmake --build build/uring --target ckv-pool-io_uring -j4
-cmake -S . -B build/spdk -DCKV_STORAGE_BACKEND=spdk
-cmake --build build/spdk --target ckv-pool-spdk -j4
-pool=(build/uring/ckv-pool --peer-dir "$PWD/build/spdk")
-```
-
-Run the following commands from the repository root in the same Bash
-session. If both helpers are installed beside the launcher, use
-`pool=(ckv-pool)` instead.
-
-## From files to SPDK
-
-Set the two paths to your service profiles. Preview the committed block
-count and data size before touching the destination.
+Run these Bash commands from the repository root with the prerequisites
+for [SPDK](spdk.md) and [io_uring](io_uring.md). For cross-backend copies,
+build both helpers from the same revision. For SPDK maintenance alone,
+only the SPDK build is needed. The tools are off by default.
 
 ```bash
-files=/path/to/files/io.json
-raw=/path/to/spdk/io.json
-"${pool[@]}" info --config "$files"
-"${pool[@]}" copy --src "$files" --dst "$raw" --dry-run
+cmake -S . -B build/spdk -DCKV_STORAGE_BACKEND=spdk -DCKV_BUILD_POOL_TOOLS=ON
+cmake --build build/spdk --target ckv-pool-spdk ckv-meta -j4
+cmake -S . -B build/uring -DCKV_STORAGE_BACKEND=io_uring -DCKV_BUILD_POOL_TOOLS=ON
+cmake --build build/uring --target ckv-pool-io_uring ckv-meta -j4
+pool=(build/spdk/ckv-pool --peer-dir "$PWD/build/uring")
 ```
 
-The preview checks the source index, layout and configured capacity.
-It does not open the target or check physical space, permissions or
-whether the target is empty.
+The Bash array `pool` lets the same command find both helpers. For
+SPDK-only work, use `pool=(build/spdk/ckv-pool)`. Keep the same shell
+for the examples below.
+
+## Prepare a named SPDK store
+
+For a new store, use a dedicated range on one SSD or a striped set. An example
+`store.json` for the offline tools is shown below. Substitute your device
+addresses, interval, CPU and SPDK shared memory group.
+
+```json
+{
+  "backend": "spdk",
+  "devices": ["0000:aa:00.0"],
+  "offset_mib": 1024,
+  "store_gib": 256,
+  "snapshot_core": 8,
+  "shm_id": 501,
+  "read_priority": false,
+  "allow_raw_nvme": true
+}
+```
+
+`store_gib` is the total size of the striped store, including metadata and
+unused space. `offset_mib` is the start on **each** member. Keep the device
+order, addresses, start and total size fixed. For two drives, 256 GiB uses
+128 GiB per drive starting at the chosen offset.
 
 > [!WARNING]
-> Only initialize a dedicated, disposable NVMe range. Check every PCI
-> address and offset in the SPDK profile. Creation can destroy data,
-> including a filesystem. Skip creation if you already have an unused
-> Blobstore prepared by this tool. Never run creation on the source.
+> Formatting can destroy data. Verify the full range on every device.
+> Use only a dedicated, unused range. The tool reads the entire proposed
+> range and refuses nonzero data. It also checks for partition signatures
+> and earlier MiB-aligned SPDK headers. An earlier header uses the full
+> store size as a conservative bound and may exclude extra space on a stripe.
+
+If you already have a named store, run
+`build/spdk/ckv-pool list --config store.json` and skip both `ckv-mkfs`
+commands below.
+
+For a new store, run a read-only preflight first. For striped stores, a secondary member may
+have no header. Pass every known overlapping-device store profile with
+`--protect existing.json` on **both** commands. This checks half-open ranges
+on each shared member. A clean scan cannot prove that a zero-filled area
+is unallocated. Creation repeats the scan while holding the device locks.
 
 ```bash
-"${pool[@]}" create --config "$raw" --create-blobstore
+build/spdk/ckv-mkfs --config store.json --dry-run
 ```
 
-Copy and verify using separate invocations so verification reopens both pools.
+Run once on the new range, then list the empty store.
 
 ```bash
-"${pool[@]}" copy --src "$files" --dst "$raw"
-"${pool[@]}" verify --src "$files" --dst "$raw"
+build/spdk/ckv-mkfs --config store.json --create-blobstore
+"${pool[@]}" list --config store.json
 ```
 
-## From SPDK to files
+### Create a pool for each model
 
-Use a new profile whose `storage_path` points to an empty directory on
-a filesystem that supports direct I/O. The copy can create the file pool
-itself. Do not point it at the original file pool.
+Start with a normal SPDK service profile for each model. Use the same
+store settings as above. Add a unique `pool_name` and set `capacity_gib`
+for that pool's KV data (or `capacity` in blocks). Keep `model_config`,
+`cores`, `ranks` and the other service settings in the model profile.
+For example, use `pool_name` values `qwen-longqa` and `deepseek-longqa`
+with 100 GiB each in this 256 GiB store.
 
 ```bash
-raw=/path/to/spdk/io.json
-restored=/path/to/restored/io.json
-"${pool[@]}" info --config "$raw"
-"${pool[@]}" copy --src "$raw" --dst "$restored" --dry-run
-"${pool[@]}" copy --src "$raw" --dst "$restored"
-"${pool[@]}" verify --src "$raw" --dst "$restored"
+"${pool[@]}" create --config qwen-spdk.json
+"${pool[@]}" create --config deepseek-spdk.json
+"${pool[@]}" list --config store.json
+build/spdk/ckv-fsck --config qwen-spdk.json
 ```
 
-## What to expect
+Creation preallocates one metadata blob and enough 1 GiB data blobs to
+hold complete KV blocks. Allow extra space for the directory, Blobstore
+metadata and the unused tail of each blob. A pool cannot grow in place.
+Normal startup opens the named pool with the same profile used for creation.
 
-- The tool preserves cache keys, versions, model fingerprint and the
-  writer TP of each paged block. It maps blocks to new file offsets or
-  blob IDs and writes native destination snapshots. Uncommitted updates
-  and unused slots stay behind.
-- Copy reads back and compares every written byte before publishing the
-  destination index. Verification compares both indexes and their KV
-  data. It checks equality, not the correctness of the original KV data.
-- If a transfer stops, run `verify` first. If the import marker remains
-  and no snapshot was published, rerun the same `copy` from the beginning.
-  The tool refuses to merge into an initialized cache or replace a valid
-  snapshot. Keep the source if a check fails.
-- Use the destination's own CPU placement and staging budget.
-  [Recalibrate](configuration.md#offline-calibration) for its storage.
-  Start `ckv-meta` normally without creation flags, then start vLLM with
-  the same model weights, cache namespace and hashing settings. Repeat
-  a cached prompt to confirm a hit before retiring the source.
+```bash
+build/spdk/ckv-meta qwen-spdk.json /absolute/path/to/metadata.sock
+```
+
+Do not pass creation flags to the service or calibrator for a named store.
+Stop the service and all workers before switching to another pool.
+The pool name selects storage. The model fingerprint and cache namespace
+still determine whether prefixes can be reused.
+
+## Copy and verify
+
+Use model service profiles for both endpoints. Keep the same model, KV
+layout and data type. Point `dst` at a newly created, unused pool. If it
+already contains data, [merge](#merge-into-an-existing-pool) instead.
+Use the target machine's staging and I/O settings for inference. The source chunk size
+does not need to match.
+
+### Import files into SPDK
+
+The example assumes you created `qwen-spdk.json` and its named pool above.
+Check the number of missing blocks and available capacity in the dry run
+before copying.
+
+```bash
+src=qwen-files.json
+dst=qwen-spdk.json
+"${pool[@]}" info --config "$src"
+"${pool[@]}" copy --src "$src" --dst "$dst" --dry-run
+"${pool[@]}" copy --src "$src" --dst "$dst"
+"${pool[@]}" verify --src "$src" --dst "$dst"
+```
+
+### Export SPDK to files
+
+Set `storage_path` in `qwen-export.json` to a new, empty directory on
+the target filesystem. Use the same model settings as the SPDK source.
+
+```bash
+"${pool[@]}" create --config qwen-export.json
+"${pool[@]}" copy --src qwen-spdk.json --dst qwen-export.json --dry-run
+"${pool[@]}" copy --src qwen-spdk.json --dst qwen-export.json
+"${pool[@]}" verify --src qwen-spdk.json --dst qwen-export.json
+```
+
+After `verify` reports the expected matched block count, recalibrate for
+the target if the hardware changed. Start `ckv-meta` and vLLM with the
+destination profile, the original model weights, cache namespace and hash
+settings. Replay a known prompt and check the cached token count.
+
+### Merge into an existing pool
+
+Set `src` and `dst` to the source and destination model profiles.
+For an existing destination use `--merge`. The tool checks the model
+fingerprint, compares repeated keys, and refuses conflicts and insufficient
+capacity before it writes any new blocks. It preserves the target's keys,
+assigns local versions to new entries and never evicts data. The dry run
+also reads duplicate blocks to compare their contents. Repeating an
+identical merge adds no data.
+
+```bash
+"${pool[@]}" copy --src "$src" --dst "$dst" --merge --dry-run
+"${pool[@]}" copy --src "$src" --dst "$dst" --merge
+"${pool[@]}" verify --src "$src" --dst "$dst" --subset
+```
+
+### What gets copied
+
+`ckv-pool` selects a helper for each backend. They exchange keys and
+writer layout over a local socket and stream committed blocks through
+an 8 MiB shared buffer. The target allocates its own storage locations.
+No model weights, calibration results or staging buffers are copied.
+
+Full verification checks equal keys, versions, writer TP and data. Subset
+verification allows extra destination keys and local versions. It compares
+paged data in the source writer's order if the writer TP differs. This
+case uses up to two extra host buffers of one KV block each. The original
+writer TP travels with new blocks. MLA stores one copy.
+
+A file and a blob may contain different numbers of blocks. For example,
+a DeepSeek-V2-Lite block occupies 7,962,624 bytes. File 0 holds blocks
+1–135. The first SPDK data blob holds blocks 1–134, so block 135 starts
+at offset zero in the next blob. The tool looks up each endpoint's extent
+independently, copies the block in windows and compares every byte on
+readback before publishing the target index. The inference chunk size
+can differ between pools.
+
+Named SPDK pools save the one-based extent ID in each snapshot entry.
+At startup, CascadeKV walks the data blobs in descriptor order to map each
+extent to its Blob ID and byte offset. Only entries in the committed
+snapshot are cache hits. Unused space in a partially filled blob stays free.
+
+Restart the metadata service and all workers together when upgrading from
+the 32-bit writer tag. The new in-memory reference uses 8 bits for writer
+TP and 56 bits for the extent ID. The new reader accepts older file
+snapshots. Use the new binaries after writing a new file snapshot.
+
+File-to-file copies need disjoint directories. SPDK-to-SPDK copies need
+disjoint devices, different `shm_id` values and different snapshot cores.
+Use an intermediate file pool to move between pools on the same devices.
+
+## Recovery and checks
+
+Use the store profile to check the whole directory and a model profile
+to check that pool's snapshot. Both commands below are read-only.
+
+```bash
+build/spdk/ckv-fsck --config store.json
+build/spdk/ckv-fsck --config qwen-spdk.json
+```
+
+- The store check validates both directory copies, pool descriptors and
+  blob ownership, and reports orphan blobs. Run the model check for each
+  pool to validate its snapshot as well. Use `verify` with the source
+  to compare the KV data byte for byte.
+- The super blob contains two checksummed directory copies. Creation
+  publishes an entry after initializing the pool. Deletion retires both
+  references before freeing any blob. A crash can leave orphan blobs.
+  The checker reports them and never reclaims them automatically.
+- After an interrupted copy, run `verify` first. A fresh import with a
+  pending marker and no snapshot can restart from the beginning. Retry
+  interrupted merges with `--merge`. Keep the source on any failure.
+- To permanently remove a named pool, stop all users, check the store and
+  explicitly confirm the name, for example
+  `ckv-pool delete --config qwen-spdk.json --confirm-name qwen-longqa`.
+- A profile without `store_gib` or `pool_name` opens the original
+  single-pool SPDK layout. Export and verify it on separate storage before
+  provisioning a new named store. There is no in-place conversion.
+
+### Repair a named SPDK store
+
+Stop all workers and the service. Run `ckv-fsck --config store.json` and
+inspect the pool list. Confirm the store UUID from your records. If one
+directory copy is damaged or stale, rebuild it from the newest valid copy.
+
+```bash
+build/spdk/ckv-fsck --config store.json --repair --confirm-store "$STORE_UUID"
+build/spdk/ckv-pool list --config store.json
+```
+
+Repair keeps all blobs. It refuses two unreadable copies, conflicting
+identities or invalid references. It does not reconstruct KV contents or
+a lost snapshot. Check the expected pool list and verify any backups
+before freeing space. A missing pool may still have recoverable blobs.
+
+Reclamation permanently deletes all unreachable blobs. It requires two
+healthy directory copies, the store UUID and the exact positive count from
+the latest check. Skip this step if the count is zero.
+
+```bash
+build/spdk/ckv-fsck --config store.json --reclaim-orphans "$COUNT" --confirm-store "$STORE_UUID"
+build/spdk/ckv-fsck --config store.json
+```

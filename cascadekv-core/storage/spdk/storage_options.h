@@ -7,6 +7,8 @@
 
 namespace ckv {
 struct Profile;
+struct Config;
+void load_devices(Profile&, Config);
 void save_calibration(const Profile&);
 
 constexpr uint64_t stripe = 128 * 1024;
@@ -18,6 +20,14 @@ struct StorageOptions {
   std::vector<std::string> devices;
   uint32_t shm_id = 0;
   uint64_t offset_bytes = 0;
+  // Nonzero for the named-pool format. Only the offline tool changes the catalog.
+  enum class Action { Open, Format, List, Create, Delete, Check,
+                      Probe, Audit, Repair, Reclaim };
+  std::string confirm_store;
+  uint64_t confirm_orphans = 0;
+  Action action = Action::Open;
+  uint64_t store_gib = 0;
+  std::string pool_name;
   bool create_blobstore = false;    // Refuse an existing Blobstore signature.
   std::string calibration_file;
   ChunkSizingInputs sizing{};

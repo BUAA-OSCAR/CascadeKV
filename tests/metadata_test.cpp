@@ -133,7 +133,7 @@ void exercise(const char* exe, const std::string& path, bool replicated,
   auto key = std::string("x\0x", 3);
   auto op = write(key).at(0);
   auto a0 = w0.extent(op.slot, op.version), a1 = w1.extent(op.slot, op.version);
-  REQUIRE(a0 && a0 == a1 && (a0 >> 32) == (replicated ? 0u : 2u));
+  REQUIRE(a0 && a0 == a1 && KVLayout::writer_tp(a0) == (replicated ? 0u : 2u));
   REQUIRE(r0.extent(op.slot, op.version) == a0 &&
           r1.extent(op.slot, op.version) == a1);
   Ticket t{op.version, 0, op.slot};
@@ -317,7 +317,8 @@ void portable(const char* exe, const std::string& path, bool mla) {
         auto t = hits[i];
         REQUIRE(bool(t.flight) == (mla ? tp > 1 : writers[i] < tp));
         for (auto& rank : ranks)
-          REQUIRE((rank->extent(t.slot,t.generation) >> 32) == (mla ? 0 : writers[i]));
+          REQUIRE(KVLayout::writer_tp(rank->extent(t.slot, t.generation)) ==
+                  (mla ? 0 : writers[i]));
       }
       scheduler.cancel(hits);
     }

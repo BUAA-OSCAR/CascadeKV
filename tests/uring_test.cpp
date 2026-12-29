@@ -243,7 +243,7 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
     REQUIRE(session.shards() == tp);
     REQUIRE(session.disk_bytes() == 48 * MiB);
     REQUIRE(session.physical(session.tagged(5)) == 5);
-    REQUIRE(session.tagged(5) >> 32 == tp);
+    REQUIRE(session.writer_tp(session.tagged(5)) == tp);
     REQUIRE(Profile::page_tp(tp));
   }
   {
@@ -255,6 +255,11 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
     auto page_device = open_snapshot_device(pages, name + "-pages");
     const auto page_key = pages.storage_identity();
     Snapshot s(*page_device, 2, page_key);
+    for (uint64_t tp : {1, 2, 4, 8}) {
+      auto ref = Profile::pack_extent(tp, 2);
+      REQUIRE(page_device->runtime_id((tp << 32) | 2) == ref);  // Old file.
+      REQUIRE(page_device->runtime_id(page_device->persistent_id(ref)) == ref);
+    }
     auto invalid = [&](const std::vector<IndexRow>& rows) {
       try {
         s.save(rows);
@@ -263,10 +268,10 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
       }
       return false;
     };
-    REQUIRE(invalid({{0, 1, "bad-tp", (3ull << 32) | 1}}));
+    REQUIRE(invalid({{0, 1, "bad-tp", (3ull << 56) | 1}}));
     REQUIRE(invalid({{0, 1, "no-tp", 1}}));
     REQUIRE(invalid(
-        {{0, 1, "a", (1ull << 32) | 1}, {1, 2, "alias", (8ull << 32) | 1}}));
+        {{0, 1, "a", (1ull << 56) | 1}, {1, 2, "alias", (8ull << 56) | 1}}));
   }
   REQUIRE(!Profile::page_tp(0) && !Profile::page_tp(3) && !Profile::page_tp(16));
   {

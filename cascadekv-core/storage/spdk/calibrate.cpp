@@ -11,7 +11,7 @@ using namespace calibration;
 
 // Only the primary calls this function, before it publishes the worker socket.
 void calibrate(Profile& p, ckv_io_t* io, BlobPool& blobs,
-               const BlobAddress* map, const Plan& plan) {
+               const SPDKStorageAddress* map, const Plan& plan) {
   auto max_blocks = std::min(p.extent_count(),
       std::max<uint64_t>(1, pool / p.block_bytes));
   auto ids = spdk_snapshot::probe_ids(p.capacity, max_blocks,
@@ -19,14 +19,8 @@ void calibrate(Profile& p, ckv_io_t* io, BlobPool& blobs,
                                         blobs.checkpoint(false, off, dst, n);
                                       });
   std::vector<uint64_t> blocks;
-  for (auto id : ids) {
-    auto end = map + p.extent_count();
-    auto it = std::lower_bound(map, end, id,
-        [](const BlobAddress& a, uint64_t b) { return a.id < b; });
-    if (it == end || it->id != id)
-      throw std::runtime_error("unknown calibration blob");
-    blocks.push_back(it - map + 1);
-  }
+  const SPDKStorageMap mapping(p, map);
+  for (auto id : ids) blocks.push_back(mapping.runtime_id(id));
   std::pair<double, double> h2d;
   {
     CudaProbe gpu;

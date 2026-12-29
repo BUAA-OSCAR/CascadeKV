@@ -2,6 +2,7 @@
 #include "model_fixture.h"
 #include "ckv/snapshot.h"
 #include "snapshot_format.h"
+#include "blob.h"
 #include "claims.h"
 
 #include <cstring>
@@ -123,6 +124,32 @@ int main() {
                                       target.transfer(false, off, dst, n);
                                     });
   };
+  // CKV2: two blocks share a real Blob ID. The descriptor may even list
+  // blobs in descending ID order. Neither affects the committed IDs.
+  {
+    Profile p{};
+    p.store_gib = 12;
+    p.capacity = 3;
+    SPDKStorageAddress entries[] = {{99, 4096}, {99, 8192}, {42, 12288}};
+    struct NamedDisk : Disk {
+      SPDKStorageMap map;
+      NamedDisk(const Profile& p, const SPDKStorageAddress* addr) : map(p, addr) {
+        page_tags = true;
+      }
+      uint64_t persistent_id(uint64_t ref) const override { return map.persistent_id(ref); }
+      uint64_t runtime_id(uint64_t id) const override { return map.runtime_id(id); }
+    } named(p, entries);
+    Snapshot snapshot(named, capacity, "named");
+    const auto a = KVLayout::pack_extent(2, 2);
+    const auto b = KVLayout::pack_extent(8, 1);
+    snapshot.save({{5, 1, "a", a}, {9, 2, "b", b}});
+    check(probe(named) == std::vector<uint64_t>({2, 1}));
+    auto restored = Snapshot(named, capacity, "named").load();
+    check(restored.size() == 2 && restored[0].extent == a && restored[1].extent == b);
+    reject([&] { named.runtime_id(0); });
+    reject([&] { named.runtime_id(99); });
+    reject([&] { named.persistent_id(4); });
+  }
   check(probe(disk).empty());
   Snapshot db(disk, capacity, "model");
   check(db.load().empty());
