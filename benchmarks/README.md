@@ -22,9 +22,11 @@ NVMe. Both baselines use a mounted SSD.
 | `mooncake` | Mooncake Store with SSD offload through LMCacheConnectorV1 | Per rank, 10 GiB for LMCache, 38 GiB for the store and 1 GiB each for client and offload buffers |
 
 The templates target 1 TiB of KV storage per system. Host budgets differ
-by system. Model weights stay on the GPU. For these comparisons the runner
-uses synchronous KV loading and disables asynchronous vLLM scheduling.
-Persistent CascadeKV examples keep asynchronous restores enabled.
+by system. Model weights stay on the GPU. CascadeKV restores KV data
+asynchronously on both backends. LMCache Disk and Mooncake SSD keep
+synchronous loading. All three disable asynchronous vLLM scheduling.
+The io_uring templates use `read_qd=32`. SPDK benchmarks use `read_qd=4`
+per rank, including when the input template specifies another depth.
 
 ## Choose a workload
 
@@ -144,23 +146,45 @@ CUDA_VISIBLE_DEVICES=0 numactl --physcpubind=48 --membind=1 \
 
 ### SPDK
 
-Use the [SPDK installation](../docs/spdk.md#1-build-and-install) with
-`ckv-meta` on `PATH` or `CKV_PREFIX` pointing to the matching installation.
-Add `--spdk-profile` to a CascadeKV command for either workload.
+Use an [already formatted named store](../docs/pool.md#prepare-a-named-spdk-store).
+Install [SPDK tools](../docs/spdk.md#1-build-and-install) with `ckv-meta` and
+`ckv-pool` in the same directory on `PATH`, or set `CKV_PREFIX` to their
+installation prefix. Stop other users of these devices first.
 
 ```bash
 cp benchmarks/spdk.json "$work/devices.json"
-bash "$ex/run-vllm.sh" --config "$work/input.json" --spdk-profile "$work/devices.json" --dry-run
+raw=(--config "$work/input.json" --spdk-profile "$work/devices.json")
+bash "$ex/run-vllm.sh" "${raw[@]}" --dry-run
 ```
 
-> [!WARNING]
-> Blobstore creation can destroy data. Use dedicated, unmounted test
-> devices bound to SPDK. Verify PCI addresses, offset and capacity before
-> setting `allow_raw_nvme` to `true`. Repeat the preview after editing.
+Edit the device file to match the store's PCI addresses in order, offset
+and shared memory ID. Omit `store_gib` to use the recorded size, or supply
+the exact total. Set `allow_raw_nvme` to `true` only after checking the
+dedicated devices. Repeat the preview. It prints settings without opening
+devices or checking free space. The runner never formats a store.
 
-For the first run on a disposable range only, add `--create-blobstore`.
-Later runs reopen the pool. SPDK retains data, so record whether a run
-started warm. Use a separate pool per model. SPDK calibrates separately.
+By default the pool name is `benchmark-<weights-directory-name>-<workload>`.
+For example, Qwen2.5-14B uses `benchmark-Qwen2.5-14B-vllm_benchmark` for the
+offline run and `benchmark-Qwen2.5-14B-sharegpt` for ShareGPT. To override
+it, set `pool_name` in the device file. Use a separate pool per model and
+workload because their cache namespaces differ. Allow space for the KV
+budget, blob tails and metadata for each pool.
+
+For a **new** pool only, add `--create-pool`. This runs `ckv-pool create`
+before starting the service and fails if the name already exists.
+
+```bash
+bash "$ex/run-vllm.sh" "${raw[@]}" --create-pool --output "$work/spdk-first"
+```
+
+To reopen the same named pool, omit the flag. Record whether the run
+started warm. The old benchmark option `--create-blobstore` is no longer
+accepted. For an old single-pool layout, follow the
+[migration guide](../docs/pool.md#copy-and-verify).
+
+```bash
+bash "$ex/run-vllm.sh" "${raw[@]}" --output "$work/spdk-repeat"
+```
 
 ## Read the results
 
@@ -180,9 +204,11 @@ Older runs without `timing.json` have blank duration columns in the CSV.
 `summary.json` also contains mean engine timings and an input hash.
 `requests.json` contains per-request measurements. `bandwidth.json`
 reports active transfer rates by phase. The CSV report checks the
-model path, engine settings, GPU and CPU placement, synchronous loading
-and exact prompt hashes before combining results. Check the initial
-cache state and memory budgets separately. With one CascadeKV run,
+model path, engine settings, GPU and CPU placement, loading mode
+and exact prompt hashes before combining results. It labels each row
+with `async_restore` and reports `read_qd` and `pool_name` when recorded.
+Compare older synchronous CascadeKV runs separately from asynchronous ones.
+Check the initial cache state and memory budgets separately. With one CascadeKV run,
 `cascadekv_gain_pct` on each baseline row is the reduction in mean
 prefill latency for that phase, `100 × (1 − CascadeKV / baseline)`.
 A positive value means CascadeKV is faster.

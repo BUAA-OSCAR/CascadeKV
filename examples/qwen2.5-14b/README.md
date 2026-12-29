@@ -32,7 +32,9 @@ bash "$ex/run-vllm.sh" --config "$work/input.json" --workload sharegpt --dry-run
 
 CascadeKV uses [io_uring](../../benchmarks/README.md#io_uring) by default.
 Set `scratch_mount` to a dedicated, mounted SSD. For [SPDK](../../benchmarks/README.md#spdk),
-add `--spdk-profile` with a verified device profile. For a baseline,
+add `--spdk-profile` with verified device settings for a named store.
+Use `--create-pool` only for a new named pool. CascadeKV restores
+asynchronously with QD 4 on SPDK and QD 32 on the file template. For a baseline,
 add `--system lmcache` or `--system mooncake` and use a mounted SSD.
 
 ## 3. Run and compare
@@ -61,7 +63,7 @@ It defaults to one GPU. For TP=2, pass `--tp 2`, select two GPUs and
 set `--tensor-parallel-size 2` when starting vLLM.
 
 1. Send the 513-token request and wait for `CascadeKV snapshot blocks=2`.
-2. Stop vLLM, then `ckv-meta`. Restart both with the same profiles,
-   omitting the creation flag on SPDK.
+2. Stop vLLM, then `ckv-meta`. Restart both with the same profiles.
+   On SPDK, reopen the named pool without rerunning the creation steps.
 3. Check for `CascadeKV recovered 2 committed blocks`. Repeat the request
    and verify that `vllm:external_prefix_cache_hits_total` increases.

@@ -72,13 +72,19 @@ parent. Use `--pool-dir` to override a relocated profile's `storage_path`.
 ### SPDK
 
 Use an [already formatted named store](../../docs/pool.md#prepare-a-named-spdk-store).
-Pass a complete TP=1 **pool** profile, including capacity, PCI addresses,
-store size, offset, CPU placement and shared memory ID. `--pool-name` overrides
-the profile's name. The runner never formats the store. Both `fill` and
-`full` refuse to replace an existing pool. For an imported pool, **run
-only the query command** with its original geometry.
+Pass a TP=1 **pool** profile with capacity, PCI addresses, offset, CPU
+placement, read priority and shared memory ID. Omit `store_gib` to use
+the recorded size. If specified, it must match. `--pool-name` overrides
+the profile's name. For all three phases the runner sets SPDK `read_qd`
+to **4** in the effective profile, leaving the input file unchanged.
+The runner never formats the store. Both `fill` and `full` refuse to
+replace an existing pool. For a pool imported from a matching LongQA run,
+use only `query` with its original geometry and cache identity.
 
 ```bash
+qa=benchmarks/long_doc_qa
+common=(--system cascadekv --model qwen --model-dir /models/Qwen2.5-14B
+        --cgroup /sys/fs/cgroup/memory/longqa --gpu 0 --numa-node 1)
 raw=(--ckv-prefix /opt/ckv-spdk --io-config /etc/ckv/qwen-spdk.json
      --pool-name qwen-longqa)
 python3 "$qa/run.py" "${common[@]}" "${raw[@]}" --phase fill --output /tmp/raw-fill
@@ -99,7 +105,7 @@ experiment used OpenAI Python 2.8.0 and pandas 3.1.2.
 
 | `--system` | Server environment | Storage and host pool |
 | --- | --- | --- |
-| `cascadekv` | vLLM 0.18.0 and a matching CascadeKV build under `CKV_PREFIX` | The default file profile uses a 512 GiB pool, QD 32, 20 GiB staging and asynchronous restore. Custom profiles supply their own settings. DeepSeek defaults to high-priority CUDA scatter. The report records the restore mode used by the worker. |
+| `cascadekv` | vLLM 0.18.0 and a matching CascadeKV build under `CKV_PREFIX` | Asynchronous restore. The default file profile uses 512 GiB, QD 32 and 20 GiB staging. SPDK uses a named pool and QD 4. DeepSeek defaults to high-priority CUDA scatter. The report records the restore mode used by the worker. |
 | `lmcache` | vLLM 0.18.0 with LMCache 0.4.3 | LocalDisk, direct I/O requested, 48 GiB CPU pool |
 | `fast_file` | SGLang with HiCache FastFile (tested with 1.0.1) | 32 read workers, write_through, wait_complete, 39 GiB host pool. The wrapper preserves the fractional decimal GB setting and allows for the allocator's 10 GiB reserve. |
 

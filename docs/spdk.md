@@ -203,7 +203,10 @@ between workers. Allow extra huge pages for SPDK itself.
 
 Run [vLLM or ShareGPT](../benchmarks/README.md#spdk) for Qwen2.5-14B or
 DeepSeek-V2-Lite. The same runner supports LMCache Disk and Mooncake SSD.
-SPDK keeps the benchmark pool after the run. Use dedicated test devices.
+CascadeKV uses asynchronous restores and a read queue depth of 4 per
+rank. The benchmark opens or explicitly creates a named pool in an
+already formatted store and keeps the pool after the run. Give each
+model and workload its own pool.
 
 ## Verify
 

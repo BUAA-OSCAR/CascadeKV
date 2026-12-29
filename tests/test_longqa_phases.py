@@ -68,6 +68,7 @@ class PoolSelection(unittest.TestCase):
                 self.assertEqual(raw["devices"], [])
                 io = raw["service"]["files"]["io.json"]
                 self.assertEqual({k: io[k] for k in profile}, profile)
+                self.assertEqual(io["read_qd"], 4)
                 self.assertNotIn("storage_path", io)
                 self.assertNotIn("capacity_gib", io)
                 self.assertNotIn("--create-blobstore", raw["service"]["meta"])
@@ -79,9 +80,12 @@ class PoolSelection(unittest.TestCase):
                 self.assertEqual(raw["client"], files["client"])
                 self.assertFalse((root / "pool").exists())
             del profile["store_gib"]
+            profile["read_qd"] = 32
             config.write_text(json.dumps(profile))
             preview = self.preview("--phase", "query", "--io-config", config)
             self.assertNotIn("store_gib", preview["service"]["files"]["io.json"])
+            self.assertEqual(preview["service"]["files"]["io.json"]["read_qd"], 4)
+            self.assertEqual(json.loads(config.read_text())["read_qd"], 32)
             self.preview(
                 "--phase",
                 "query",
@@ -244,6 +248,10 @@ class PhaseReplay(unittest.TestCase):
                                 struct.pack("<5q", 4096, t, t + 1, t + 2, t + 3)
                             )
                     full, fill, query = report(paths, require_status=False)["results"]
+                    self.assertEqual([r["read_qd"] for r in (full, fill, query)], [32, 4, 4])
+                    monitor.write(paths[-1] / "io.json", {"backend": "spdk", "read_qd": 32})
+                    old = report([paths[-1]], require_status=False)["results"][0]
+                    self.assertEqual(old["read_qd"], 32)
                     self.assertEqual(fill["success"], n)
                     self.assertEqual(query["success"], n * 2)
                     self.assertEqual(full["input_hash"], query["input_hash"])

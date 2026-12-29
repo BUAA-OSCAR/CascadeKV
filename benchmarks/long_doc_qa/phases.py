@@ -87,6 +87,9 @@ def service_profile(a, example, pool):
         io.update(cores=[a.cores[0]], snapshot_core=a.cores[1])
     if a.backend == "io_uring":
         io["storage_path"] = str(pool)
+    else:
+        # Use the same SPDK benchmark depth even with a historical TP=1 profile.
+        io["read_qd"] = 4
     return io
 
 

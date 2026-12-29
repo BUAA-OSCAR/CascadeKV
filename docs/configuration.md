@@ -195,6 +195,11 @@ prefix restores over writes.
 | `read_qd` | Default 32, range 1–128 | Default 4, range 1–256 |
 | `read_priority` | `true` uses software scheduling. | `true` requires NVMe weighted round robin (WRR) on every selected controller. |
 
+The [comparison runner](../benchmarks/README.md#spdk) and
+[Long Doc QA](../benchmarks/long_doc_qa/README.md#spdk) set SPDK
+`read_qd` to 4 per rank, overriding the input depth. Persistent
+services use the configured depth or the backend default.
+
 ### Save the prefix index
 
 Both backends save a snapshot of the index that maps prompt prefixes

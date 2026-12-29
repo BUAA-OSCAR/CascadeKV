@@ -5,7 +5,8 @@
 We ran Qwen2.5-14B in BF16 on two NVIDIA A100 GPUs with four Samsung
 PM1743 SSDs and SPDK. ShareGPT includes both fill and replay. Both runs
 used asynchronous restores. The current [comparison runner](README.md)
-uses synchronous loading.
+also uses asynchronous CascadeKV restores. Its SPDK read queue depth is 4
+per rank. The SPDK perf reference below uses a separate per-drive setting.
 
 | Workload | SSD read rate | Share of SPDK perf rate | GPU copy time overlapping SSD reads |
 | --- | ---: | ---: | ---: |

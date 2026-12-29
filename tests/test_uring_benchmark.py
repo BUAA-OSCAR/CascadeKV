@@ -2,6 +2,8 @@
 
 import os
 import json
+import runpy
+import shutil
 import struct
 import subprocess
 import sys
@@ -72,17 +74,32 @@ class Capacity(unittest.TestCase):
                 self.assertNotIn("storage_path", b)
                 self.assertNotIn("chunk_sizing", b)
                 self.assertEqual(b["backend"], "spdk")
-                for key in ("capacity_gib", "ranks", "read_qd", "staging_gib", "cores"):
+                self.assertEqual(a["read_qd"], 32)
+                self.assertEqual(b["read_qd"], 4)
+                self.assertTrue(b["pool_name"].endswith("-vllm_benchmark"))
+                for key in ("capacity_gib", "ranks", "staging_gib", "cores"):
                     self.assertEqual(a[key], b[key])
                 with self.assertRaises(ValueError):
-                    meta_command("meta", "p", "s", b, False)
+                    meta_command("meta", "p", "s", b)
                 b.update(allow_raw_nvme=True, devices=["0000:01:00.0"])
-                self.assertEqual(meta_command("meta", "p", "s", b, False), ["meta", "p", "s"])
-                self.assertIn("--create-blobstore", meta_command("meta", "p", "s", b, True))
-                with self.assertRaises(ValueError):
-                    meta_command("meta", "p", "s", a, True)
+                self.assertEqual(meta_command("meta", "p", "s", b), ["meta", "p", "s"])
+                with self.assertRaisesRegex(ValueError, "named pool"):
+                    meta_command("meta", "p", "s", dict(b, pool_name=""))
                 with self.assertRaises(ValueError):
                     select_storage(cfg, dict(spdk, ranks=1))
+
+    def test_named_pools(self):
+        root = Path(__file__).resolve().parents[1]
+        cfg = replay.read(root / "examples/qwen2.5-14b/benchmark.json")
+        spdk = replay.read(root / "benchmarks/spdk.json")
+        custom = dict(spdk, pool_name="existing", store_gib=2048)
+        io = select_storage(cfg, custom)["io"]
+        self.assertEqual((io["pool_name"], io["store_gib"], io["read_qd"]), ("existing", 2048, 4))
+        self.assertEqual(select_storage(dict(cfg, io=dict(io, read_qd=32)))["io"]["read_qd"], 4)
+        self.assertEqual(cfg["io"]["read_qd"], 32)
+        for name in ("", "..", "a/b", "x" * 96, 1):
+            with self.assertRaisesRegex(ValueError, "pool_name"):
+                select_storage(cfg, dict(spdk, pool_name=name))
 
     def test_cli_previews(self):
         root = Path(__file__).resolve().parents[1]
@@ -99,11 +116,25 @@ class Capacity(unittest.TestCase):
                 raw = preview(*args, "--spdk-profile", root / "benchmarks/spdk.json")
                 self.assertEqual(files["engine"], raw["engine"])
                 self.assertEqual(files["prompt_tokens"], raw["prompt_tokens"])
-                self.assertFalse(raw["create_blobstore"])
+                self.assertFalse(raw["create_pool"])
+                self.assertTrue(raw["async_restore"])
+                self.assertEqual(raw["read_qd"], 4)
+                self.assertEqual(raw["io"]["read_qd"], 4)
+                self.assertEqual(files["io"]["read_qd"], 32)
+                self.assertEqual(raw["pool_name"], raw["io"]["pool_name"])
+                chat = preview(*args, "--workload", "sharegpt", "--create-pool",
+                               "--spdk-profile", root / "benchmarks/spdk.json")
+                self.assertTrue(chat["create_pool"])
+                self.assertNotEqual(chat["pool_name"], raw["pool_name"])
+                self.assertNotIn("store_gib", chat["io"])
                 self.assertFalse(raw["io"]["allow_raw_nvme"])
                 self.assertNotIn("storage_path", raw["io"])
                 self.assertIn("storage_path", files["io"])
 
+        for opts in (["--create-pool"], ["--spdk-profile", root / "benchmarks/spdk.json",
+                                         "--create-blobstore"]):
+            result = subprocess.run([sys.executable, runner, "--dry-run", *opts], capture_output=True)
+            self.assertEqual(result.returncode, 2)
         custom = preview("--model", "/weights/llama", "--config",
                          root / "examples/qwen2.5-14b/benchmark.json")
         self.assertEqual(custom["io"]["model_config"], "/weights/llama/config.json")
@@ -295,12 +326,13 @@ class Examples(unittest.TestCase):
                 engines.append(engine)
                 self.assertEqual(preview["workload"], workload)
                 if system == "cascadekv":
-                    self.assertFalse(connector["kv_connector_extra_config"]["async_restore"])
+                    self.assertTrue(connector["kv_connector_extra_config"]["async_restore"])
+                    self.assertFalse(engine["async_scheduling"])
                 else:
                     self.assertNotIn("io", preview)
                     self.assertEqual(connector["kv_connector"], "LMCacheConnectorV1")
                     self.assertNotEqual(subprocess.run(
-                        command + ["--create-blobstore"], capture_output=True).returncode, 0)
+                        command + ["--create-pool"], capture_output=True).returncode, 0)
             self.assertEqual(engines, [engines[0]] * 3)
 
     def test_sharegpt_wall_time(self):
@@ -359,7 +391,8 @@ class Examples(unittest.TestCase):
                 replay.online_rows(path, {key: (4, "hash")})
 
     def test_report_checks_inputs(self):
-        import report
+        # LongQA has a different report.py and may already be loaded in this process.
+        compare = runpy.run_path(str(Path(replay.__file__).with_name("report.py")))["compare"]
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             rows = [dict(request_id=str(i), sha256="a", prefill_ms=1, ttft_ms=2, tpot_ms=3)
@@ -376,9 +409,9 @@ class Examples(unittest.TestCase):
                 replay.write(p / "requests.json", rows)
                 replay.write(p / "bandwidth.json", [dict(case=p.name, backend=p.name, phase="all",
                              read_bytes=123, ssd_gib_s=2, e2e_gib_s=1)])
-            self.assertIsNone(report.compare(paths)[0]["total_time_s"])
+            self.assertIsNone(compare(paths)[0]["total_time_s"])
             replay.write(paths[0] / "timing.json", {"all": [1, 4_000_000_001]})
-            timed, legacy = report.compare(paths)
+            timed, legacy = compare(paths)
             self.assertEqual(timed["total_time_s"], 4)
             self.assertEqual(timed["workload_time_s"], 4)
             self.assertIsNone(legacy["workload_time_s"])
@@ -388,23 +421,33 @@ class Examples(unittest.TestCase):
                          system="cascadekv", backend="io_uring"))
             engine = replay.read(paths[0] / "engine.json")
             engine["kv_transfer_config"]["kv_connector_extra_config"] = dict(
-                async_restore=False
+                async_restore=True
             )
             replay.write(ref / "engine.json", engine)
             replay.write(ref / "benchmark.json", replay.read(paths[0] / "benchmark.json"))
             replay.write(ref / "requests.json", [dict(r, prefill_ms=0.75) for r in rows])
             replay.write(ref / "bandwidth.json", [dict(case="cascadekv", backend="io_uring",
                          phase="all", read_bytes=123, ssd_gib_s=2, e2e_gib_s=1)])
-            result = report.compare([ref, *paths])
+            result = compare([ref, *paths])
+            self.assertEqual([r["async_restore"] for r in result], [True, False, False])
             self.assertEqual([r["cascadekv_gain_pct"] for r in result], [None, 25, 25])
+            old = root / "sync"
+            shutil.copytree(ref, old)
+            extra = engine["kv_transfer_config"]["kv_connector_extra_config"]
+            extra["async_restore"] = False
+            replay.write(old / "engine.json", engine)
+            self.assertFalse(compare([old, *paths])[0]["async_restore"])
+            with self.assertRaisesRegex(ValueError, "separately"):
+                compare([ref, old])
+            extra["async_restore"] = True
             engine["kv_transfer_config"]["kv_connector_extra_config"]["stage"] = "full"
             replay.write(ref / "engine.json", engine)
             with self.assertRaisesRegex(ValueError, "stage"):
-                report.compare([ref, *paths])
+                compare([ref, *paths])
             rows[0]["sha256"] = "other"
             replay.write(paths[0] / "requests.json", rows)
             with self.assertRaises(ValueError):
-                report.compare(paths)
+                compare(paths)
 
 
 if __name__ == "__main__":

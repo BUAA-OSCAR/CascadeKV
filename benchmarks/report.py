@@ -22,11 +22,15 @@ def compare(roots):
             extra = connector["kv_connector_extra_config"]
             if "stage" in extra:
                 raise ValueError(f"Unexpected connector option stage in {root}")
-            sync = extra.get("async_restore") is False
+            async_restore = extra.get("async_restore")
+            if type(async_restore) is not bool:
+                raise ValueError(f"missing or invalid async_restore in {root}")
         else:
-            sync = read(root / "lmcache.yaml")["enable_async_loading"] is False
-        if not sync or engine["async_scheduling"] or not engine["enable_prefix_caching"]:
-            raise ValueError(f"expected synchronous loading and prefix caching in {root}")
+            async_restore = read(root / "lmcache.yaml")["enable_async_loading"]
+            if async_restore is not False:
+                raise ValueError(f"expected synchronous baseline loading in {root}")
+        if engine["async_scheduling"] or not engine["enable_prefix_caching"]:
+            raise ValueError(f"expected synchronous scheduling and prefix caching in {root}")
         timing = root / "timing.json"
         summary = summarize(read(root / "requests.json"), run["workload"],
                             read(timing) if timing.exists() else None)
@@ -44,9 +48,13 @@ def compare(roots):
             phase = b["phase"]
             records.append(dict(model=run["model"], workload=run["workload"],
                                 system=system, backend=run["backend"], phase=phase,
+                                async_restore=async_restore, read_qd=run.get("read_qd"),
+                                pool_name=run.get("pool_name"),
                                 **summary["phases"][phase], read_bytes=b["read_bytes"],
                                 ssd_gib_s=b["ssd_gib_s"], e2e_gib_s=b["e2e_gib_s"],
                                 directory=str(root)))
+    if len({r["async_restore"] for r in records if r["system"] == "cascadekv"}) > 1:
+        raise ValueError("compare synchronous and asynchronous CascadeKV runs separately")
     # A gain is unambiguous only with one CascadeKV reference per phase.
     for row in records:
         refs = [r["prefill_ms"] for r in records if r["system"] == "cascadekv"

@@ -224,6 +224,11 @@ def verify(d, require_status):
         )
     ] == [4, "random", 2, 0, 32768, 16]
     pool = get(d / "pool.json") if (d / "pool.json").exists() else {}
+    if b == "ck":
+        io = get(d / "io.json")
+        pool["storage_backend"] = io["backend"]
+        # Older profiles may omit read_qd or explicitly use a different depth.
+        pool["read_qd"] = io.get("read_qd", 4 if io["backend"] == "spdk" else 32)
     if phase == "fill":
         start, end = [get(d / f"warmup-{x}.json")["mono"] for x in ("before", "after")]
         drain = get(d / "drain.json")
@@ -232,7 +237,6 @@ def verify(d, require_status):
             "model": m,
             "backend": b,
             "phase": phase,
-            "storage_backend": get(d / "io.json")["backend"],
             "benchmark_sha256": p["sha256"],
             "n": len(warm),
             "success": len(warm),
@@ -291,9 +295,6 @@ def verify(d, require_status):
                 k: sum(x.get(k) or 0 for x in counts) for k in ("device", "host", "storage")
             }
     if b == "ck":
-        io = get(d / "io.json")
-        r["storage_backend"] = io["backend"]
-        r["read_qd"] = io.get("read_qd", 32)
         if (not primary or phase == "query") and not r.get("native_read_bytes"):
             raise ValueError(
                 "No CascadeKV reads during query, check pool and input identity"
