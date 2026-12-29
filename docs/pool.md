@@ -250,9 +250,12 @@ build/spdk/ckv-fsck --config qwen-spdk.json
   The checker rejects overlapping ranges and missing extensions. After
   an interruption, [repair the directory](#repair-a-named-spdk-store)
   before reclaiming orphan blobs. Neither operation runs automatically.
-- After an interrupted copy, run `verify` first. A fresh import with a
-  pending marker and no snapshot can restart from the beginning. Retry
-  interrupted merges with `--merge`. Keep the source on any failure.
+- After an interrupted copy, keep the source. If no snapshot was published,
+  repeat the original command. If keys are already visible, retry with
+  `copy --merge` using the same source and destination. The retry compares
+  existing keys and repairs a missing snapshot copy even when no keys are
+  missing. Run `check` on the destination and `verify` against the source.
+  Use `verify --subset` if the destination also holds unrelated keys.
 - To permanently remove a named pool, stop all users, check the store and
   explicitly confirm the name, for example
   `ckv-pool delete --config qwen-spdk.json --confirm-name qwen-longqa`.

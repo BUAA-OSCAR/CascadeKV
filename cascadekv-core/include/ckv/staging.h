@@ -9,9 +9,10 @@ struct StagingLimits {
   uint64_t read_span(uint64_t bytes, uint32_t slots) const;
 };
 struct StagingPlan {
-  // Charge shared pages once per TP group. Zero keeps per-worker sizing.
+  // One budget per TP group, including shared buffers.
   uint64_t total = 0, private_bytes = 0, shared_bytes = 0;
   uint32_t writes = 0, mla_slots = 0;
+  bool explicit_budget = false;
   static StagingPlan make(const KVLayout&, Config);
   struct SplitPlan {
     uint64_t windows, private_bytes;

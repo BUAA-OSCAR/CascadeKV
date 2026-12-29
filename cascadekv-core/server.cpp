@@ -181,7 +181,7 @@ class Directory {
         auto ref = publication->resolve(key.slot, key.generation);
         if (cfg.shared_read(ref)) {
           device->release_split(ref);
-          if (cfg.pages() && cfg.staging.total) ++split_free;
+          if (cfg.pages()) ++split_free;
         }
       }
     }
@@ -384,6 +384,8 @@ class Directory {
     device->page_tags = cfg.pages();
     layout = cfg.identity();
     auto shards = cfg.shards();
+    std::fprintf(stderr, "CascadeKV staging_budget_bytes=%lu source=%s\n",
+                 cfg.staging.total, cfg.staging.explicit_budget ? "profile" : "default");
     stage_slots = cfg.staging.writes;
     publication =
         std::make_unique<SharedTable>(stage_slots, shards, cfg.capacity);
@@ -486,7 +488,7 @@ class Directory {
           break;
         // A bounded pool must not grow on a burst. Existing readers
         // can still join a live slot. Return the longest usable prefix.
-        if (cfg.sparse_reads && cfg.staging.total && cfg.staging.mla_slots &&
+        if (cfg.sparse_reads && cfg.staging.mla_slots &&
             !e.stage && !e.flight && free_windows.empty())
           break;
         if (e.stage) {
@@ -497,7 +499,7 @@ class Directory {
             needs_window(it->second, e)) {
           if (!cfg.sparse_reads) {
             if (free_windows.empty()) break;
-          } else if (cfg.staging.total && !e.disk_readers) {
+          } else if (!e.disk_readers) {
             if (!split_free) break;
             --split_free;
           }

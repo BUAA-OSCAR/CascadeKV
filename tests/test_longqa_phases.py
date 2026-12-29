@@ -83,6 +83,17 @@ class PoolSelection(unittest.TestCase):
             self.preview("--backend", "io_uring", "--io-config", config, success=False)
             self.preview("--backend", "spdk", "--pool-name", "qwen", success=False)
 
+    def test_report_uses_resolved_budget(self):
+        with patch.object(sys, "path", [str(QA), *sys.path]):
+            budget = runpy.run_path(str(QA / "run.py"))["staging_budget"]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "meta.log"
+            log.write_text("CascadeKV staging_budget_bytes=21474836480 source=default\n")
+            self.assertEqual(budget(log.parent, {}), 20 << 30)
+            log.write_text("older binary\n")
+            self.assertEqual(budget(log.parent, {"staging_gib": 2}), 2 << 30)
+            self.assertIsNone(budget(log.parent, {}))
+
     def test_query_never_creates(self):
         with patch.object(sys, "path", [str(QA), *sys.path]):
             import phases

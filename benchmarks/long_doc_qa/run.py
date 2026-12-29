@@ -6,6 +6,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -28,6 +29,16 @@ SYSTEMS = {"cascadekv": "ck", "lmcache": "lm", "fast_file": "sg"}
 
 def read(p):
     return json.loads(p.read_text())
+
+
+def staging_budget(out, io):
+    # Use the service's resolved total, including shared buffers. Older
+    # binaries only expose explicit budgets through the input profile.
+    log = (out / "meta.log").read_text(errors="replace")
+    match = re.search(r"^CascadeKV staging_budget_bytes=(\d+) ", log, re.M)
+    if match:
+        return int(match[1])
+    return io["staging_gib"] * Gi if "staging_gib" in io else None
 
 
 def options():
@@ -443,8 +454,7 @@ def run(a, b, out):
             {
                 "base": base,
                 "limit": base + 50 * Gi,
-                "backend_pool": (io.get("staging_gib", 50) if io else (39 if b == "sg" else 48))
-                * Gi,
+                "backend_pool": staging_budget(out, io) if io else (39 if b == "sg" else 48) * Gi,
                 "allowance": 50 * Gi,
             },
         )

@@ -231,7 +231,9 @@ struct Worker::State {
     split = m.split;
     shared_mla = split.map && kv.primary_only();
     const bool shared_only = shared_mla && g.rank != 0;
-    if (plan.private_bytes || shared_only) {
+    // A connector-only override specifies private bytes per worker. A
+    // profile budget already accounts for shared memory and takes precedence.
+    if (shared_only || (plan.private_bytes && (!g.staging_bytes || plan.explicit_budget))) {
       g.staging_bytes = plan.private_bytes;
       std::fprintf(
           stderr,

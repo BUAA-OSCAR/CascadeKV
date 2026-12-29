@@ -9,6 +9,7 @@ import sys
 import tempfile
 
 from pool_transfer import run
+from pool_recovery import upgrade_pages, retry_publication
 
 
 def test(root, uring, spdk):
@@ -135,7 +136,8 @@ def test(root, uring, spdk):
     q1, q2 = profile("q1", False), profile("q2", False, tp=2)
     seed(q1, 30, 2)
     seed(q2, 31, 2)
-    copy(q1, qw)
+    upgrade_pages(root / "q2", q2, uring / "pool_pattern", tool)
+    retry_publication(root, q1, qw, profile("retry", False), tool, copy, verify)
     assert "duplicate_keys=1 missing=1" in copy(q2, qw, "--merge")
     verify(q1, qw, "--subset")
     verify(q2, qw, "--subset")

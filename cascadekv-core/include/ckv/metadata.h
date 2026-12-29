@@ -13,6 +13,7 @@ struct WorkerPlan {
   KVLayout kv;
   uint64_t private_bytes = 0;
   bool mla_restore_high_priority = true, mla_batch_dma = false;
+  bool explicit_budget = false;
 };
 
 // The service publishes one extent per key. Workers publish staging

@@ -128,7 +128,7 @@ def configure(cfg, out, pool, socket, model="qwen2.5", system="cascadekv", workl
         raise ValueError("set the weights path with io.model_config or --model")
     if "kv_transfer_config" in cfg["engine"]:
         raise ValueError("the benchmark manages kv_transfer_config")
-    if "staging_gib" not in io or "staging_gib" in cfg:
+    if "staging_gib" in cfg:
         raise ValueError("Set io.staging_gib to the instance budget in GiB")
     connector["kv_connector_extra_config"].update(
         io_config=str(out / "io.json"),

@@ -5,7 +5,6 @@
   "prompt_tokens": 32768,
   "io": {
     "model_config": "/models/Qwen2.5-14B/config.json",
-    "staging_gib": 22,
     "backend": "io_uring",
     "ranks": 1,
     "cores": [48],

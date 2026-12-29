@@ -53,7 +53,7 @@ class LongDocQA(unittest.TestCase):
                         if system == "cascadekv":
                             io = run["files"]["io.json"]
                             self.assertEqual(io["capacity_gib"], 512)
-                            self.assertEqual(io["staging_gib"], 48)
+                            self.assertNotIn("staging_gib", io)
                             self.assertEqual(io["read_qd"], 32)
                             self.assertNotIn("mla_batch_dma", io)
                             self.assertNotIn("block_bytes", io)

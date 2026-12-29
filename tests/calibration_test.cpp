@@ -50,8 +50,14 @@ void lifecycle() {
   };
   auto mla = profile(1, model.mla(27, 512, 64));
   for (unsigned tp : {1u, 2u, 4u, 8u}) {
-    check(profile(tp, model.gqa(48, 8, 128)).pages());
+    auto page = profile(tp, model.gqa(48, 8, 128));
+    check(page.pages() && page.staging.total == (20ull << 30) * tp);
+    auto split = page.staging.split_plan(page, 8);
+    check(split.private_bytes && split.windows);
+    check(split.private_bytes * tp + page.staging.shared_bytes +
+              split.windows * page.disk_bytes() <= page.staging.total);
     auto session = profile(tp, model.mla(27, 512, 64));
+    check(session.staging.total == (20ull << 30) * tp);
     check(session.single_mla() && session.shards() == 1);
     check(session.storage_identity() == mla.storage_identity());
   }
@@ -84,12 +90,13 @@ void lifecycle() {
   reject([&] { budget(false, R"(,"chunk_sizing":{"method":"legacy"})"); });
   check(budget(false).capacity == 64);
   check(budget(true).capacity == 128);
-  auto unbounded = budget(false);
+  auto defaults = budget(false);
   auto small = budget(false, R"(,"staging_gib":1)");
-  check(!unbounded.staging.total && !unbounded.staging.private_bytes &&
-        unbounded.staging.writes == 64);
-  check(small.storage_identity() == unbounded.storage_identity());
-  check(small.identity() != unbounded.identity());
+  check(defaults.staging.total == (40ull << 30) && defaults.staging.private_bytes &&
+        defaults.staging.writes == 64);
+  check(!defaults.staging.explicit_budget && small.staging.explicit_budget);
+  check(small.storage_identity() == defaults.storage_identity());
+  check(small.identity() != defaults.identity());
   check(small.staging.writes == 32 && small.staging.private_bytes == 256 * MiB);
   auto scatter = budget(true);
   check(scatter.staging.mla_slots == 128);

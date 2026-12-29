@@ -17,7 +17,7 @@ NVMe. Both baselines use a mounted SSD.
 
 | `--system` | Storage | Host memory |
 | --- | --- | --- |
-| `cascadekv` (default) | [io_uring](#io_uring) by default, or [SPDK](#spdk) with `--spdk-profile` | 22 GiB total for TP=1 or 50 GiB total for TP=2, 4 or 8 |
+| `cascadekv` (default) | [io_uring](#io_uring) by default, or [SPDK](#spdk) with `--spdk-profile` | 20 GiB × TP by default. Set `io.staging_gib` to override the total. |
 | `lmcache` | LMCache Disk with direct I/O requested | 50 GiB per rank |
 | `mooncake` | Mooncake Store with SSD offload through LMCacheConnectorV1 | Per rank, 10 GiB for LMCache, 38 GiB for the store and 1 GiB each for client and offload buffers |
 

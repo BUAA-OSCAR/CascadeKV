@@ -138,14 +138,14 @@ class ConnectorTest(unittest.TestCase):
             hidden_size=5120,
         )
         (root / "config.json").write_text(json.dumps(model))
-        for tp, staging in ((1, 22), (2, 50)):
+        for tp in (1, 2):
             output = root / f"tp{tp}"
             prepare(examples / "qwen2.5-14b", tp, root, output)
             sample = output / "io.json"
             profile = json.loads(sample.read_text())
             self.assertFalse(profile["allow_raw_nvme"])
             self.assertEqual(profile["capacity_gib"], 1024)
-            self.assertEqual(profile["staging_gib"], staging)
+            self.assertNotIn("staging_gib", profile)
             profile.update(allow_raw_nvme=True, devices=["ffff:ff:1f.7"])
             sample.write_text(json.dumps(profile))
             self.assertEqual(native.profile_info(str(sample)), ("page", 21845))

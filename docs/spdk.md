@@ -88,7 +88,7 @@ Edit the generated `io.json`.
 | `capacity_gib` | The template reserves 1 TiB of KV data. Check that the device also has room for the 1 GiB offset and Blobstore metadata. |
 | `allow_raw_nvme` | Set to `true` only after confirming that the selected range can be erased. |
 
-The one-GPU profile uses **22 GiB of staging memory**. Reserve enough
+The one-GPU profile uses **20 GiB of staging memory**. Reserve enough
 2 MiB huge pages for the budget and SPDK overhead. For a smaller test
 on a new pool, set `capacity_gib` to `48` and `staging_gib` to `1`
 before creating it.

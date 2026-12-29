@@ -197,7 +197,7 @@ class CascadeKVConnector(DeviceAdapter, KVConnectorBase_V1):
             width,
             blocks,
             self._capacity,
-            int(self._options.get("staging_gib", 50)),
+            int(self._options["staging_gib"]) if "staging_gib" in self._options else None,
             self._stage,
             [t.data_ptr() for t in pools],
             self._async,

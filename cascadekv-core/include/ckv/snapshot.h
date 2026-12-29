@@ -55,6 +55,9 @@ class Snapshot {
   // the opaque model prefix and never repair, publish or initialize a bank.
   std::vector<IndexRow> load(std::string* inspect_prefix = nullptr);
   void save(const std::vector<IndexRow>& rows);
+  // Inspection never writes. Importers can resume a torn publication only
+  // after the source and all duplicate keys have been verified.
+  bool degraded_on_load() const { return degraded; }
 
  private:
   bool matches(std::string_view saved, std::string* prefix) const {
@@ -72,7 +75,7 @@ class Snapshot {
   }
   std::string identity;
   uint64_t generation = 0;
-  bool broken = false;
+  bool broken = false, degraded = false;
   uint64_t bank(uint64_t seq) const {
     return 2 * page + (seq % 2) * bank_size(capacity);
   }

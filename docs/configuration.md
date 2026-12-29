@@ -47,7 +47,7 @@ tensor parallelism (TP) size. Both values cover the entire TP group.
 | Setting | One GPU (TP=1) | Two GPUs (TP=2) |
 | --- | ---: | ---: |
 | `capacity_gib` | 1,024 GiB (1 TiB) | 1,024 GiB (1 TiB) |
-| `staging_gib` | 22 GiB | 50 GiB |
+| Staging memory (default) | 20 GiB | 40 GiB |
 
 Set `capacity_gib` to the space available for KV data in whole GiB.
 Leave additional space for metadata. CascadeKV rounds down to complete
@@ -126,10 +126,15 @@ uses scatter. A failure during inference requires a restart.
 
 ### Set the host memory budget
 
-Set `staging_gib` in `io.json` to limit the host memory used for KV
-transfers. Both backends count shared buffers once, then divide the
-remaining memory according to the KV layout. Allow additional memory
-for vLLM, the storage driver and the OS.
+By default, SPDK and io_uring budget **20 GiB × TP** of host memory
+for KV transfers. Leave `staging_gib` unset to follow the TP size.
+At TP=1, 2, 4 and 8 the total is 20, 40, 80 and 160 GiB respectively.
+
+To set a fixed total, add `"staging_gib": 32` to `io.json` or the
+benchmark's `io` object. This gives the entire instance 32 GiB at any
+TP size. Use a whole number from 1 to 1,024. Both backends count shared
+buffers once and divide the remaining memory according to the KV layout.
+Allow additional memory for vLLM, the storage driver and the OS.
 
 For Qwen2.5-14B with the same TP on save and restore, workers split
 the remaining space evenly. Alignment and whole blocks can leave a
@@ -139,8 +144,8 @@ dividing the remaining memory among workers.
 
 | GPUs | Total | Shared writes | Private per worker |
 | ---: | ---: | ---: | ---: |
-| 1 | 22 GiB | 1,008 MiB | 21,504 MiB |
-| 2 | 50 GiB | 1,008 MiB | 25,080 MiB |
+| 1 | 20 GiB | 1,008 MiB | 19,440 MiB |
+| 2 | 40 GiB | 1,008 MiB | 19,968 MiB |
 
 In full mode a prefix can exceed the private staging space of a worker.
 CascadeKV copies one window of blocks to the GPU, reuses the slots after
@@ -153,9 +158,9 @@ DeepSeek MLA can share a read pool at TP=2, 4 or 8. See the
 [io_uring](io_uring.md#staging-memory) and [SPDK](spdk.md#staging-memory)
 guides for the allocation on each backend.
 
-Keep the explicit `staging_gib` value in `io.json`. Setting it in both
-files is an error. If both files omit it, the service defaults to 50 GiB
-of private memory per worker, plus shared buffers.
+For an instance budget, configure `staging_gib` only in `io.json`.
+A legacy connector-only setting controls private memory per worker.
+Setting the field in both files is an error.
 
 ### Assign GPUs and CPUs
 

@@ -258,11 +258,11 @@ def verify(d, require_status):
         r["device_read_GiB"] = r["primary_read_bytes"] / Gi
         r["device_write_GiB"] = r["device_writes"][primary] / Gi
     r["peak_above_baseline_GiB"] = r["peak_usage_GiB"] - r["base_GiB"]
-    r["pool_setting_GiB"] = (
-        get(d / "effective.json")["host_GiB"]
-        if b == "sg"
-        else get(d / "budget.json")["backend_pool"] / Gi
-    )
+    if b == "sg":
+        r["pool_setting_GiB"] = get(d / "effective.json")["host_GiB"]
+    else:
+        budget_bytes = get(d / "budget.json")["backend_pool"]
+        r["pool_setting_GiB"] = None if budget_bytes is None else budget_bytes / Gi
     r["engine_log_gpu_KV_tokens"] = None
     log = (d / "engine.log").read_text(errors="replace")
     match = re.search(r"(?:GPU KV cache size: |KV Cache is allocated[^\n]*?#tokens: )([\d,]+)", log)

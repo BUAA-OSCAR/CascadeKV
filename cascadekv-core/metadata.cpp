@@ -164,8 +164,8 @@ Metadata::Metadata(const std::string& socket_path, const std::string& profile,
     pool_ = "shared-" + std::to_string(join.at(0).generation);
     if (rank >= 0) {
       plan_ = {cfg, cfg.private_for(rank), cfg.mla_restore_high_priority,
-               cfg.mla_batch_dma};
-      if (cfg.pages() && cfg.staging.total) {
+               cfg.mla_batch_dma, cfg.staging.explicit_budget};
+      if (cfg.pages()) {
         plan_.private_bytes = join[0].lease;
         if (!plan_.private_bytes ||
             plan_.private_bytes > cfg.staging.private_bytes ||

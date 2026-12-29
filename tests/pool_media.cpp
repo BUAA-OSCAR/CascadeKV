@@ -55,6 +55,11 @@ struct FileMedia final : OfflineMedia {
     }
     auto done = write ? pwrite(fd, p, n, off) : pread(fd, p, n, off);
     if (done != ssize_t(n)) throw std::runtime_error("short test image transfer");
+    if (write && n == 4096 && std::getenv("CKV_TEST_CRASH_SNAPSHOT") &&
+        !std::memcmp(p, "CCKBLOB1", 8)) {
+      std::fprintf(stderr, "crashed after first snapshot header\n");
+      _exit(84);
+    }
     if (header && !std::strcmp(stop, "after")) {
       std::fprintf(stderr, "crashed after directory commit\n");
       _exit(83);

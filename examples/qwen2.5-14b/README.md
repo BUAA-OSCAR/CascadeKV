@@ -6,10 +6,10 @@ root. A preview needs only Python 3.10+ and Bash.
 
 ## 1. Choose a template
 
-| Template | Offline input tokens per request | CascadeKV staging memory | SSD budget |
+| Template | Offline input tokens per request | Default staging memory | SSD budget |
 | --- | ---: | ---: | ---: |
-| [One GPU](benchmark.json) | 32,768 | 22 GiB | 1 TiB |
-| [Two GPUs](benchmark-tp2.json) | 100,000 | 50 GiB | 1 TiB |
+| [One GPU](benchmark.json) | 32,768 | 20 GiB | 1 TiB |
+| [Two GPUs](benchmark-tp2.json) | 100,000 | 40 GiB | 1 TiB |
 
 ```bash
 ex=examples/qwen2.5-14b

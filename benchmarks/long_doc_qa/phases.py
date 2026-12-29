@@ -68,7 +68,7 @@ def configure(a, parser):
 
 
 def service_profile(a, example, pool):
-    io = a.profile.copy() if a.profile else dict(example, capacity_gib=512, staging_gib=48)
+    io = a.profile.copy() if a.profile else dict(example, capacity_gib=512)
     io["model_config"] = str(a.model_dir / "config.json")
     if not a.profile or a.override_cores:
         io.update(cores=[a.cores[0]], snapshot_core=a.cores[1])

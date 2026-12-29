@@ -344,8 +344,9 @@ void staging_budget() {
     return Profile::load(path.c_str());
   };
   auto original = profile(true, "");
-  REQUIRE(!original.staging.private_bytes &&
-          original.staging.mla_slots == 1348);
+  REQUIRE(original.staging.total == (40ull << 30));
+  REQUIRE(!original.staging.explicit_budget && original.staging.private_bytes);
+  REQUIRE(original.identity() == profile(true, R"(,"staging_gib":40)").identity());
   REQUIRE(original.primary_only() && original.shards() == 1);
   REQUIRE(profile(true, R"(,"mla_balanced_reads":true)").identity() == original.identity());
   auto check_total = [](const Profile& p) {
@@ -355,6 +356,8 @@ void staging_budget() {
     REQUIRE(used <= p.staging.total);
     return used;
   };
+  check_total(original);
+  REQUIRE(profile(false, "").staging.total == (40ull << 30));
   auto q = profile(false, R"(,"staging_gib":50)");
   REQUIRE(!q.staging.mla_slots && q.staging.writes == 21);
   REQUIRE(q.private_for(0) == 1045 * 24 * MiB && q.private_for(1) == q.private_for(0));
@@ -382,7 +385,7 @@ void staging_budget() {
   REQUIRE(file::split_offset(larger, 0) + d.staging.private_bytes >
           d.staging.total);
   auto custom = profile(true, R"(,"staging_gib":20,"mla_read_pool_mib":10240)");
-  REQUIRE(custom.staging.mla_slots == original.staging.mla_slots &&
+  REQUIRE(custom.staging.mla_slots == 1348 &&
           custom.private_for(1) == 0);
   REQUIRE(custom.staging.total - check_total(custom) < custom.block_bytes);
   for (bool mla : {true, false}) {
@@ -486,6 +489,14 @@ void layouts() {
   auto p = load(1);
   auto q = load(2);
   REQUIRE(p.pages() && p.storage_identity() == q.storage_identity());
+  for (unsigned tp : {1u, 2u, 4u, 8u}) {
+    auto page = load(tp);
+    REQUIRE(page.staging.total == (20ull << 30) * tp);
+    auto split = page.staging.split_plan(page, 2);
+    REQUIRE(split.windows && split.private_bytes);
+    REQUIRE(split.windows * split_span(page) + page.staging.shared_bytes +
+                tp * split.private_bytes <= page.staging.total);
+  }
   auto one = load(1, R"(,"capacity_gib":1)");
   REQUIRE(one.capacity == 21);
   REQUIRE(one.storage_identity() ==
@@ -516,9 +527,11 @@ void layouts() {
   REQUIRE(load(2, R"(,"capacity_gib":512)").capacity == 69042);
   REQUIRE(load(2).block_bytes == 7962624);
   auto mla = load(1);
+  REQUIRE(mla.staging.total == (20ull << 30));
   REQUIRE(mla.single_mla() && mla.tagged(1) == 1);
   for (unsigned tp : {2u, 4u, 8u}) {
     auto multi = load(tp);
+    REQUIRE(multi.staging.total == (20ull << 30) * tp);
     REQUIRE(multi.single_mla() && multi.primary_only() && multi.shards() == 1);
     REQUIRE(multi.disk_bytes() == mla.disk_bytes() && multi.staging.mla_slots > 0);
     REQUIRE(multi.storage_identity() == mla.storage_identity());

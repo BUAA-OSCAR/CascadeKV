@@ -8,8 +8,14 @@
 #include <stdexcept>
 using namespace ckv;
 int main(int argc, char** argv) {
-  if (argc != 5) return 2;
+  if (argc != 5 && argc != 3) return 2;
   auto p = Profile::load(argv[1]);
+  if (argc == 3) {
+    auto dev = open_pool_device(p, PoolMode::Import);
+    dev->page_tags = p.pages();
+    Snapshot snap(*dev, p.capacity, pack({"ckv-v1", argv[2]}) + p.storage_identity());
+    return snap.load().empty() ? 1 : 0;
+  }
   auto first = std::stoul(argv[2]), count = std::stoul(argv[3]);
   auto dev = open_pool_device(p, PoolMode::Create);
   dev->page_tags = p.pages();

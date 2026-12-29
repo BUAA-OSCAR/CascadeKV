@@ -40,7 +40,7 @@ class Capacity(unittest.TestCase):
                 opts = engine["kv_transfer_config"]["kv_connector_extra_config"]
                 self.assertEqual(engine["tensor_parallel_size"], io["ranks"])
                 self.assertEqual(cfg["io"]["capacity_gib"], 1024)
-                self.assertEqual(io["staging_gib"], 22 if io["ranks"] == 1 else 50)
+                self.assertNotIn("staging_gib", io)
                 self.assertEqual(io["capacity_gib"], 1024)
                 self.assertNotIn("capacity", opts)
                 self.assertNotIn("block_bytes", io)
@@ -59,10 +59,12 @@ class Capacity(unittest.TestCase):
         for name, model in (("qwen2.5-14b", "qwen2.5"), ("deepseek-v2-lite", "deepseek")):
             for filename in templates(name):
                 cfg = replay.read(root / "examples" / name / filename)
+                cfg["io"]["staging_gib"] = 17  # Explicit instance budget survives backend selection.
                 cfg["io"]["chunk_sizing"] = {"file_only": True}
                 a, engine, env = configure(cfg, root, root, root / "sock", model)
                 other = select_storage(cfg, spdk)
                 b, engine2, env2 = configure(other, root, None, root / "sock", model)
+                self.assertEqual(a["staging_gib"], 17)
                 self.assertEqual(engine, engine2)
                 self.assertEqual(env, env2)
                 self.assertNotIn("storage_path", b)
@@ -251,7 +253,7 @@ class Examples(unittest.TestCase):
                         extra = replay.read(dest / "connector.json")["kv_connector_extra_config"]
                         self.assertEqual(io["backend"], backend)
                         self.assertEqual(io["ranks"], tp)
-                        self.assertEqual(io["staging_gib"], 22 if tp == 1 else 50)
+                        self.assertNotIn("staging_gib", io)
                         self.assertEqual(io["capacity_gib"], 1024)
                         self.assertEqual(io["model_config"], str(base / "config.json"))
                         self.assertNotIn("block_bytes", io)

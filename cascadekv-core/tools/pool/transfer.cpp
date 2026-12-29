@@ -76,11 +76,13 @@ void begin_import(PoolDevice& dev) {
 }
 
 struct Index {
+  bool degraded = false;
   std::string prefix;
   Rows rows;
   Index(const Profile& cfg, PoolDevice& dev) {
     Snapshot snap(dev, cfg.capacity, cfg.storage_identity());
     rows = snap.load(&prefix);
+    degraded = snap.degraded_on_load();
     if (!prefix.empty()) {
       auto fields = unpack(prefix);
       require(fields.size() == 2 && fields[0] == "ckv-v1",
@@ -266,9 +268,11 @@ void destination(Profile& cfg, Channel& ch, const std::string& op) {
   Snapshot snap(*dev, cfg.capacity, prefix + cfg.storage_identity());
   Rows rows;
   std::unordered_map<std::string, IndexRow> existing;
+  bool repair = false;
   if (!fresh) {
     Index idx(cfg, *dev);
     require(idx.prefix == prefix, "model fingerprint differs");
+    repair = merge && idx.degraded;
     rows = std::move(idx.rows);
     for (auto& r : rows) existing.emplace(r.key, r);
   }
@@ -301,7 +305,9 @@ void destination(Profile& cfg, Channel& ch, const std::string& op) {
   // Compare every existing key first, including dry-run merges.
   for (size_t i = 0; i < items.size(); ++i)
     if (items[i].present) transfer(cfg, *dev, ch, items[i], i, check);
-  if (!plan && missing) {
+  // The first commit can make every key visible before the second
+  // header/bank is durable. A no-op merge must finish that repair too.
+  if (!plan && (missing || repair)) {
     if (fresh) {
       begin_import(*dev);
     } else {
@@ -315,8 +321,11 @@ void destination(Profile& cfg, Channel& ch, const std::string& op) {
       transfer(cfg, *dev, ch, items[i], i, check);
       rows.push_back(items[i].row);
     }
-    snap.save(rows);
-    snap.save(rows);
+    if (missing) {
+      snap.save(rows);
+      snap.save(rows);
+    }
+    dev->strict_check = true;
     Index published(cfg, *dev);
     require(published.prefix == prefix && published.rows.size() == rows.size(),
             "cannot reload destination snapshot");

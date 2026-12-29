@@ -81,7 +81,7 @@ generator writes `io.json` and `connector.json` with matching absolute
 paths. Check `storage_path`, `cores` and `snapshot_core` in `io.json`.
 Use a different CPU for snapshots and each I/O worker.
 
-The one-GPU profile uses **22 GiB of staging memory**. On first launch,
+The one-GPU profile uses **20 GiB of staging memory**. On first launch,
 the service requests **1 TiB of KV storage**. Allow extra space for
 metadata. For a smaller test on a new pool, set `capacity_gib` to `48`
 and `staging_gib` to `1` before starting the service.
@@ -184,9 +184,9 @@ pool and keep the original one intact.
 
 ### Staging memory
 
-The two-GPU DeepSeek profile uses about 45 GiB of its 50 GiB budget
+The two-GPU DeepSeek profile uses about 36 GiB of its 40 GiB budget
 for shared reads, completion flags and writes. Check `df -h /dev/shm`
-in the environment that runs vLLM. Rank 0 uses the remaining 5 GiB for
+in the environment that runs vLLM. Rank 0 uses the remaining 4 GiB for
 private buffers. See [shared MLA restores](#how-shared-mla-restores-work)
 for how the workers share data.
 
@@ -238,6 +238,12 @@ Keep the [model and connector settings](configuration.md#connect-vllm-to-cascade
 stable, including the prefill token limit for MLA. See the
 [restart check](#5-restart-and-check-the-cache-hit) to verify recovery.
 
+**Existing page-layout pools.** The first model connection upgrades older
+writer-TP tags in both snapshots in place. KV data files stay unchanged.
+If interrupted, reopen the pool with the new release to finish the upgrade.
+Keep a separate copy before upgrading if you need to run an older release
+again. Offline inspection and verification leave snapshots untouched.
+
 ### Move a KV cache pool
 
 To copy cached prefixes between io_uring and SPDK, follow the
@@ -283,6 +289,4 @@ For multi-GPU MLA, leave `mla_read_pool_mib` unset for automatic sizing. To choo
 shared read payload size, specify it in MiB. Rank 0 gets the space left
 after shared writes, reads and flags. Allow at least one private block.
 If no new read slot fits, vLLM can reuse the available prefix and
-recompute the rest. Without an instance budget, the default is 10240 MiB
-with temporary windows for overflow. Only that configuration accepts
-zero for fully dynamic reads.
+recompute the rest.

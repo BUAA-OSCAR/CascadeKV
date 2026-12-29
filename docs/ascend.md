@@ -43,7 +43,7 @@ python examples/prepare.py examples/qwen2.5-14b --model-dir "$MODEL" \
 ```
 
 CascadeKV derives the block size from `config.json` and TP.
-The generated profile uses 22 GiB of staging memory and leaves raw
+The generated profile uses 20 GiB of staging memory and leaves raw
 access disabled. Keep the printed configuration directory for terminal 2.
 
 > [!WARNING]

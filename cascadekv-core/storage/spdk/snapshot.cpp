@@ -39,7 +39,8 @@ std::vector<IndexRow> Snapshot::load(std::string* inspect_prefix) {
     if (!inspect_prefix) save({});
     return {};
   }
-  if (device.strict_check && std::memcmp(heads, heads + 1, sizeof(Header)))
+  degraded = std::memcmp(heads, heads + 1, sizeof(Header)) != 0;
+  if (device.strict_check && degraded)
     throw std::runtime_error("degraded SPDK snapshot mirrors");
   auto h = *best;
   auto bytes = payload(h, capacity, [&](auto off, auto* dst, auto n) {
