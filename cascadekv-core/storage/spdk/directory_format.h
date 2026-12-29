@@ -24,7 +24,8 @@ struct Header {
 };
 struct Entry {
   UUID uuid;
-  uint64_t meta;  // v2: dedicated Blob ID. v3: byte offset in the metadata space.
+  uint64_t
+      meta;  // v2: dedicated Blob ID. v3: byte offset in the metadata space.
   uint64_t stride, capacity;
   char name[96], layout[80];
   uint64_t bytes;  // v3 only, includes descriptor and both snapshot banks
@@ -34,7 +35,9 @@ constexpr size_t old_entry = offsetof(Entry, bytes);
 static_assert(old_header == 48 && old_entry == 216);
 static_assert(sizeof(Header) == 56 && sizeof(Entry) == 224);
 
-inline size_t aligned(size_t n) { return (n + page - 1) / page * page; }
+inline size_t aligned(size_t n) {
+  return (n + page - 1) / page * page;
+}
 inline void check(bool b, const char* msg) {
   if (!b) throw std::runtime_error(msg);
 }
@@ -68,10 +71,12 @@ struct Image {
       h.extensions = h.reserved = 0;
     }
     if (!h.epoch || h.store == UUID{} || h.header_crc != checksum() ||
-        size(h.count, h.extensions) > bank - page) return false;
+        size(h.count, h.extensions) > bank - page)
+      return false;
     Bytes data(size(h.count, h.extensions));
     if (!data.empty()) io(false, off + page, data.data(), data.size());
-    if (spdk_snapshot::crc(data.data(), data.size()) != h.payload_crc) return false;
+    if (spdk_snapshot::crc(data.data(), data.size()) != h.payload_crc)
+      return false;
     entries.resize(h.count);
     for (size_t i = 0; i < entries.size(); ++i)
       std::memcpy(&entries[i], data.data() + i * row_size(), row_size());
@@ -82,14 +87,15 @@ struct Image {
     return true;
   }
   Bytes encode() {
-    check(header.epoch < UINT64_MAX && size(entries.size(), extensions.size()) <= bank - page,
+    check(header.epoch < UINT64_MAX &&
+              size(entries.size(), extensions.size()) <= bank - page,
           "directory full");
     Bytes payload(size(entries.size(), extensions.size()));
     for (size_t i = 0; i < entries.size(); ++i)
       std::memcpy(payload.data() + i * row_size(), &entries[i], row_size());
     if (!extensions.empty())
-      std::memcpy(payload.data() + entries.size() * row_size(), extensions.data(),
-                  extensions.size() * sizeof(Id));
+      std::memcpy(payload.data() + entries.size() * row_size(),
+                  extensions.data(), extensions.size() * sizeof(Id));
     ++header.epoch;
     header.count = entries.size();
     header.extensions = extensions.size();
@@ -105,7 +111,8 @@ struct Image {
     ranges.reserve(entries.size());
     for (const auto& e : entries) {
       check(e.meta % stripe == 0 && e.bytes && e.bytes % stripe == 0 &&
-            e.meta < limit && e.bytes <= limit - e.meta, "invalid metadata range");
+                e.meta < limit && e.bytes <= limit - e.meta,
+            "invalid metadata range");
       ranges.emplace_back(e.meta, e.meta + e.bytes);
     }
     std::sort(ranges.begin(), ranges.end());

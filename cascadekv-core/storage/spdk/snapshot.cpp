@@ -75,7 +75,8 @@ std::vector<IndexRow> Snapshot::load(std::string* inspect_prefix) {
     std::memcpy(&id, src + sizeof(r), sizeof(id));
     auto ref = device.runtime_id(id);
     if (writer) {
-      if (!ref || ref > capacity) throw std::runtime_error("invalid page extent");
+      if (!ref || ref > capacity)
+        throw std::runtime_error("invalid page extent");
       ref = KVLayout::pack_extent(writer, ref);
     }
     rows.push_back({r.slot, r.version, {r.key, r.length}, ref});

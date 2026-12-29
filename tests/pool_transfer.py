@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Cross-build tests. Use a real Blobstore backed by private files, never PCI."""
+
 import argparse
 import fcntl
 import hashlib
@@ -30,7 +31,7 @@ def worker(build, root, profile, phase):
                     raise RuntimeError("ckv-meta failed")
                 if sock.is_socket():
                     break
-                time.sleep(.05)
+                time.sleep(0.05)
             else:
                 raise TimeoutError("ckv-meta not ready")
             print(run(build / "uring_worker_test", profile, sock, phase).strip())
@@ -53,14 +54,23 @@ def test(root, build, model, mla):
     def profile(name, tp, capacity, backend="io_uring"):
         path = root / (name + ".json")
         cores = sorted(os.sched_getaffinity(0))
-        cfg = dict(backend=backend, ranks=tp, capacity=capacity,
-                   cores=cores[:tp], snapshot_core=cores[tp], model_config=str(model),
-                   read_priority=False, auto_calibrate=False, snapshot_interval_ms=100)
+        cfg = dict(
+            backend=backend,
+            ranks=tp,
+            capacity=capacity,
+            cores=cores[:tp],
+            snapshot_core=cores[tp],
+            model_config=str(model),
+            read_priority=False,
+            auto_calibrate=False,
+            snapshot_interval_ms=100,
+        )
         if backend == "io_uring":
             cfg.update(storage_path=str(root / name))
         else:
-            cfg.update(devices=["0000:00:00.0"], shm_id=111,
-                       offset_mib=1, allow_raw_nvme=True)
+            cfg.update(
+                devices=["0000:00:00.0"], shm_id=111, offset_mib=1, allow_raw_nvme=True
+            )
         path.write_text(json.dumps(cfg))
         return path
 
@@ -85,10 +95,21 @@ def test(root, build, model, mla):
         os.close(lock)
     bad = profile("other", 1, 4)
     other = root / "other_model.json"
-    other.write_text(json.dumps(dict(num_hidden_layers=48, num_attention_heads=40,
-                                     num_key_value_heads=8, head_dim=128) if mla else
-                                dict(num_hidden_layers=27, kv_lora_rank=512, qk_rope_head_dim=64)))
-    bad.write_text(json.dumps(dict(json.loads(bad.read_text()), model_config=str(other))))
+    other.write_text(
+        json.dumps(
+            dict(
+                num_hidden_layers=48,
+                num_attention_heads=40,
+                num_key_value_heads=8,
+                head_dim=128,
+            )
+            if mla
+            else dict(num_hidden_layers=27, kv_lora_rank=512, qk_rope_head_dim=64)
+        )
+    )
+    bad.write_text(
+        json.dumps(dict(json.loads(bad.read_text()), model_config=str(other)))
+    )
     run(tool, "copy", "--src", src, "--dst", bad, failure="incompatible KV layouts")
     assert not (root / "other").exists()
     # A dry-run now opens the destination read-only after explicit creation.
@@ -100,7 +121,15 @@ def test(root, build, model, mla):
     # Fail a payload write after the import marker is durable.
     os.environ["CKV_TEST_IO_ERROR"] = "1"
     try:
-        run(tool, "copy", "--src", src, "--dst", raw, failure="injected transfer failure")
+        run(
+            tool,
+            "copy",
+            "--src",
+            src,
+            "--dst",
+            raw,
+            failure="injected transfer failure",
+        )
     finally:
         del os.environ["CKV_TEST_IO_ERROR"]
     run(tool, "info", "--config", raw, failure="invalid SPDK snapshot headers")
@@ -120,8 +149,15 @@ def test(root, build, model, mla):
     assert saved == digest(image)
     run(tool, "verify", "--src", src, "--dst", dst)
     run(tool, "copy", "--src", raw, "--dst", dst, failure="fresh, unused")
-    run(tool, "copy", "--src", raw, "--dst", profile("tiny", 1, 1),
-        failure="insufficient destination capacity")
+    run(
+        tool,
+        "copy",
+        "--src",
+        raw,
+        "--dst",
+        profile("tiny", 1, 1),
+        failure="insufficient destination capacity",
+    )
     assert not (root / "tiny").exists()
     if mla:
         run(build / "pool_fixture", "read", dst)
@@ -147,8 +183,15 @@ def main():
         (root / "ckv-pool-io_uring").symlink_to(build / "ckv-pool-io_uring")
         (root / "ckv-pool-spdk").symlink_to(args.spdk.resolve() / "pool_spdk_test")
         for name, dims in [
-            ("page", dict(num_hidden_layers=48, num_attention_heads=40,
-                          num_key_value_heads=8, head_dim=128)),
+            (
+                "page",
+                dict(
+                    num_hidden_layers=48,
+                    num_attention_heads=40,
+                    num_key_value_heads=8,
+                    head_dim=128,
+                ),
+            ),
             ("mla", dict(num_hidden_layers=27, kv_lora_rank=512, qk_rope_head_dim=64)),
         ]:
             sub = root / name

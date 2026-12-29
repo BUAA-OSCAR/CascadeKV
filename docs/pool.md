@@ -16,17 +16,22 @@ Wait for the last checkpoint, then stop the workers and `ckv-meta` on both
 sides. Keep the source until verification passes and a request hits the
 destination cache. Skip formatting if the target store already exists.
 
-## Build
+## Locate the tools
 
-Run these Bash commands from the repository root with the prerequisites
-for [SPDK](spdk.md) and [io_uring](io_uring.md). For cross-backend copies,
-build both helpers from the same revision. For SPDK maintenance alone,
-only the SPDK build is needed. The tools are off by default.
+Both [SPDK](spdk.md) and [io_uring](io_uring.md) include `ckv-pool`,
+`ckv-mkfs`, `ckv-fsck` and the helper for the selected backend. For work
+on a single backend, use the tools in its installation's `bin` directory.
+Only SPDK uses `ckv-mkfs` to format a named store.
+
+For cross-backend copies, use helpers built from the same revision.
+If you already installed both backends, pass the other installation's
+`bin` directory to `ckv-pool --peer-dir`. To build just the tools and
+metadata services from the repository root, run
 
 ```bash
-cmake -S . -B build/spdk -DCKV_STORAGE_BACKEND=spdk -DCKV_BUILD_POOL_TOOLS=ON
+cmake -S . -B build/spdk -DCKV_STORAGE_BACKEND=spdk
 cmake --build build/spdk --target ckv-pool-spdk ckv-meta -j4
-cmake -S . -B build/uring -DCKV_STORAGE_BACKEND=io_uring -DCKV_BUILD_POOL_TOOLS=ON
+cmake -S . -B build/uring -DCKV_STORAGE_BACKEND=io_uring
 cmake --build build/uring --target ckv-pool-io_uring ckv-meta -j4
 pool=(build/spdk/ckv-pool --peer-dir "$PWD/build/uring")
 ```
@@ -89,8 +94,10 @@ build/spdk/ckv-mkfs --config store.json --create-blobstore
 
 ### Create a pool for each model
 
-Start with a normal SPDK service profile for each model. Use the same
-store settings as above. Add a unique `pool_name` and set `capacity_gib`
+Generate an [SPDK service profile](spdk.md#2-configure-the-cache) for
+each model. Copy the store settings above into each profile, including
+`store_gib`, and check that `snapshot_core` is distinct from the I/O cores.
+Add a unique `pool_name` and set `capacity_gib`
 for that pool's KV data (or `capacity` in blocks). Keep `model_config`,
 `cores`, `ranks` and the other service settings in the model profile.
 For example, use `pool_name` values `qwen-longqa` and `deepseek-longqa`

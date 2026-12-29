@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """A real SPDK Blobstore on a private sparse file. No PCI, GPUs or hugepages."""
+
 from pathlib import Path
 import json
 import os
@@ -25,17 +26,37 @@ def test(root, uring, spdk):
     def profile(name, mla=True, raw=False, tp=1, capacity=None):
         p = root / (name + ".json")
         model = root / ("mla-model.json" if mla else "qwen-model.json")
-        model.write_text(json.dumps(
-            dict(num_hidden_layers=27, kv_lora_rank=512, qk_rope_head_dim=64)
-            if mla else dict(num_hidden_layers=48, num_attention_heads=40,
-                             num_key_value_heads=8, head_dim=128)))
-        cfg = dict(cores=cpus[:tp], snapshot_core=cpus[tp], ranks=tp,
-                   model_config=str(model), capacity=capacity or (170 if mla else 6),
-                   read_priority=False, auto_calibrate=False)
+        model.write_text(
+            json.dumps(
+                dict(num_hidden_layers=27, kv_lora_rank=512, qk_rope_head_dim=64)
+                if mla
+                else dict(
+                    num_hidden_layers=48,
+                    num_attention_heads=40,
+                    num_key_value_heads=8,
+                    head_dim=128,
+                )
+            )
+        )
+        cfg = dict(
+            cores=cpus[:tp],
+            snapshot_core=cpus[tp],
+            ranks=tp,
+            model_config=str(model),
+            capacity=capacity or (170 if mla else 6),
+            read_priority=False,
+            auto_calibrate=False,
+        )
         if raw:
-            cfg.update(backend="spdk", store_gib=12, pool_name=name,
-                       offset_mib=1, allow_raw_nvme=True, shm_id=111,
-                       devices=["0000:00:00.0"])
+            cfg.update(
+                backend="spdk",
+                store_gib=12,
+                pool_name=name,
+                offset_mib=1,
+                allow_raw_nvme=True,
+                shm_id=111,
+                devices=["0000:00:00.0"],
+            )
         else:
             cfg.update(backend="io_uring", storage_path=str(root / name))
         p.write_text(json.dumps(cfg))
@@ -52,18 +73,47 @@ def test(root, uring, spdk):
 
     ds, qw = profile("deepseek", raw=True, tp=2), profile("qwen", False, True)
     store = root / "store.json"
-    store.write_text(json.dumps({k: v for k, v in json.loads(ds.read_text()).items()
-                                 if k in ("backend", "store_gib", "devices", "offset_mib",
-                                          "snapshot_core", "shm_id", "allow_raw_nvme")}))
+    store.write_text(
+        json.dumps(
+            {
+                k: v
+                for k, v in json.loads(ds.read_text()).items()
+                if k
+                in (
+                    "backend",
+                    "store_gib",
+                    "devices",
+                    "offset_mib",
+                    "snapshot_core",
+                    "shm_id",
+                    "allow_raw_nvme",
+                )
+            }
+        )
+    )
     run(root / "ckv-mkfs", "--config", store, "--create-blobstore")
     assert "pools=0" in run(tool, "list", "--config", store)
     fsck, mkfs = root / "ckv-fsck", root / "ckv-mkfs"
-    run(mkfs, "--config", store, "--protect", store, "--dry-run",
-        failure="range overlaps protected store")
+    run(
+        mkfs,
+        "--config",
+        store,
+        "--protect",
+        store,
+        "--dry-run",
+        failure="range overlaps protected store",
+    )
     run(mkfs, "--config", store, "--dry-run", failure="nonzero target")
     run(fsck, "--config", store, "--repair", failure="--confirm-store")
-    run(fsck, "--config", store, "--repair", "--confirm-store", "bad",
-        failure="UUID does not match")
+    run(
+        fsck,
+        "--config",
+        store,
+        "--repair",
+        "--confirm-store",
+        "bad",
+        failure="UUID does not match",
+    )
     run(fsck, "--config", store)
     print("PASS format safety, read-only audit and store confirmation")
     for p in (ds, qw):
@@ -83,6 +133,7 @@ def test(root, uring, spdk):
     assert "missing=136" in copy(a, ds, "--dry-run")
     copy(a, ds)
     verify(a, ds)
+
     # Inspect cluster starts directly, without the C++ address map. A
     # symmetric bug in the reader and writer could pass a round trip.
     def prefix(key):
@@ -95,8 +146,11 @@ def test(root, uring, spdk):
             starts[f.read(64)] = offset
         first, second = starts[prefix(0)], starts[prefix(134)]
         assert first != second
-        for key, offset in ((133, first + 133 * stride),
-                            (134, second), (135, second + stride)):
+        for key, offset in (
+            (133, first + 133 * stride),
+            (134, second),
+            (135, second + stride),
+        ):
             f.seek(offset)
             assert f.read(64) == prefix(key)
     print("PASS independent raw cluster offsets for blocks 134/135/136")
@@ -148,7 +202,15 @@ def test(root, uring, spdk):
     wrong = profile("wrong", False)
     seed(wrong, 31, 1, "other")
     copy(wrong, qw, "--merge", failure="fingerprint differs")
-    run(tool, "delete", "--config", qw, "--confirm-name", "deepseek", failure="must match")
+    run(
+        tool,
+        "delete",
+        "--config",
+        qw,
+        "--confirm-name",
+        "deepseek",
+        failure="must match",
+    )
     run(tool, "delete", "--config", qw, "--confirm-name", "qwen")
     assert "pools=1" in run(tool, "list", "--config", ds)
     verify(ds, c, "--subset")
@@ -166,8 +228,15 @@ def test(root, uring, spdk):
         copy(q1, qw)
         os.environ["CKV_TEST_CRASH_DIRECTORY"] = point
         try:
-            run(tool, "delete", "--config", qw, "--confirm-name", "qwen",
-                failure=f"crashed {point} directory commit")
+            run(
+                tool,
+                "delete",
+                "--config",
+                qw,
+                "--confirm-name",
+                "qwen",
+                failure=f"crashed {point} directory commit",
+            )
         finally:
             del os.environ["CKV_TEST_CRASH_DIRECTORY"]
         report = run(tool, "list", "--config", store)
@@ -199,9 +268,11 @@ def test(root, uring, spdk):
 
     # Both catalog headers are in the same one-cluster super blob.
     with image.open("r+b", buffering=0) as f:
+
         def signature(pos):
             f.seek(pos)
             return f.read(8) == b"CCKVDIR3"
+
         base = next(pos for pos in range(0, 12 << 30, 1 << 30) if signature(pos))
         assert signature(base + (1 << 20))
         f.seek(base)
@@ -218,8 +289,15 @@ def test(root, uring, spdk):
         f.seek(base + (1 << 20))
         f.write(bytes(4096))
         run(tool, "list", "--config", ds, failure="both directory copies invalid")
-        run(fsck, "--config", store, "--repair", "--confirm-store", sid,
-            failure="both directory copies invalid")
+        run(
+            fsck,
+            "--config",
+            store,
+            "--repair",
+            "--confirm-store",
+            sid,
+            failure="both directory copies invalid",
+        )
     print("PASS directory recovery and refusal when both copies are invalid")
 
 

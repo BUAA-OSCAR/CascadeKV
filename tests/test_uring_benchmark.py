@@ -59,7 +59,9 @@ class Capacity(unittest.TestCase):
         for name, model in (("qwen2.5-14b", "qwen2.5"), ("deepseek-v2-lite", "deepseek")):
             for filename in templates(name):
                 cfg = replay.read(root / "examples" / name / filename)
-                cfg["io"]["staging_gib"] = 17  # Explicit instance budget survives backend selection.
+                cfg["io"]["staging_gib"] = (
+                    17  # Explicit instance budget survives backend selection.
+                )
                 cfg["io"]["chunk_sizing"] = {"file_only": True}
                 a, engine, env = configure(cfg, root, root, root / "sock", model)
                 other = select_storage(cfg, spdk)

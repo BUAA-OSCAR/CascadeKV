@@ -67,8 +67,8 @@ struct FileDevice final : FileBase {
     check(meta, "open metadata");
     pool.access.directory(meta);
     for (auto path : {"snapshot_A.dat", "snapshot_B.dat"}) {
-      int flags = (mode == PoolMode::Inspect ? O_RDONLY : O_RDWR) |
-                  O_CLOEXEC | O_NOFOLLOW;
+      int flags = (mode == PoolMode::Inspect ? O_RDONLY : O_RDWR) | O_CLOEXEC |
+                  O_NOFOLLOW;
       if (pool.fresh) flags |= O_CREAT | O_EXCL;
       copies.emplace_back(openat(meta, path, flags, 0600), path);
       auto fd = copies.back().fd;
@@ -91,7 +91,8 @@ struct FileDevice final : FileBase {
     }
   }
 #ifdef CKV_POOL_OFFLINE
-  void block(bool write, uint64_t id, size_t pos, void* data, size_t n) override {
+  void block(bool write, uint64_t id, size_t pos, void* data,
+             size_t n) override {
     pool.offline_io(profile, write, id, pos, data, n);
   }
 #endif
@@ -125,7 +126,8 @@ struct FileDevice final : FileBase {
   uint64_t runtime_id(uint64_t id) const override {
     // Older page snapshots packed TP above a 32-bit ID. Their high byte
     // is always zero, which is never a valid new page writer.
-    if (profile.pages() && !Profile::writer_tp(id) && Profile::page_tp(id >> 32))
+    if (profile.pages() && !Profile::writer_tp(id) &&
+        Profile::page_tp(id >> 32))
       id = Profile::pack_extent(id >> 32, uint32_t(id));
     return persistent_id(id);
   }
@@ -195,7 +197,8 @@ bool pristine(SnapshotDevice& device) {
   virgin.header_crc = seal(virgin);
   device.transfer(false, 0, &a, sizeof(a));
   device.transfer(false, Snapshot::page, &b, sizeof(b));
-  return !std::memcmp(&a, &virgin, sizeof(a)) && !std::memcmp(&b, &empty, sizeof(b));
+  return !std::memcmp(&a, &virgin, sizeof(a)) &&
+         !std::memcmp(&b, &empty, sizeof(b));
 }
 
 #endif

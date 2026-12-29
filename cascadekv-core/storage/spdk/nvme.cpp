@@ -224,7 +224,8 @@ struct ckv_io final : ckv::BlobDisk {
     if (spdk_nvme_probe(nullptr, this, probe, attach, nullptr))
       throw std::runtime_error("NVMe probe failed");
     write_bytes = cfg.write_bytes();
-    if (!media_only && !offline && write_bytes) write_base = map_zone(writes, write_bytes);
+    if (!media_only && !offline && write_bytes)
+      write_base = map_zone(writes, write_bytes);
     auto needed = ckv::BlobPool::size(cfg);
     for (auto& d : drives) {
       if (!d.ctrl || !(d.ns = spdk_nvme_ctrlr_get_ns(d.ctrl, 1)) ||
@@ -262,7 +263,8 @@ struct ckv_io final : ckv::BlobDisk {
     // The offline tool supplies its own BlobDisk to isolate metadata writes.
     if constexpr (media_only) return;
     addresses = reinterpret_cast<ckv::SPDKStorageAddress*>(
-        map_zone(address_zone, cfg.extent_count() * sizeof(*addresses) + sizeof(uint64_t)));
+        map_zone(address_zone,
+                 cfg.extent_count() * sizeof(*addresses) + sizeof(uint64_t)));
     if (spdk_process_is_primary()) {
       blobs = ckv::BlobPool::open(cfg, *this, addresses);
 #ifdef CKV_CUDA_CALIBRATION
@@ -394,7 +396,8 @@ struct ckv_io final : ckv::BlobDisk {
     if (seq >= CKV_MLA_WAITER - 1) return -EOVERFLOW;
     if (active.size() >= CKV_MAX_INFLIGHT) return -EAGAIN;
     const bool peer = pooled && rank >= 0 &&
-        ckv::shared_read_owner(block, writer, cfg.ranks, rank) != uint32_t(rank);
+                      ckv::shared_read_owner(block, writer, cfg.ranks, rank) !=
+                          uint32_t(rank);
     if (!write && rank >= 0 && !peer && active_reads >= cfg.read_qd)
       return -EAGAIN;
     // Only a confirmed empty pool permits primary scratch writes.
@@ -446,7 +449,8 @@ struct ckv_io final : ckv::BlobDisk {
         // A designated reader can arrive late or process blocks in a
         // different order. After 100 ms take over only an unclaimed piece.
         if (status == -ESTALE) {
-          if (elapsed < spdk_get_ticks_hz() / 10 || active_reads >= cfg.read_qd) {
+          if (elapsed < spdk_get_ticks_hz() / 10 ||
+              active_reads >= cfg.read_qd) {
             ++it;
             continue;
           }

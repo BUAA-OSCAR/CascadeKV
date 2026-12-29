@@ -52,6 +52,9 @@ or [ShareGPT replay](benchmarks/README.md#run-sharegpt) with
 [DeepSeek-V2-Lite](examples/deepseek-v2-lite/README.md).
 Compare CascadeKV, LMCache Disk and Mooncake SSD using the same requests.
 
+To populate a pool once and run queries against it later, see
+[Long Doc QA](benchmarks/long_doc_qa/README.md#fill-once-and-reuse-the-pool).
+
 ## Citation
 
 If you use CascadeKV in your research, please cite our FAST '27 paper.

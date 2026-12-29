@@ -20,7 +20,8 @@ inline void check_prior_header(const void* page, uint64_t pos, uint64_t start) {
   if (!bytes || crc != spdk_snapshot::crc(p, 4092))
     throw std::runtime_error("unverifiable earlier Blobstore: refusing mkfs");
   if (pos >= start || bytes > start - pos)
-    throw std::runtime_error("range overlaps an earlier SPDK Blobstore at byte " +
-                             std::to_string(pos) + " aggregate bytes=" + std::to_string(bytes));
+    throw std::runtime_error(
+        "range overlaps an earlier SPDK Blobstore at byte " +
+        std::to_string(pos) + " aggregate bytes=" + std::to_string(bytes));
 }
 }  // namespace ckv

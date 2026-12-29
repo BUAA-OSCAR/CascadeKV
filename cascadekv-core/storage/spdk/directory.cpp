@@ -44,13 +44,14 @@ struct Completion {
   }
   void wait(const Poll& poll) {
     while (!ready) poll();
-    if (error) throw std::system_error(-error, std::generic_category(), "SPDK catalog");
+    if (error)
+      throw std::system_error(-error, std::generic_category(), "SPDK catalog");
   }
 };
 
 void Directory::remember(Id id, uint64_t off) {
   check(off && off % cluster == 0 && off / cluster < cfg.store_gib &&
-        locations.insert(off).second && addresses.emplace(id, off).second,
+            locations.insert(off).second && addresses.emplace(id, off).second,
         "invalid or overlapping thick blob");
 }
 
@@ -74,21 +75,25 @@ void Directory::load() {
     check(header.store == other.store && header.version == other.version,
           "directory UUID or version mismatch");
     if (header.epoch == other.epoch)
-      check(!std::memcmp(&header, &other, sizeof(Header)), "divergent directory copies");
+      check(!std::memcmp(&header, &other, sizeof(Header)),
+            "divergent directory copies");
   }
   degraded = !a || !b || header.epoch != other.epoch;
   if (!a || (b && other.epoch > header.epoch)) {
     active = 1;
     static_cast<Image&>(*this) = std::move(alt);
   }
-  if (degraded) std::fprintf(stderr, "ckv: degraded directory, using generation %lu\n", header.epoch);
+  if (degraded)
+    std::fprintf(stderr, "ckv: degraded directory, using generation %lu\n",
+                 header.epoch);
   if (shared()) validate_space();
 }
 
 #ifdef CKV_POOL_OFFLINE
 UUID uuid() {
   UUID v{};
-  check(getrandom(v.data(), v.size(), 0) == ssize_t(v.size()), "getrandom failed");
+  check(getrandom(v.data(), v.size(), 0) == ssize_t(v.size()),
+        "getrandom failed");
   v[6] = (v[6] & 15) | 64;
   v[8] = (v[8] & 63) | 128;
   return v;
@@ -127,7 +132,8 @@ void Directory::publish() {
     if (!payload.empty()) io(true, off + page, payload.data(), payload.size());
     io(true, off, buf.data(), page);
     Image copy;
-    check(copy.read(off, io) && !std::memcmp(&copy.header, &header, sizeof(header)),
+    check(copy.read(off, io) &&
+              !std::memcmp(&copy.header, &header, sizeof(header)),
           "directory readback failed");
   }
 }
@@ -141,15 +147,18 @@ void Directory::format() {
   Completion c;
   spdk_bs_set_super(bs, root, Completion::done, &c);
   c.wait(poll);
-  std::printf("formatted store=%s size=%lu GiB\n", hex(header.store).c_str(), cfg.store_gib);
+  std::printf("formatted store=%s size=%lu GiB\n", hex(header.store).c_str(),
+              cfg.store_gib);
 }
 #endif
 }  // namespace detail
 
 Index open(const Profile& cfg, spdk_blob_store* bs,
-           const std::vector<SPDKStorageAddress>& found, SPDKStorageAddress* map,
-           std::string& tag, const Poll& poll, const Transfer& io) {
-  check(spdk_bs_get_cluster_size(bs) == cluster && spdk_bs_get_io_unit_size(bs) == page,
+           const std::vector<SPDKStorageAddress>& found,
+           SPDKStorageAddress* map, std::string& tag, const Poll& poll,
+           const Transfer& io) {
+  check(spdk_bs_get_cluster_size(bs) == cluster &&
+            spdk_bs_get_io_unit_size(bs) == page,
         "unexpected named store geometry");
   detail::Directory d(cfg, bs, poll, io);
   for (auto& a : found) d.remember(a.blob_id, a.logical);

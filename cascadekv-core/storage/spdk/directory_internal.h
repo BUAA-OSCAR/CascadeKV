@@ -35,7 +35,8 @@ struct Directory : Image {
   unsigned active = 0;
   bool degraded = false;
 
-  Directory(const Profile& p, spdk_blob_store* store, const Poll& fn, const Transfer& rw)
+  Directory(const Profile& p, spdk_blob_store* store, const Poll& fn,
+            const Transfer& rw)
       : cfg(p), bs(store), poll(fn), io(rw) {}
 
   void remember(Id id, uint64_t off);

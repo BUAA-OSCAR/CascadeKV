@@ -32,23 +32,35 @@ def configure(a, parser):
     if a.io_config and (not isinstance(profile, dict) or "backend" not in profile):
         parser.error("--io-config must be a standalone service profile with backend")
     a.backend = a.backend or profile.get("backend", "io_uring")
-    if a.backend not in ("io_uring", "spdk") or profile.get("backend", a.backend) != a.backend:
+    if (
+        a.backend not in ("io_uring", "spdk")
+        or profile.get("backend", a.backend) != a.backend
+    ):
         parser.error("backend does not match --io-config")
     if profile and (
-        profile.get("ranks") != 1 or sum(k in profile for k in ("capacity", "capacity_gib")) != 1
+        profile.get("ranks") != 1
+        or sum(k in profile for k in ("capacity", "capacity_gib")) != 1
     ):
         parser.error("use a TP=1 service profile with capacity or capacity_gib")
     if a.backend == "spdk":
         if a.ssd_dir or a.pool_dir or a.devices or "storage_path" in profile:
-            parser.error("SPDK devices belong in --io-config, omit file and Linux device options")
+            parser.error(
+                "SPDK devices belong in --io-config, omit file and Linux device options"
+            )
         if (
             not profile.get("store_gib")
             or not profile.get("devices")
             or profile.get("allow_raw_nvme") is not True
         ):
-            parser.error("SPDK needs --io-config for a formatted named store with allow_raw_nvme")
+            parser.error(
+                "SPDK needs --io-config for a formatted named store with allow_raw_nvme"
+            )
         name = a.pool_name or profile.get("pool_name")
-        if not name or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,95}", name) or name in (".", ".."):
+        if (
+            not name
+            or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,95}", name)
+            or name in (".", "..")
+        ):
             parser.error("specify a valid SPDK pool_name or --pool-name")
         profile["pool_name"] = name
     else:
@@ -57,7 +69,9 @@ def configure(a, parser):
         path = a.pool_dir or profile.get("storage_path")
         if path:
             if a.ssd_dir:
-                parser.error("use one pool location, omit --ssd-dir for an explicit path")
+                parser.error(
+                    "use one pool location, omit --ssd-dir for an explicit path"
+                )
             a.pool_dir = Path(path).expanduser().absolute()
             if a.pool_dir.is_symlink() or a.pool_dir.resolve() == Path("/"):
                 parser.error("choose a dedicated pool directory")

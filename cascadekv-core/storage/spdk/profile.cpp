@@ -76,9 +76,12 @@ void Profile::load_storage(Config cfg, const char* path) {
     store_gib = cfg.number("store_gib", 65536, 4);
     pool_name = cfg.text("pool_name");
     if (pool_name.empty() || pool_name.size() > 95 ||
-        pool_name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") != std::string::npos ||
+        pool_name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP"
+                                    "QRSTUVWXYZ0123456789-_.") !=
+            std::string::npos ||
         pool_name == "." || pool_name == ".." ||
-        pool_name.size() != size_t(json_object_get_string_len(cfg.field("pool_name", json_type_string))))
+        pool_name.size() != size_t(json_object_get_string_len(
+                                cfg.field("pool_name", json_type_string))))
       throw std::invalid_argument("invalid pool_name");
     if (!disk_bytes() || disk_bytes() > (1ull << 30))
       throw std::invalid_argument("KV block exceeds SPDK data cluster");
@@ -87,7 +90,7 @@ void Profile::load_storage(Config cfg, const char* path) {
   if (store_gib && capacity > (store_gib << 30) / disk_bytes())
     throw std::invalid_argument("capacity exceeds store_gib");
   if (capacity >
-          (UINT64_MAX - (offset_bytes * devices.size())) / block_bytes / ranks)
+      (UINT64_MAX - (offset_bytes * devices.size())) / block_bytes / ranks)
     throw std::invalid_argument("invalid NVMe geometry");
   // Offline calibration measures the devices directly. Leave sizing empty
   // until a complete set of measurements is available.

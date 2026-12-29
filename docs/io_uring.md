@@ -58,6 +58,9 @@ export LD_LIBRARY_PATH="$CKV_PREFIX/cascadekv${LD_LIBRARY_PATH:+:$LD_LIBRARY_PAT
 export PYTHONHASHSEED=0
 ```
 
+The [pool tools](pool.md) are installed alongside the service in
+`$CKV_PREFIX/bin`. Use `ckv-pool` from this directory for file pools.
+
 For a benchmark, continue to [Verify](#verify) and then choose a
 [model](#benchmarks). For a persistent service, continue with step 2.
 

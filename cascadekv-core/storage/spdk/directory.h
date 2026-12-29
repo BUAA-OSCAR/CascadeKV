@@ -15,6 +15,7 @@ struct Index {
   std::vector<uint64_t> blobs;
   uint64_t offset = 0;  // snapshot header offset in the first blob
 };
-Index open(const Profile&, spdk_blob_store*, const std::vector<SPDKStorageAddress>&,
-           SPDKStorageAddress*, std::string&, const Poll&, const Transfer&);
+Index open(const Profile&, spdk_blob_store*,
+           const std::vector<SPDKStorageAddress>&, SPDKStorageAddress*,
+           std::string&, const Poll&, const Transfer&);
 }  // namespace ckv::catalog

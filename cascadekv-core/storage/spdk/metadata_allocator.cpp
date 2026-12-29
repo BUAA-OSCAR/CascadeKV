@@ -25,13 +25,15 @@ void Directory::validate_space() {
   auto used = occupied();
   for (size_t i = 1; i < used.size(); ++i) {
     auto id = metadata_blob(i);
-    check(used[i] == (id != SPDK_BLOBID_INVALID), "inconsistent metadata extension map");
+    check(used[i] == (id != SPDK_BLOBID_INVALID),
+          "inconsistent metadata extension map");
     if (used[i]) claim(id);
   }
 }
 
 // Descriptors and snapshots can straddle nonadjacent physical blobs.
-void Directory::transfer(const Entry& e, bool write, uint64_t off, void* data, size_t n) {
+void Directory::transfer(const Entry& e, bool write, uint64_t off, void* data,
+                         size_t n) {
   const auto limit = shared() ? e.bytes : cluster;
   check(off <= limit && n <= limit - off, "outside pool metadata");
   if (shared()) off += e.meta;
@@ -62,7 +64,8 @@ void Directory::reserve(Entry& e, uint64_t data_count) {
   const auto free = spdk_bs_free_cluster_count(bs);
   check(data_count <= free, "not enough space for pool and metadata");
   if (!shared()) {
-    check(metadata_size(e.capacity) <= cluster, "pool index exceeds metadata blob");
+    check(metadata_size(e.capacity) <= cluster,
+          "pool index exceeds metadata blob");
     check(data_count < free && size(entries.size() + 1, 0) <= bank - page,
           "not enough space for pool and metadata");
     e.meta = allocate();
@@ -71,10 +74,12 @@ void Directory::reserve(Entry& e, uint64_t data_count) {
   e.bytes = metadata_size(e.capacity);
   const auto limit = cfg.store_gib * cluster;
   e.meta = first_fit(e.bytes, limit);
-  check(e.meta <= limit && e.bytes <= limit - e.meta, "metadata space exhausted");
+  check(e.meta <= limit && e.bytes <= limit - e.meta,
+        "metadata space exhausted");
   const auto last = (e.meta + e.bytes - 1) / cluster;
   if (extensions.size() < last) extensions.resize(last, SPDK_BLOBID_INVALID);
-  check(size(entries.size() + 1, extensions.size()) <= bank - page, "directory full");
+  check(size(entries.size() + 1, extensions.size()) <= bank - page,
+        "directory full");
   const auto first = std::max<uint64_t>(1, e.meta / cluster);
   uint64_t needed = 0;
   for (auto k = first; k <= last; ++k)

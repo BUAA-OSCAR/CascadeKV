@@ -40,9 +40,10 @@ the measured pool.
 | `fill` | Create a new pool and wait for a checkpoint | One pass over the documents |
 | `query` | Open an existing pool with committed blocks | Two shuffled passes without initialization or warmup |
 
-For split runs and SPDK, build and install [the pool tools](../../docs/pool.md)
-with `-DCKV_BUILD_POOL_TOOLS=ON`. Use the installation for the selected
-backend. Stop any service using the pool before running the benchmark.
+For split runs and SPDK, set `--ckv-prefix` to the installation directory
+for the selected backend. The benchmark uses the bundled
+[pool tools](../../docs/pool.md) to check or create the pool.
+Stop any service using the pool before running the benchmark.
 Keep the same model path, weights, tokenizer and connector settings.
 Query mode checks the saved index before starting the model. It skips the
 fill phase but retains normal connector behavior on a cache miss, including
@@ -98,7 +99,7 @@ experiment used OpenAI Python 2.8.0 and pandas 3.1.2.
 
 | `--system` | Server environment | Storage and host pool |
 | --- | --- | --- |
-| `cascadekv` | vLLM 0.18.0 and a matching CascadeKV build under `CKV_PREFIX` | The default file profile uses QD 32, 20 GiB staging and asynchronous restore. Custom profiles supply their own settings. DeepSeek defaults to high-priority CUDA scatter. The report records the restore mode used by the worker. |
+| `cascadekv` | vLLM 0.18.0 and a matching CascadeKV build under `CKV_PREFIX` | The default file profile uses a 512 GiB pool, QD 32, 20 GiB staging and asynchronous restore. Custom profiles supply their own settings. DeepSeek defaults to high-priority CUDA scatter. The report records the restore mode used by the worker. |
 | `lmcache` | vLLM 0.18.0 with LMCache 0.4.3 | LocalDisk, direct I/O requested, 48 GiB CPU pool |
 | `fast_file` | SGLang with HiCache FastFile (tested with 1.0.1) | 32 read workers, write_through, wait_complete, 39 GiB host pool. The wrapper preserves the fractional decimal GB setting and allows for the allocator's 10 GiB reserve. |
 

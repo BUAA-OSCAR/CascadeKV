@@ -38,9 +38,8 @@ class SPDKStorageMap {
   uint64_t runtime_id(uint64_t id) const {
     if (named) return checked(id);
     auto end = entries + count;
-    auto it = std::lower_bound(entries, end, id, [](auto& a, uint64_t x) {
-      return a.blob_id < x;
-    });
+    auto it = std::lower_bound(
+        entries, end, id, [](auto& a, uint64_t x) { return a.blob_id < x; });
     if (it == end || it->blob_id != id)
       throw std::runtime_error("unknown KVCache blob");
     return it - entries + 1;
@@ -74,7 +73,8 @@ struct BlobDisk {
 // The primary owns all Blobstore handles. Workers may use the immutable
 // cluster map until all I/O drains, before the primary unloads the store.
 struct BlobPool {
-  std::string snapshot_tag;  // Empty for CKV1, bound to store and pool UUIDs in CKV2.
+  std::string
+      snapshot_tag;  // Empty for CKV1, bound to store and pool UUIDs in CKV2.
   static uint64_t size(const Profile& cfg);
   static std::unique_ptr<BlobPool> open(const Profile&, BlobDisk&,
                                         SPDKStorageAddress* map,

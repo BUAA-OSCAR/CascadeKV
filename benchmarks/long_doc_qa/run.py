@@ -49,7 +49,9 @@ def options():
         choices=["io_uring", "spdk"],
         help="Defaults to profile backend or io_uring",
     )
-    parser.add_argument("--io-config", type=Path, help="TP=1 service io.json, required for SPDK")
+    parser.add_argument(
+        "--io-config", type=Path, help="TP=1 service io.json, required for SPDK"
+    )
     parser.add_argument("--pool-name", help="Named pool in an existing SPDK store")
     parser.add_argument("--pool-dir", type=Path, help="Exact io_uring pool directory")
     parser.add_argument("--model", choices=MODELS, required=True)
@@ -425,10 +427,14 @@ def run(a, b, out):
     if a.devices:
         device = (pool if a.phase == "query" else pool.parent).stat().st_dev
         mounted = f"{os.major(device)}:{os.minor(device)}"
-        if (Path("/sys/class/block") / a.devices[0] / "dev").read_text().strip() != mounted:
+        if (
+            Path("/sys/class/block") / a.devices[0] / "dev"
+        ).read_text().strip() != mounted:
             raise ValueError("First --devices entry must back the SSD directory")
     if b == "ck" and (a.phase != "full" or a.backend == "spdk") and not tool.is_file():
-        raise FileNotFoundError(f"Install CascadeKV with CKV_BUILD_POOL_TOOLS=ON: {tool}")
+        raise FileNotFoundError(
+            f"Missing {tool}. Check --ckv-prefix or reinstall CascadeKV for {a.backend}."
+        )
     if sp.check_output(
         [
             "nvidia-smi",
@@ -454,7 +460,9 @@ def run(a, b, out):
             {
                 "base": base,
                 "limit": base + 50 * Gi,
-                "backend_pool": staging_budget(out, io) if io else (39 if b == "sg" else 48) * Gi,
+                "backend_pool": staging_budget(out, io)
+                if io
+                else (39 if b == "sg" else 48) * Gi,
                 "allowance": 50 * Gi,
             },
         )

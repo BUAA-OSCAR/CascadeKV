@@ -42,7 +42,8 @@ class OfflinePool final : public PoolDevice, private BlobDisk {
   const uint64_t stride;
   const bool readonly;
   std::unique_ptr<OfflineMedia> media;
-  std::unique_ptr<void, decltype(&spdk_dma_free)> buffer{nullptr, spdk_dma_free};
+  std::unique_ptr<void, decltype(&spdk_dma_free)> buffer{nullptr,
+                                                         spdk_dma_free};
   std::vector<SPDKStorageAddress> addresses;
   const SPDKStorageMap mapping;
   std::deque<Op> pending;
@@ -50,7 +51,8 @@ class OfflinePool final : public PoolDevice, private BlobDisk {
   // Unload while the transport, completion queue and overlay are still alive.
   std::unique_ptr<BlobPool> blobs;
 
-  void submit(bool write, uint64_t off, void* data, size_t n, void* token) override {
+  void submit(bool write, uint64_t off, void* data, size_t n,
+              void* token) override {
     pending.push_back({write, off, data, n, token});
   }
   void poll_disk() override {
@@ -82,8 +84,10 @@ class OfflinePool final : public PoolDevice, private BlobDisk {
 
  public:
   OfflinePool(Profile& cfg, PoolMode mode)
-      : stride(cfg.disk_bytes()), readonly(mode == PoolMode::Inspect),
-        media(open_media(cfg)), addresses(cfg.extent_count()),
+      : stride(cfg.disk_bytes()),
+        readonly(mode == PoolMode::Inspect),
+        media(open_media(cfg)),
+        addresses(cfg.extent_count()),
         mapping(cfg, addresses.data()) {
     if (cfg.action == Profile::Action::Probe || cfg.create_blobstore) {
       buffer.reset(spdk_dma_malloc(window, 4096, nullptr));
@@ -91,13 +95,14 @@ class OfflinePool final : public PoolDevice, private BlobDisk {
       media->check_prefix(buffer.get());
       const auto bytes = BlobPool::size(cfg);
       // Hold the same exclusive claim through the scan and initialization.
-      for (uint64_t pos = 0; pos < bytes; ) {
+      for (uint64_t pos = 0; pos < bytes;) {
         size_t n = std::min<uint64_t>(window, bytes - pos);
         media->transfer(false, pos, buffer.get(), n);
         auto* data = static_cast<const unsigned char*>(buffer.get());
         if (std::any_of(data, data + n, [](unsigned char b) { return b != 0; }))
-          throw std::runtime_error("refusing nonzero target range at logical window " +
-                                   std::to_string(pos));
+          throw std::runtime_error(
+              "refusing nonzero target range at logical window " +
+              std::to_string(pos));
         pos += n;
       }
       std::printf("blank range checked bytes=%lu\n", bytes);
@@ -116,12 +121,15 @@ class OfflinePool final : public PoolDevice, private BlobDisk {
     if (write && readonly) throw std::logic_error("read-only snapshot");
     blobs->checkpoint(write, off, data, n);
   }
-  void block(bool write, uint64_t id, size_t pos, void* data, size_t n) override {
-    if (!id || id > addresses.size() || (write && readonly) || !n || n > window || pos >= stride || n > stride - pos)
+  void block(bool write, uint64_t id, size_t pos, void* data,
+             size_t n) override {
+    if (!id || id > addresses.size() || (write && readonly) || !n ||
+        n > window || pos >= stride || n > stride - pos)
       throw std::out_of_range("invalid offline blob transfer");
     if (!buffer) buffer.reset(spdk_dma_malloc(window, 4096, nullptr));
     if (!buffer) throw std::bad_alloc();
-    if (!addresses.at(id - 1).logical) throw std::runtime_error("unmapped data block");
+    if (!addresses.at(id - 1).logical)
+      throw std::runtime_error("unmapped data block");
     if (write) std::memcpy(buffer.get(), data, n);
     media->transfer(write, addresses.at(id - 1).logical + pos, buffer.get(), n);
     if (!write) std::memcpy(data, buffer.get(), n);
@@ -133,7 +141,7 @@ std::unique_ptr<PoolDevice> open_pool_device(Profile& cfg, PoolMode mode) {
   if (cfg.store_gib && mode == PoolMode::Create)
     cfg.action = Profile::Action::Create;
   cfg.create_blobstore = cfg.store_gib ? cfg.action == Profile::Action::Format
-                                      : mode == PoolMode::Create;
+                                       : mode == PoolMode::Create;
   cfg.calibration_file.clear();
   return std::make_unique<OfflinePool>(cfg, mode);
 }

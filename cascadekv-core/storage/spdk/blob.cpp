@@ -189,7 +189,10 @@ class Pool final : public BlobPool {
   }
   static void visit(void* ctx, spdk_blob* b, int rc) {
     auto& self = *static_cast<Pool*>(ctx);
-    if (rc || !b || self.found.size() > (self.cfg.store_gib ? self.cfg.store_gib : self.cfg.extent_count())) return;
+    if (rc || !b ||
+        self.found.size() >
+            (self.cfg.store_gib ? self.cfg.store_gib : self.cfg.extent_count()))
+      return;
     self.found.push_back({spdk_blob_get_id(b), ckv_blob_first_lba(b) * page});
   }
   void create_data() {
@@ -258,8 +261,9 @@ class Pool final : public BlobPool {
       spdk_bs_set_super(bs, id, Completion::finish, &publish);
       wait(publish, "publish CascadeKV index blob");
     } else {
-      auto it = std::find_if(found.begin(), found.end(),
-                             [&](auto& record) { return record.blob_id == id; });
+      auto it = std::find_if(found.begin(), found.end(), [&](auto& record) {
+        return record.blob_id == id;
+      });
       require(it != found.end(), "missing super blob");
       found.erase(it);
     }
@@ -285,7 +289,8 @@ class Pool final : public BlobPool {
     auto started = std::chrono::steady_clock::now();
     Context context(thread);
     const bool named = cfg.store_gib != 0;
-    if (named && cfg.create_blobstore != (cfg.action == Profile::Action::Format))
+    if (named &&
+        cfg.create_blobstore != (cfg.action == Profile::Action::Format))
       throw std::invalid_argument("use ckv-mkfs for a named store");
     found.reserve((named ? cfg.store_gib : cfg.extent_count()) + 1);
     const bool fresh = initialize_pool(cfg, dev.blockcnt, scratch.get(), buffer_bytes,
@@ -293,7 +298,7 @@ class Pool final : public BlobPool {
           require(!dev.sync(false, pos, scratch.get(), n), "Blobstore superblock read failed");
           if (named && cfg.create_blobstore) {
             auto* p = static_cast<unsigned char*>(scratch.get());
-            require(std::all_of(p, p + page, [](auto b){ return !b; }),
+            require(std::all_of(p, p + page, [](auto b) { return !b; }),
                     "refusing to format nonzero store header");
           }
         });
@@ -305,7 +310,8 @@ class Pool final : public BlobPool {
     opts.clear_method = BS_CLEAR_WITH_NONE;
     auto identity = named ? catalog::identity(cfg) : cfg.storage_identity();
     std::snprintf(
-        opts.bstype.bstype, sizeof(opts.bstype.bstype), named ? "CKV2-%08x" : "CKV1-%08x",
+        opts.bstype.bstype, sizeof(opts.bstype.bstype),
+        named ? "CKV2-%08x" : "CKV1-%08x",
         spdk_crc32c_update(identity.data(), identity.size(), UINT32_MAX));
     opts.iter_cb_fn = visit;
     opts.iter_cb_arg = this;
@@ -320,10 +326,15 @@ class Pool final : public BlobPool {
     dev.scanning = false;
     bs = c.bs;
     if (named) {
-      const auto span = catalog::open(cfg, bs, found, map, snapshot_tag,
-          [&] { dev.poll(); spdk_thread_poll(thread, 0, 0); },
+      const auto span = catalog::open(
+          cfg, bs, found, map, snapshot_tag,
+          [&] {
+            dev.poll();
+            spdk_thread_poll(thread, 0, 0);
+          },
           [&](bool write, uint64_t off, void* data, size_t bytes) {
-            require(!(off % page) && bytes && !(bytes % page) && bytes <= buffer_bytes,
+            require(!(off % page) && bytes && !(bytes % page) &&
+                        bytes <= buffer_bytes,
                     "invalid directory transfer");
             if (write) std::memcpy(scratch.get(), data, bytes);
             require(!dev.sync(write, off / page, scratch.get(), bytes / page),
@@ -455,7 +466,8 @@ void BlobPool::complete(void* token, int status) {
   cb->cb_fn(cb->channel, cb->cb_arg, status);
 }
 std::unique_ptr<BlobPool> BlobPool::open(const Profile& cfg, BlobDisk& disk,
-                                         SPDKStorageAddress* map, spdk_thread* owner) {
+                                         SPDKStorageAddress* map,
+                                         spdk_thread* owner) {
   auto p = std::make_unique<Pool>(cfg, disk, owner);
   p->init(map);
   return p;

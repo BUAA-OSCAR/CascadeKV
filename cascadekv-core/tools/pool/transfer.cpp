@@ -37,12 +37,14 @@ struct Channel {
             "incompatible transfer window");
     data = mmap(nullptr, PoolDevice::window, PROT_READ | PROT_WRITE, MAP_SHARED,
                 shared, 0);
-    if (data == MAP_FAILED) throw std::runtime_error("cannot map transfer buffer");
+    if (data == MAP_FAILED)
+      throw std::runtime_error("cannot map transfer buffer");
   }
   ~Channel() { munmap(data, PoolDevice::window); }
   void send(const std::string& s) {
     require(TEMP_FAILURE_RETRY(::send(fd, s.data(), s.size(), MSG_NOSIGNAL)) ==
-                ssize_t(s.size()), "cannot send to peer");
+                ssize_t(s.size()),
+            "cannot send to peer");
   }
   std::string get() {
     char buf[4096];
@@ -50,7 +52,9 @@ struct Channel {
     require(n > 0 && size_t(n) <= sizeof(buf), "peer failed or invalid packet");
     return {buf, size_t(n)};
   }
-  void expect(const char* value) { require(get() == value, "unexpected peer message"); }
+  void expect(const char* value) {
+    require(get() == value, "unexpected peer message");
+  }
 };
 
 using Page = std::array<char, Snapshot::page>;
@@ -94,7 +98,8 @@ struct Index {
       require(id && id <= cfg.capacity && refs.insert(id).second,
               "duplicate or invalid source extent");
       if (cfg.pages())
-        require(cfg.valid_writer(cfg.writer_tp(row.extent)), "invalid writer TP");
+        require(cfg.valid_writer(cfg.writer_tp(row.extent)),
+                "invalid writer TP");
     }
   }
 };
@@ -102,7 +107,8 @@ struct Index {
 uint64_t number(const std::string& v) {
   size_t end = 0;
   auto n = std::stoull(v, &end);
-  require(end == v.size() && std::to_string(n) == v, "invalid manifest integer");
+  require(end == v.size() && std::to_string(n) == v,
+          "invalid manifest integer");
   return n;
 }
 
@@ -152,25 +158,26 @@ struct Item {
 
 // Only equal keys written by different TP sizes need a CPU view in the
 // source writer's row order. Reuse the same rectangular plan as CUDA.
-void repack(const Profile& cfg, unsigned from, unsigned to,
-            const char* in, char* out) {
+void repack(const Profile& cfg, unsigned from, unsigned to, const char* in,
+            char* out) {
   const uint64_t rows = 2ull * cfg.layers * KVLayout::tokens;
   const auto bytes = cfg.disk_bytes() / to;
   for (unsigned rank = 0; rank < to; ++rank) {
     auto base = page_range(bytes, to, rank, from, 0, bytes).source;
-    int rc = plan_shard(from, to, rank, rows, bytes / rows, 0, bytes,
-        [&](const ShardCopy& c) {
+    int rc = plan_shard(
+        from, to, rank, rows, bytes / rows, 0, bytes, [&](const ShardCopy& c) {
           for (uint64_t i = 0; i < c.height; ++i)
-            std::memcpy(out + rank * bytes + (c.row + i) * c.dst_pitch + c.column,
-                        in + base + c.source + i * c.src_pitch, c.width);
+            std::memcpy(
+                out + rank * bytes + (c.row + i) * c.dst_pitch + c.column,
+                in + base + c.source + i * c.src_pitch, c.width);
           return 0;
         });
     require(!rc, "cannot compare writer TP layouts");
   }
 }
 
-void transfer(const Profile& cfg, PoolDevice& dev, Channel& ch, const Item& item,
-              size_t ordinal, Aligned& check) {
+void transfer(const Profile& cfg, PoolDevice& dev, Channel& ch,
+              const Item& item, size_t ordinal, Aligned& check) {
   const auto id = cfg.physical(item.row.extent);
   const auto bytes = cfg.disk_bytes();
   const auto writer = cfg.pages() ? cfg.writer_tp(item.row.extent) : 0;
@@ -190,9 +197,11 @@ void transfer(const Profile& cfg, PoolDevice& dev, Channel& ch, const Item& item
     ch.expect("data");
     if (!item.present) dev.block(true, id, pos, ch.data, n);
     if (!reordered) dev.block(false, id, pos, check.ptr, n);
-    auto* expected = reordered ? static_cast<char*>(reordered->ptr) + pos : check.ptr;
+    auto* expected =
+        reordered ? static_cast<char*>(reordered->ptr) + pos : check.ptr;
     if (std::memcmp(expected, ch.data, n))
-      throw std::runtime_error("payload mismatch at block " + std::to_string(ordinal));
+      throw std::runtime_error("payload mismatch at block " +
+                               std::to_string(ordinal));
     ch.send("next");
   }
 }
@@ -206,6 +215,7 @@ class FreeMap {
     require(cursor < used.size(), "pool allocation exhausted");
     return cursor++;
   }
+
  public:
   uint64_t version = 0;
   FreeMap(const Profile& cfg, const Rows& live)
@@ -218,7 +228,8 @@ class FreeMap {
   }
   void assign(Item& item, bool renumber) {
     item.row.slot = take(slots, slot);
-    item.row.extent = KVLayout::pack_extent(item.writer, 1ull + take(extents, extent));
+    item.row.extent =
+        KVLayout::pack_extent(item.writer, 1ull + take(extents, extent));
     if (renumber) {
       require(version < UINT64_MAX - 1, "version exhausted");
       item.row.version = ++version;
@@ -240,7 +251,8 @@ void destination(Profile& cfg, Channel& ch, const std::string& op) {
   require(plan || verify || merge || op == "copy", "invalid role");
   auto header = unpack(ch.get());
   require(header.size() == 4 && header[0] == "pool-v2" &&
-          header[1] == cfg.shape_id() && number(header[2]) == cfg.disk_bytes(),
+              header[1] == cfg.shape_id() &&
+              number(header[2]) == cfg.disk_bytes(),
           "incompatible KV layouts");
   auto count = number(header[3]);
   require(count && count <= cfg.capacity, "insufficient destination capacity");
@@ -251,16 +263,19 @@ void destination(Profile& cfg, Channel& ch, const std::string& op) {
   std::unordered_set<std::string> seen;
   for (auto& item : items) {
     auto fields = unpack(ch.get());
-    require(fields.size() == 3 && !fields[0].empty() && seen.insert(fields[0]).second,
+    require(fields.size() == 3 && !fields[0].empty() &&
+                seen.insert(fields[0]).second,
             "duplicate or invalid manifest key");
     item.row.key = fields[0];
     item.row.version = number(fields[1]);
     item.writer = number(fields[2]);
-    require(item.row.version && item.row.version != UINT64_MAX &&
+    require(
+        item.row.version && item.row.version != UINT64_MAX &&
             (cfg.pages() ? cfg.valid_writer(item.writer) : item.writer == 0),
-            "incompatible version or writer TP");
+        "incompatible version or writer TP");
   }
-  auto dev = open_pool_device(cfg, (verify || plan) ? PoolMode::Inspect : PoolMode::Import);
+  auto dev = open_pool_device(
+      cfg, (verify || plan) ? PoolMode::Inspect : PoolMode::Import);
   dev->page_tags = cfg.pages();
   bool fresh = pristine(*dev) || interrupted(*dev);
   require(fresh || merge || verify, "destination must be a fresh, unused pool");
@@ -288,12 +303,13 @@ void destination(Profile& cfg, Channel& ch, const std::string& op) {
     auto& old = it->second;
     if (verify && !subset)
       require(item.row.version == old.version &&
-              (!cfg.pages() || cfg.writer_tp(old.extent) == item.writer),
+                  (!cfg.pages() || cfg.writer_tp(old.extent) == item.writer),
               "version or writer TP differs");
     item.present = true;
     item.row = old;
   }
-  if (verify && !subset) require(rows.size() == count, "committed count differs");
+  if (verify && !subset)
+    require(rows.size() == count, "committed count differs");
   if (missing)
     require(rows.size() + missing <= Slots::target(cfg.capacity),
             "insufficient destination capacity including eviction reserve");
@@ -314,7 +330,8 @@ void destination(Profile& cfg, Channel& ch, const std::string& op) {
       // Normal recovery mirrors the latest committed mapping before older
       // references are reused. Never put the fresh-import marker on a live pool.
       auto synced = snap.load();
-      require(synced.size() == rows.size(), "destination changed during recovery");
+      require(synced.size() == rows.size(),
+              "destination changed during recovery");
     }
     for (size_t i = 0; i < items.size(); ++i) {
       if (items[i].present) continue;
@@ -333,23 +350,28 @@ void destination(Profile& cfg, Channel& ch, const std::string& op) {
     for (auto& row : published.rows) committed.emplace(row.key, row);
     for (auto& r : rows) {
       const auto& got = committed.at(r.key);
-      require(got.version == r.version && got.extent == r.extent && got.slot == r.slot,
+      require(got.version == r.version && got.extent == r.extent &&
+                  got.slot == r.slot,
               "incorrect published mapping");
     }
   }
   ch.send("done");
   std::printf("%s %lu blocks (%lu bytes)\n",
-              plan ? "planned" : verify ? "matched" : "processed", count,
-              count * cfg.disk_bytes());
+              plan     ? "planned"
+              : verify ? "matched"
+                       : "processed",
+              count, count * cfg.disk_bytes());
 }
 
 }  // namespace
 
-
-void pool_operation(ckv::Profile& cfg, const std::string& op, int socket, int shared) {
+void pool_operation(ckv::Profile& cfg, const std::string& op, int socket,
+                    int shared) {
   Channel ch(socket, shared);
-  if (op == "send" || op == "describe") source(cfg, ch);
-  else destination(cfg, ch, op);
+  if (op == "send" || op == "describe")
+    source(cfg, ch);
+  else
+    destination(cfg, ch, op);
 }
 void inspect_pool(ckv::Profile& cfg, bool strict) {
   auto dev = open_pool_device(cfg, PoolMode::Inspect);
@@ -359,8 +381,9 @@ void inspect_pool(ckv::Profile& cfg, bool strict) {
   } else {
     dev->page_tags = cfg.pages();
     Index idx(cfg, *dev);
-    std::printf("layout=%s block_bytes=%lu capacity=%u committed=%zu valid_bytes=%lu\n",
-                cfg.shape_id().c_str(), cfg.disk_bytes(), cfg.capacity, idx.rows.size(),
-                cfg.disk_bytes() * idx.rows.size());
+    std::printf(
+        "layout=%s block_bytes=%lu capacity=%u committed=%zu valid_bytes=%lu\n",
+        cfg.shape_id().c_str(), cfg.disk_bytes(), cfg.capacity, idx.rows.size(),
+        cfg.disk_bytes() * idx.rows.size());
   }
 }

@@ -385,7 +385,8 @@ class Directory {
     layout = cfg.identity();
     auto shards = cfg.shards();
     std::fprintf(stderr, "CascadeKV staging_budget_bytes=%lu source=%s\n",
-                 cfg.staging.total, cfg.staging.explicit_budget ? "profile" : "default");
+                 cfg.staging.total,
+                 cfg.staging.explicit_budget ? "profile" : "default");
     stage_slots = cfg.staging.writes;
     publication =
         std::make_unique<SharedTable>(stage_slots, shards, cfg.capacity);
@@ -488,8 +489,8 @@ class Directory {
           break;
         // A bounded pool must not grow on a burst. Existing readers
         // can still join a live slot. Return the longest usable prefix.
-        if (cfg.sparse_reads && cfg.staging.mla_slots &&
-            !e.stage && !e.flight && free_windows.empty())
+        if (cfg.sparse_reads && cfg.staging.mla_slots && !e.stage &&
+            !e.flight && free_windows.empty())
           break;
         if (e.stage) {
           if (!publication->staged(e.stage, e.version)) break;

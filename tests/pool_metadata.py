@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the production 1 GiB boundary using tiny, synthetic 4 KiB blocks."""
+
 import json
 import os
 from pathlib import Path
@@ -20,19 +21,22 @@ def corrupt_ranges(root, tool, store):
     # Give both mirrors valid CRCs but invalid geometry. The checker must
     # reject these before reading a descriptor or reclaiming any blob.
     def checksum(data):
-        crc = 0xffffffff
+        crc = 0xFFFFFFFF
         for b in data:
             crc ^= b
             for _ in range(8):
-                crc = (crc >> 1) ^ (0x82f63b78 if crc & 1 else 0)
-        return crc ^ 0xffffffff
+                crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
+        return crc ^ 0xFFFFFFFF
 
     with (root / "meta.img").open("r+b", buffering=0) as f:
+
         def read(off, n):
             f.seek(off)
             return f.read(n)
 
-        base = next(i << 30 for i in range(STORE_GIB) if read(i << 30, 8) == b"CCKVDIR3")
+        base = next(
+            i << 30 for i in range(STORE_GIB) if read(i << 30, 8) == b"CCKVDIR3"
+        )
         offsets = [base, base + (1 << 20)]
         original = read(base, 8192)
         assert read(offsets[1], 8192) == original
@@ -68,17 +72,39 @@ def test(root, uring, spdk):
     (root / "ckv-pool-io_uring").symlink_to(uring / "ckv-pool-io_uring")
     cpus = sorted(os.sched_getaffinity(0))
     model = root / "model.json"
-    model.write_text(json.dumps(dict(num_hidden_layers=1, num_attention_heads=1,
-                                     num_key_value_heads=1, head_dim=4)))
-    device = dict(backend="spdk", store_gib=STORE_GIB, offset_mib=1, snapshot_core=cpus[1],
-                  allow_raw_nvme=True, shm_id=111, devices=["0000:00:00.0"])
+    model.write_text(
+        json.dumps(
+            dict(
+                num_hidden_layers=1,
+                num_attention_heads=1,
+                num_key_value_heads=1,
+                head_dim=4,
+            )
+        )
+    )
+    device = dict(
+        backend="spdk",
+        store_gib=STORE_GIB,
+        offset_mib=1,
+        snapshot_core=cpus[1],
+        allow_raw_nvme=True,
+        shm_id=111,
+        devices=["0000:00:00.0"],
+    )
     store = root / "store.json"
     store.write_text(json.dumps(device))
 
     def profile(name, count, raw=True):
         p = root / (name + ".json")
-        d = dict(cores=cpus[:1], ranks=1, snapshot_core=cpus[1], capacity=count,
-                 model_config=str(model), read_priority=False, auto_calibrate=False)
+        d = dict(
+            cores=cpus[:1],
+            ranks=1,
+            snapshot_core=cpus[1],
+            capacity=count,
+            model_config=str(model),
+            read_priority=False,
+            auto_calibrate=False,
+        )
         if raw:
             d.update(device, pool_name=name)
         else:
@@ -95,8 +121,12 @@ def test(root, uring, spdk):
     def report(blobs, free):
         s = run(tool, "list", "--config", store)
         assert f"metadata_blobs={blobs} " in s and f"free_gib={free} orphans=0" in s, s
-        return {name: (int(off), int(n)) for name, off, n in
-                re.findall(r"^pool=(\S+) .* metadata_offset=(\d+) metadata_bytes=(\d+)", s, re.M)}
+        return {
+            name: (int(off), int(n))
+            for name, off, n in re.findall(
+                r"^pool=(\S+) .* metadata_offset=(\d+) metadata_bytes=(\d+)", s, re.M
+            )
+        }
 
     run(tool, "mkfs", "--config", store, "--create-blobstore")
     report(1, FREE)
@@ -159,7 +189,9 @@ def test(root, uring, spdk):
     report(1, FREE - 15)
     delete(pad)
     report(1, FREE)
-    print("PASS cross-blob snapshot I/O, reuse, peer isolation and extension reclamation")
+    print(
+        "PASS cross-blob snapshot I/O, reuse, peer isolation and extension reclamation"
+    )
 
     # Leave a hole between two live regions. The final pool's snapshots
     # must remain at the same offset, even when the hole gets a new Blob ID.

@@ -22,8 +22,8 @@ struct FileMedia final : OfflineMedia {
     if (cfg.create_blobstore) flags |= O_CREAT | O_EXCL;
     fd = open(file, flags, 0600);
     struct stat st{};
-    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) ||
-        st.st_nlink != 1 || st.st_uid != geteuid() || flock(fd, LOCK_EX | LOCK_NB))
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+        st.st_uid != geteuid() || flock(fd, LOCK_EX | LOCK_NB))
       throw std::runtime_error("bad test image");
     off_t bytes = BlobPool::size(cfg);
     if (cfg.create_blobstore ? ftruncate(fd, bytes) : st.st_size != bytes)
@@ -47,14 +47,16 @@ struct FileMedia final : OfflineMedia {
     // Crash injection is only in the private-file test transport. Kill the
     // process without closing the Blobstore, on either side of publication.
     const char* stop = std::getenv("CKV_TEST_CRASH_DIRECTORY");
-    bool header = stop && write && n == 4096 && (!std::memcmp(p, "CCKVDIR2", 8) ||
-                                         !std::memcmp(p, "CCKVDIR3", 8));
+    bool header =
+        stop && write && n == 4096 &&
+        (!std::memcmp(p, "CCKVDIR2", 8) || !std::memcmp(p, "CCKVDIR3", 8));
     if (header && !std::strcmp(stop, "before")) {
       std::fprintf(stderr, "crashed before directory commit\n");
       _exit(82);
     }
     auto done = write ? pwrite(fd, p, n, off) : pread(fd, p, n, off);
-    if (done != ssize_t(n)) throw std::runtime_error("short test image transfer");
+    if (done != ssize_t(n))
+      throw std::runtime_error("short test image transfer");
     if (write && n == 4096 && std::getenv("CKV_TEST_CRASH_SNAPSHOT") &&
         !std::memcmp(p, "CCKBLOB1", 8)) {
       std::fprintf(stderr, "crashed after first snapshot header\n");

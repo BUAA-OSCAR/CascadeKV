@@ -30,7 +30,9 @@ root.update(completions_mode=True, OUTPUT_FILE="answers.txt", visualize=False, e
 raw = mod["test_long_document_qa"]
 orig = AsyncCompletions.create
 invoice = []
-phases = {"full": ["init", "warmup", "query"], "fill": ["warmup"], "query": ["query"]}[mode]
+phases = {"full": ["init", "warmup", "query"], "fill": ["warmup"], "query": ["query"]}[
+    mode
+]
 phase = ""
 order = []
 
@@ -185,10 +187,14 @@ async def split_run():
     prompts = documents(args.num_documents, args.document_length)
     if mode == "query":
         random.seed(args.shuffle_seed)
-        prompts = mod["repeat_prompts"](prompts, args.repeat_count, mode=args.repeat_mode)
+        prompts = mod["repeat_prompts"](
+            prompts, args.repeat_count, mode=args.repeat_mode
+        )
         prompts, _ = mod["add_cache_misses"](prompts, args.hit_miss_ratio)
         metric("before_query")
-    async with AsyncOpenAI(base_url=mod["get_url_from_args"](args), timeout=None) as client:
+    async with AsyncOpenAI(
+        base_url=mod["get_url_from_args"](args), timeout=None
+    ) as client:
         results = await measured(
             client=client,
             model=m,

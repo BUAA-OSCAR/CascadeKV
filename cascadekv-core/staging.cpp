@@ -23,15 +23,15 @@ StagingPlan StagingPlan::make(const KVLayout& kv, Config cfg) {
   constexpr auto limits = StorageOptions::staging_limits;
   StagingPlan plan;
   plan.explicit_budget = cfg.has("staging_gib");
-  const auto gib = plan.explicit_budget ? cfg.number("staging_gib", 1024)
-                                        : 20u * kv.ranks;
+  const auto gib =
+      plan.explicit_budget ? cfg.number("staging_gib", 1024) : 20u * kv.ranks;
   plan.total = uint64_t(gib) << 30;
   const auto block_bytes = kv.block_bytes;
   const auto stride = block_bytes * kv.shards();
   const auto alignment = limits.alignment;
-  plan.writes = std::min<uint64_t>(
-      stage_count(kv.capacity, block_bytes, kv.shards()),
-      (plan.total - limits.header) / 2 / stride);
+  plan.writes =
+      std::min<uint64_t>(stage_count(kv.capacity, block_bytes, kv.shards()),
+                         (plan.total - limits.header) / 2 / stride);
   auto& fixed = plan.shared_bytes;
   fixed = round_up(plan.writes * stride, alignment) + limits.header;
   if (!plan.writes || fixed >= plan.total)
@@ -44,13 +44,12 @@ StagingPlan StagingPlan::make(const KVLayout& kv, Config cfg) {
     const auto remaining = plan.total - fixed;
     const auto one = limits.read_span(block_bytes, 1);
     if (remaining < minimum + one)
-      throw std::invalid_argument(
-          "staging_gib too small for shared MLA reads");
+      throw std::invalid_argument("staging_gib too small for shared MLA reads");
     const auto limit =
         std::min(remaining - minimum, std::max(one, remaining / 2));
-    plan.mla_slots = std::min<uint64_t>(
-        plan.mla_slots,
-        limit / alignment * alignment / limits.read_stride(block_bytes));
+    plan.mla_slots =
+        std::min<uint64_t>(plan.mla_slots, limit / alignment * alignment /
+                                               limits.read_stride(block_bytes));
     fixed += limits.read_span(block_bytes, plan.mla_slots);
   }
   if (StorageOptions::sparse_reads && kv.primary_only()) {
@@ -58,7 +57,8 @@ StagingPlan StagingPlan::make(const KVLayout& kv, Config cfg) {
       throw std::invalid_argument(
           "MLA reads always alternate ranks; remove mla_balanced_reads=false");
     if (cfg.has("mla_read_pool_mib")) {
-      const auto requested = uint64_t(cfg.number("mla_read_pool_mib", 497664)) << 20;
+      const auto requested = uint64_t(cfg.number("mla_read_pool_mib", 497664))
+                             << 20;
       const auto slots =
           std::min<uint64_t>(kv.capacity, requested / block_bytes);
       if (!slots || slots > 65536)

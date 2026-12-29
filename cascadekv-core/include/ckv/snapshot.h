@@ -22,7 +22,8 @@ struct SnapshotDevice {
   virtual void release_split(uint64_t) {}
   bool page_tags = false;
   std::string snapshot_tag;
-  bool strict_check = false;  // Offline check reports degraded mirrors without repairing.
+  bool strict_check =
+      false;  // Offline check reports degraded mirrors without repairing.
   virtual void prepare_splits(uint32_t) {}
   // After a durable save, leave only safe-to-reuse slots in the batch.
   // Return true if another checkpoint is needed to release older references.

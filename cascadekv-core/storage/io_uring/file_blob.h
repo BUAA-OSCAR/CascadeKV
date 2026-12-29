@@ -66,7 +66,8 @@ struct Pool {
   std::string stage_name;
   Fd stage;
   bool fresh = false, created_stage = false;
-  Pool(Profile&, const std::string& name, bool owner, PoolMode mode = PoolMode::Live);
+  Pool(Profile&, const std::string& name, bool owner,
+       PoolMode mode = PoolMode::Live);
   void offline_io(const Profile&, bool, uint64_t, size_t, void*, size_t);
   ~Pool();
 };

@@ -64,7 +64,11 @@ def analyze(d, primary, phase):
     if phase == "full":
         log = (d / "client.log").read_text()
         j = json.loads(
-            next(line for line in log.splitlines() if line.startswith('{"query_ttft_per_prompt"'))
+            next(
+                line
+                for line in log.splitlines()
+                if line.startswith('{"query_ttft_per_prompt"')
+            )
         )
         duration = j["query_round_time_per_prompt"] * n
     else:
@@ -173,7 +177,9 @@ def analyze(d, primary, phase):
 
 
 def mla_restore(log):
-    match = re.search(r"MLA restore=(scatter|batch_dma)\b[^\n]*?\bstreams=(\d+) depth=(\d+)\b", log)
+    match = re.search(
+        r"MLA restore=(scatter|batch_dma)\b[^\n]*?\bstreams=(\d+) depth=(\d+)\b", log
+    )
     if not match:
         raise ValueError("Missing MLA restore mode and queue settings in engine.log")
     mode, streams, depth = match.groups()
@@ -197,7 +203,9 @@ def verify(d, require_status):
         cfg["shuffle_seed"],
     )
     for stage, expected in (("warmup", warm), ("query", query)):
-        if (phase == "query" and stage == "warmup") or (phase == "fill" and stage == "query"):
+        if (phase == "query" and stage == "warmup") or (
+            phase == "fill" and stage == "query"
+        ):
             continue
         usages = get(d / (stage + "-usage.json"))
         assert all(x["usage"]["prompt_tokens"] >= 32768 for x in usages)
@@ -253,7 +261,9 @@ def verify(d, require_status):
         assert r["primary_read_bytes"] > Gi and (
             not members or r["member_read_bytes"] == r["primary_read_bytes"]
         )
-        r["disk_vs_process_delta_bytes"] = r["primary_read_bytes"] - r["proc_read_bytes"]
+        r["disk_vs_process_delta_bytes"] = (
+            r["primary_read_bytes"] - r["proc_read_bytes"]
+        )
         assert abs(r["disk_vs_process_delta_bytes"]) < 100 * 2**20
         r["device_read_GiB"] = r["primary_read_bytes"] / Gi
         r["device_write_GiB"] = r["device_writes"][primary] / Gi
@@ -285,7 +295,9 @@ def verify(d, require_status):
         r["storage_backend"] = io["backend"]
         r["read_qd"] = io.get("read_qd", 32)
         if (not primary or phase == "query") and not r.get("native_read_bytes"):
-            raise ValueError("No CascadeKV reads during query, check pool and input identity")
+            raise ValueError(
+                "No CascadeKV reads during query, check pool and input identity"
+            )
         if r.get("native_read_bytes"):
             r["native_read_GiB_sec"] = r["native_read_bytes"] / Gi / r["query_s"]
         details = [
@@ -315,7 +327,9 @@ def verify(d, require_status):
     r["benchmark_sha256"] = p["sha256"]
     r["warmup_including_drain_s"] = r.pop("warmup_s")
     if phase == "full":
-        r["warmup_s"] = get(d / "warmup-after.json")["mono"] - get(d / "warmup-before.json")["mono"]
+        r["warmup_s"] = (
+            get(d / "warmup-after.json")["mono"] - get(d / "warmup-before.json")["mono"]
+        )
         r["warmup_hash"] = hashlib.sha256(" ".join(warm).encode()).hexdigest()
         if primary:
             r["warmup_io_GiB_before_drain"] = {
@@ -339,7 +353,9 @@ def report(paths, *, require_status=True):
     for model in {r["model"] for r in results}:
         group = [r for r in results if r["model"] == model]
         for key in ("warmup_hash", "input_hash", "input_tokens"):
-            assert len({r[key] for r in group if key in r}) <= 1, f"{model}: mismatched {key}"
+            assert len({r[key] for r in group if key in r}) <= 1, (
+                f"{model}: mismatched {key}"
+            )
     return {
         "benchmark": "LMCache Long Doc QA",
         "workload": "S3",

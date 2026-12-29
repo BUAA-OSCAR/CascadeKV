@@ -21,8 +21,18 @@ struct StorageOptions {
   uint32_t shm_id = 0;
   uint64_t offset_bytes = 0;
   // Nonzero for the named-pool format. Only the offline tool changes the catalog.
-  enum class Action { Open, Format, List, Create, Delete, Check,
-                      Probe, Audit, Repair, Reclaim };
+  enum class Action {
+    Open,
+    Format,
+    List,
+    Create,
+    Delete,
+    Check,
+    Probe,
+    Audit,
+    Repair,
+    Reclaim
+  };
   std::string confirm_store;
   uint64_t confirm_orphans = 0;
   Action action = Action::Open;

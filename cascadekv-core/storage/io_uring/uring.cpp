@@ -135,7 +135,8 @@ struct ckv_io {
     auto where = ckv::file::locate(id, cfg.disk_bytes());
     uint64_t logical = len;
     uint32_t* fence = nullptr;
-    const bool peer = (pooled || split) &&
+    const bool peer =
+        (pooled || split) &&
         ckv::shared_read_owner(id, writer, cfg.ranks, rank) != rank;
     if (split) {
       // MLA consumers all use the same bytes. GQA consumers instead

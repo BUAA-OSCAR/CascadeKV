@@ -55,7 +55,7 @@ target GPU, see [CUDA architecture](configuration.md#choose-the-gpu-architecture
 
 ```bash
 python -m pip install '.[vllm]'
-command -v ckv-meta
+command -v ckv-meta ckv-pool ckv-pool-spdk
 ```
 
 ### 2. Configure the cache
@@ -95,12 +95,15 @@ before creating it.
 
 ### 3. Start the services for the first time
 
-Already have a [named store](pool.md#prepare-a-named-spdk-store)? Start
-`ckv-meta` with the model profile and no creation flag.
+**Terminal 1.** For an existing pool, skip the creation command and use
+the [restart command](#5-restart-and-check-the-cache-hit). For a
+[named store](pool.md#prepare-a-named-spdk-store), use the model profile
+with `store_gib` and `pool_name`. Create any missing pool with
+[`ckv-pool create`](pool.md#create-a-pool-for-each-model) before starting
+the service.
 
-**Terminal 1.** Create a new pool on the dedicated SSD. Leave `ckv-meta`
-running. Use `--create-blobstore` only once. For an existing pool, use
-the [restart command](#5-restart-and-check-the-cache-hit).
+Only run the following command once, on a new, dedicated single-pool
+range. Leave `ckv-meta` running.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ckv-meta --create-blobstore "$conf/io.json" "$conf/metadata.sock"

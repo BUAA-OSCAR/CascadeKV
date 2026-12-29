@@ -41,8 +41,10 @@ Edit `io.json` for a service. For CascadeKV benchmarks, edit the
 
 ### Size the cache
 
-The service and benchmark templates use the same budgets for each
-tensor parallelism (TP) size. Both values cover the entire TP group.
+The service, offline vLLM and ShareGPT templates use the budgets below.
+Both values cover the entire tensor parallelism (TP) group. The separate
+[Long Doc QA runner](../benchmarks/long_doc_qa/README.md#fill-once-and-reuse-the-pool)
+defaults to a 512 GiB file pool unless you supply a service profile.
 
 | Setting | One GPU (TP=1) | Two GPUs (TP=2) |
 | --- | ---: | ---: |
@@ -182,9 +184,11 @@ on your host to choose local CPUs.
 
 ### Schedule I/O
 
-`read_qd` limits outstanding operations **per worker**. A single
-application operation can become several device requests. Use
-`read_priority` to favor prefix restores over writes.
+`read_qd` limits outstanding reads **per worker**. A worker waiting for
+a peer's data uses no read credit. If it takes over an unclaimed read,
+that read counts toward the same limit. SPDK can split
+one read into several NVMe commands. Use `read_priority` to favor
+prefix restores over writes.
 
 | Setting | io_uring | SPDK |
 | --- | --- | --- |

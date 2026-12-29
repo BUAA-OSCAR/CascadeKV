@@ -145,8 +145,8 @@ Pool::Pool(Profile& cfg, const std::string& name, bool owner, PoolMode mode)
     const auto bytes = blocks * stride;
     char file[64];
     snprintf(file, sizeof(file), "blob_%06lu.dat", i);
-    auto flags = (mode == PoolMode::Inspect ? O_RDONLY : O_RDWR) |
-                 O_CLOEXEC | O_NOFOLLOW | O_DIRECT;
+    auto flags = (mode == PoolMode::Inspect ? O_RDONLY : O_RDWR) | O_CLOEXEC |
+                 O_NOFOLLOW | O_DIRECT;
     if (fresh) flags |= O_CREAT | O_EXCL;
     files.emplace_back(openat(data, file, flags, 0600), file);
     if (fresh) allocate(files.back(), bytes);

@@ -5,7 +5,10 @@
 
 #include <stdexcept>
 
-#define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (0)
+#define CHECK(x)                            \
+  do {                                      \
+    if (!(x)) throw std::runtime_error(#x); \
+  } while (0)
 
 namespace {
 constexpr uint64_t sector = 4096, chunk = 256 * 1024, stripe_sectors = 32;
@@ -23,21 +26,26 @@ bool hold = false, fail_reads = false;
 std::vector<unsigned char> seen;
 }  // namespace
 
-extern "C" uint64_t spdk_get_ticks() { return ticks; }
-extern "C" uint64_t spdk_get_ticks_hz() { return 1000; }
+extern "C" uint64_t spdk_get_ticks() {
+  return ticks;
+}
+extern "C" uint64_t spdk_get_ticks_hz() {
+  return 1000;
+}
 extern "C" int spdk_nvme_ns_cmd_read(spdk_nvme_ns* ns, spdk_nvme_qpair* qp,
                                      void*, uint64_t lba, uint32_t count,
                                      spdk_nvme_cmd_cb cb, void* ctx, uint32_t) {
   unsigned d = ns == reinterpret_cast<spdk_nvme_ns*>(&disks[1]);
   CHECK(ns == reinterpret_cast<spdk_nvme_ns*>(&disks[d]));
   CHECK(count && lba % stripe_sectors + count <= stripe_sectors);
-  auto start = (lba / stripe_sectors * 2 + d) * stripe_sectors + lba % stripe_sectors;
+  auto start =
+      (lba / stripe_sectors * 2 + d) * stripe_sectors + lba % stripe_sectors;
   for (uint64_t i = start; i < start + count; ++i) CHECK(++seen.at(i) == 1);
   reinterpret_cast<Queue*>(qp)->pending.push_back({cb, ctx});
   return 0;
 }
 extern "C" int32_t spdk_nvme_qpair_process_completions(spdk_nvme_qpair* qp,
-                                                        uint32_t) {
+                                                       uint32_t) {
   if (hold) return 0;
   auto& pending = reinterpret_cast<Queue*>(qp)->pending;
   int32_t n = pending.size();
@@ -90,7 +98,8 @@ void exercise(bool mla) {
       drive.sector = sector;
       drive.limit = stripe_sectors * sector;
       drive.ns = reinterpret_cast<spdk_nvme_ns*>(&disks[d]);
-      drive.read = drive.write = reinterpret_cast<spdk_nvme_qpair*>(&ranks[r].queues[d]);
+      drive.read = drive.write =
+          reinterpret_cast<spdk_nvme_qpair*>(&ranks[r].queues[d]);
     }
   }
   auto send = [&](unsigned r, unsigned block, uint64_t pos, uint64_t gen,
@@ -98,7 +107,8 @@ void exercise(bool mla) {
     uint64_t id = 0;
     auto ref = mla ? block : ckv::Profile::pack_extent(1, block);
     int rc = ranks[r].io.submit(false, ref, ckv::flight_id(gen, slot),
-                             slot * disk_bytes + pos, pos, std::min(chunk, bytes - pos), &id);
+                                slot * disk_bytes + pos, pos,
+                                std::min(chunk, bytes - pos), &id);
     if (!rc) CHECK(bool(id & CKV_MLA_WAITER) == waiter);
     return rc;
   };
@@ -136,7 +146,8 @@ void exercise(bool mla) {
   CHECK(!poll(0, false) && ranks[0].io.read_bytes == before + physical_chunk);
   ++ticks;
   CHECK(!poll(0, false));
-  std::fprintf(stderr, "%s QD=2, active reads at takeover: %lu\n", mla ? "MLA" : "Qwen",
+  std::fprintf(stderr, "%s QD=2, active reads at takeover: %lu\n",
+               mla ? "MLA" : "Qwen",
                (ranks[0].io.read_bytes.load() - before) / physical_chunk);
   CHECK(ranks[0].io.read_bytes == before + 2 * physical_chunk);
   CHECK(send(0, 2, chunk, 5, 1, false) == -EAGAIN);

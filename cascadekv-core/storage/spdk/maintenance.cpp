@@ -6,8 +6,9 @@ namespace ckv::catalog::detail {
 // Only the offline target links administrative operations. All descriptors
 // and blob ownership claims have been checked before manage() is called.
 void Directory::describe(const Entry& e, size_t blobs) const {
-  std::printf("pool=%s uuid=%s layout=%s capacity=%lu block_bytes=%lu blobs=%zu",
-              e.name, hex(e.uuid).c_str(), e.layout, e.capacity, e.stride, blobs);
+  std::printf(
+      "pool=%s uuid=%s layout=%s capacity=%lu block_bytes=%lu blobs=%zu",
+      e.name, hex(e.uuid).c_str(), e.layout, e.capacity, e.stride, blobs);
   if (shared())
     std::printf(" metadata_offset=%lu metadata_bytes=%lu", e.meta, e.bytes);
   std::putchar('\n');
@@ -16,8 +17,10 @@ void Directory::describe(const Entry& e, size_t blobs) const {
 bool Directory::manage(size_t selected) {
   const auto orphans = addresses.size() - referenced.size();
   const bool maintenance = cfg.action == Action::Audit ||
-      cfg.action == Action::Repair || cfg.action == Action::Reclaim;
-  if (cfg.action == Action::List || cfg.action == Action::Check || maintenance || orphans)
+                           cfg.action == Action::Repair ||
+                           cfg.action == Action::Reclaim;
+  if (cfg.action == Action::List || cfg.action == Action::Check ||
+      maintenance || orphans)
     std::printf("store=%s generation=%lu pools=%zu free_gib=%lu orphans=%zu\n",
                 hex(header.store).c_str(), header.epoch, entries.size(),
                 spdk_bs_free_cluster_count(bs), orphans);
@@ -25,7 +28,8 @@ bool Directory::manage(size_t selected) {
     if (shared()) {
       size_t count = 1;
       for (auto id : extensions) count += id != SPDK_BLOBID_INVALID;
-      std::printf("directory_version=3 metadata_blobs=%zu (including super)\n", count);
+      std::printf("directory_version=3 metadata_blobs=%zu (including super)\n",
+                  count);
     } else {
       std::printf("directory_version=2 dedicated metadata blobs\n");
     }
@@ -37,14 +41,17 @@ bool Directory::manage(size_t selected) {
     if (cfg.action == Action::Audit) {
       check(!degraded && !orphans, "directory needs attention");
     } else {
-      check(cfg.confirm_store == hex(header.store), "store UUID does not match");
+      check(cfg.confirm_store == hex(header.store),
+            "store UUID does not match");
       if (cfg.action == Action::Repair) {
         if (degraded) publish();
         std::printf("directory %s generation=%lu orphans=%zu\n",
                     degraded ? "repaired" : "healthy", header.epoch, orphans);
       } else {
-        check(!degraded, "repair both directory copies before reclaiming blobs");
-        check(orphans && orphans == cfg.confirm_orphans, "orphan count changed");
+        check(!degraded,
+              "repair both directory copies before reclaiming blobs");
+        check(orphans && orphans == cfg.confirm_orphans,
+              "orphan count changed");
         for (auto& pair : addresses)
           if (!referenced.count(pair.first)) release(pair.first);
         std::printf("reclaimed=%zu\n", orphans);

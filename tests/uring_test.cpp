@@ -269,7 +269,8 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
       return false;
     };
     REQUIRE(invalid({{0, 1, "bad-tp", (3ull << 56) | 1}}));
-    REQUIRE(invalid({{0, 1, "reserved", Profile::pack_extent(1, 1) | (1ull << 32)}}));
+    REQUIRE(invalid(
+        {{0, 1, "reserved", Profile::pack_extent(1, 1) | (1ull << 32)}}));
     REQUIRE(invalid({{0, 1, "no-tp", 1}}));
     REQUIRE(invalid(
         {{0, 1, "a", (1ull << 56) | 1}, {1, 2, "alias", (8ull << 56) | 1}}));
@@ -346,7 +347,8 @@ void staging_budget() {
   auto original = profile(true, "");
   REQUIRE(original.staging.total == (40ull << 30));
   REQUIRE(!original.staging.explicit_budget && original.staging.private_bytes);
-  REQUIRE(original.identity() == profile(true, R"(,"staging_gib":40)").identity());
+  REQUIRE(original.identity() ==
+          profile(true, R"(,"staging_gib":40)").identity());
   REQUIRE(original.primary_only() && original.shards() == 1);
   REQUIRE(profile(true, R"(,"mla_balanced_reads":true)").identity() == original.identity());
   auto check_total = [](const Profile& p) {
@@ -385,8 +387,7 @@ void staging_budget() {
   REQUIRE(file::split_offset(larger, 0) + d.staging.private_bytes >
           d.staging.total);
   auto custom = profile(true, R"(,"staging_gib":20,"mla_read_pool_mib":10240)");
-  REQUIRE(custom.staging.mla_slots == 1348 &&
-          custom.private_for(1) == 0);
+  REQUIRE(custom.staging.mla_slots == 1348 && custom.private_for(1) == 0);
   REQUIRE(custom.staging.total - check_total(custom) < custom.block_bytes);
   for (bool mla : {true, false}) {
     auto tiny = profile(mla, R"(,"staging_gib":1)");
@@ -432,7 +433,8 @@ void shared_pages() {
   auto submit = [&](unsigned rank, unsigned index, bool wait) {
     uint64_t id;
     auto pos = index * chunk;
-    REQUIRE(!ckv_read(ranks[rank].get(), ref, CKV_SPLIT_REGION, pos, pos, chunk, &id));
+    REQUIRE(!ckv_read(ranks[rank].get(), ref, CKV_SPLIT_REGION, pos, pos, chunk,
+                      &id));
     REQUIRE(bool(id & CKV_MLA_WAITER) == wait);
   };
   auto drain = [&](unsigned rank, bool joined) {
@@ -482,8 +484,8 @@ void shared_mla(unsigned tp) {
   auto path = tmp.path / "io.json";
   std::ofstream out(path);
   out << R"({"backend":"io_uring","storage_path":)" << (tmp.path / "pool")
-      << R"(,"model_config":)" << model.mla(27, 512, 64)
-      << R"(,"capacity":)" << tp << R"(,"ranks":)" << tp << R"(,"cores":[)";
+      << R"(,"model_config":)" << model.mla(27, 512, 64) << R"(,"capacity":)"
+      << tp << R"(,"ranks":)" << tp << R"(,"cores":[)";
   for (unsigned i = 0; i < tp; ++i) out << (i ? "," : "") << i;
   out << R"(],"snapshot_core":)" << tp
       << R"(,"read_priority":true,"auto_calibrate":false})";
@@ -507,7 +509,8 @@ void shared_mla(unsigned tp) {
       for (unsigned i = 1; i <= tp; ++i) {
         const unsigned r = (owner + i) % tp;
         uint64_t id;
-        REQUIRE(!ckv_read(ranks[r].get(), block, region, pos, pos, length, &id));
+        REQUIRE(
+            !ckv_read(ranks[r].get(), block, region, pos, pos, length, &id));
         REQUIRE(bool(id & CKV_MLA_WAITER) == (r != owner));
         ++remaining;
       }
@@ -570,7 +573,8 @@ void layouts() {
     auto split = page.staging.split_plan(page, 2);
     REQUIRE(split.windows && split.private_bytes);
     REQUIRE(split.windows * split_span(page) + page.staging.shared_bytes +
-                tp * split.private_bytes <= page.staging.total);
+                tp * split.private_bytes <=
+            page.staging.total);
   }
   auto one = load(1, R"(,"capacity_gib":1)");
   REQUIRE(one.capacity == 21);

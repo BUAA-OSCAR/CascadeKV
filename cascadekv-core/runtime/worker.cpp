@@ -233,7 +233,8 @@ struct Worker::State {
     const bool shared_only = shared_mla && g.rank != 0;
     // A connector-only override specifies private bytes per worker. A
     // profile budget already accounts for shared memory and takes precedence.
-    if (shared_only || (plan.private_bytes && (!g.staging_bytes || plan.explicit_budget))) {
+    if (shared_only ||
+        (plan.private_bytes && (!g.staging_bytes || plan.explicit_budget))) {
       g.staging_bytes = plan.private_bytes;
       std::fprintf(
           stderr,
@@ -668,8 +669,8 @@ struct Worker::State {
         auto length = std::min(chunk, bytes - (k % pieces) * chunk);
         if (kv.pages() && kv.shared_read(inputs[k / pieces].block_id))
           length = ckv::page_range(bytes, g.ranks, g.rank,
-                                   kv.writer_tp(inputs[k / pieces].block_id),
-                                   0, length)
+                                   kv.writer_tp(inputs[k / pieces].block_id), 0,
+                                   length)
                        .length;
         if (bandwidth && inputs[k / pieces].block_id && !row.joined)
           samples.push_back({static_cast<int64_t>(length), row.start, row.burst,

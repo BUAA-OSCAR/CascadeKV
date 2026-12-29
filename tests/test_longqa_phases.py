@@ -73,12 +73,19 @@ class PoolSelection(unittest.TestCase):
                 self.assertNotIn("--create-blobstore", raw["service"]["meta"])
                 files = self.preview("--phase", phase, "--pool-dir", root / "pool")
                 self.assertEqual(
-                    files["service"]["files"]["io.json"]["storage_path"], str(root / "pool")
+                    files["service"]["files"]["io.json"]["storage_path"],
+                    str(root / "pool"),
                 )
                 self.assertEqual(raw["client"], files["client"])
                 self.assertFalse((root / "pool").exists())
             self.preview(
-                "--phase", "query", "--io-config", config, "--devices", "nvme0n1", success=False
+                "--phase",
+                "query",
+                "--io-config",
+                config,
+                "--devices",
+                "nvme0n1",
+                success=False,
             )
             self.preview("--backend", "io_uring", "--io-config", config, success=False)
             self.preview("--backend", "spdk", "--pool-name", "qwen", success=False)
@@ -88,7 +95,9 @@ class PoolSelection(unittest.TestCase):
             budget = runpy.run_path(str(QA / "run.py"))["staging_budget"]
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "meta.log"
-            log.write_text("CascadeKV staging_budget_bytes=21474836480 source=default\n")
+            log.write_text(
+                "CascadeKV staging_budget_bytes=21474836480 source=default\n"
+            )
             self.assertEqual(budget(log.parent, {}), 20 << 30)
             log.write_text("older binary\n")
             self.assertEqual(budget(log.parent, {"staging_gib": 2}), 2 << 30)
@@ -100,18 +109,26 @@ class PoolSelection(unittest.TestCase):
 
             for backend in ("io_uring", "spdk"):
                 profile = {"backend": backend}
-                with patch.object(phases, "pool_command", return_value="committed=0") as tool:
+                with patch.object(
+                    phases, "pool_command", return_value="committed=0"
+                ) as tool:
                     with self.assertRaisesRegex(ValueError, "no committed"):
                         phases.prepare_pool("ckv-pool", profile, "query")
                     tool.assert_called_once_with("ckv-pool", "info", profile)
-                with patch.object(phases, "pool_command", return_value="committed=2063") as tool:
-                    self.assertEqual(phases.prepare_pool("ckv-pool", profile, "query"), 2063)
+                with patch.object(
+                    phases, "pool_command", return_value="committed=2063"
+                ) as tool:
+                    self.assertEqual(
+                        phases.prepare_pool("ckv-pool", profile, "query"), 2063
+                    )
                     tool.assert_called_once_with("ckv-pool", "info", profile)
             with tempfile.TemporaryDirectory() as tmp:
                 for phase in ("fill", "full"):
                     with self.assertRaises(FileExistsError):
                         phases.prepare_pool(
-                            "ckv-pool", {"backend": "io_uring", "storage_path": tmp}, phase
+                            "ckv-pool",
+                            {"backend": "io_uring", "storage_path": tmp},
+                            phase,
                         )
                     raw = {"backend": "spdk", "store_gib": 256, "pool_name": "existing"}
                     with patch.object(
@@ -191,7 +208,9 @@ class PhaseReplay(unittest.TestCase):
                         (case / "meta.log").write_text(
                             f"CascadeKV snapshot blocks={n * 128} retired=0"
                         )
-                        (case / "engine.log").write_text("MLA restore=scatter streams=2 depth=4")
+                        (case / "engine.log").write_text(
+                            "MLA restore=scatter streams=2 depth=4"
+                        )
                         argv = ["client.py", model, "ck", "http://127.0.0.1:1", phase]
                         old = os.getcwd()
                         try:
@@ -209,9 +228,13 @@ class PhaseReplay(unittest.TestCase):
                             ("warmup", phase != "query"),
                             ("query", phase != "fill"),
                         ):
-                            self.assertEqual((case / f"{name}-usage.json").exists(), present)
+                            self.assertEqual(
+                                (case / f"{name}-usage.json").exists(), present
+                            )
                         if phase != "fill":
-                            start = json.loads((case / "query-before.json").read_text())["mono"]
+                            start = json.loads(
+                                (case / "query-before.json").read_text()
+                            )["mono"]
                             t = int(start * 1e9) + 1
                             (case / "rank-0.bin").write_bytes(
                                 struct.pack("<5q", 4096, t, t + 1, t + 2, t + 3)

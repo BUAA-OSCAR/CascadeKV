@@ -100,8 +100,7 @@ if(CASCADEKV_VLLM)
   endif()
 endif()
 
-option(CKV_BUILD_POOL_TOOLS "Build offline cache pool tools" OFF)
-if(CKV_BUILD_POOL_TOOLS AND NOT CASCADEKV_TEST_STORAGE)
+if(NOT CASCADEKV_TEST_STORAGE)
   # Keep maintenance code out of the worker, metadata service and calibrator.
   add_library(ckv_pool_storage STATIC ${CKV_STORAGE}/snapshot.cpp ${CKV_STORAGE}/offline.cpp)
   target_compile_definitions(ckv_pool_storage PRIVATE CKV_POOL_OFFLINE)

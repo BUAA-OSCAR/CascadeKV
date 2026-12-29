@@ -54,8 +54,8 @@ struct KVLayout {
   bool primary_only() const { return single_mla() && ranks > 1; }
   bool shared_reads() const { return ranks > 1; }
   bool shared_read(uint64_t ref) const {
-    return shared_reads() &&
-           (single_mla() || (page_tp(writer_tp(ref)) && writer_tp(ref) < ranks));
+    return shared_reads() && (single_mla() || (page_tp(writer_tp(ref)) &&
+                                               writer_tp(ref) < ranks));
   }
   uint32_t shards() const { return primary_only() ? 1u : ranks; }
   uint64_t extent_count() const { return capacity; }

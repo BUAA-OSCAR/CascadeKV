@@ -55,7 +55,8 @@ void lifecycle() {
     auto split = page.staging.split_plan(page, 8);
     check(split.private_bytes && split.windows);
     check(split.private_bytes * tp + page.staging.shared_bytes +
-              split.windows * page.disk_bytes() <= page.staging.total);
+              split.windows * page.disk_bytes() <=
+          page.staging.total);
     auto session = profile(tp, model.mla(27, 512, 64));
     check(session.staging.total == (20ull << 30) * tp);
     check(session.single_mla() && session.shards() == 1);
@@ -92,8 +93,8 @@ void lifecycle() {
   check(budget(true).capacity == 128);
   auto defaults = budget(false);
   auto small = budget(false, R"(,"staging_gib":1)");
-  check(defaults.staging.total == (40ull << 30) && defaults.staging.private_bytes &&
-        defaults.staging.writes == 64);
+  check(defaults.staging.total == (40ull << 30) &&
+        defaults.staging.private_bytes && defaults.staging.writes == 64);
   check(!defaults.staging.explicit_budget && small.staging.explicit_budget);
   check(small.storage_identity() == defaults.storage_identity());
   check(small.identity() != defaults.identity());

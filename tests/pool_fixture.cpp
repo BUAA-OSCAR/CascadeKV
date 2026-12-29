@@ -10,8 +10,10 @@ int main(int argc, char** argv) {
   auto p = Profile::load(argv[2]);
   const bool write = std::string(argv[1]) == "write";
   auto dev = open_pool_device(p, write ? PoolMode::Create : PoolMode::Inspect);
-  Snapshot s(*dev, p.capacity, pack({"ckv-v1", "mla-test"}) + p.storage_identity());
-  std::vector<IndexRow> rows{{3, 10, std::string("a\0b", 3), 4}, {1, 27, "c", 2}};
+  Snapshot s(*dev, p.capacity,
+             pack({"ckv-v1", "mla-test"}) + p.storage_identity());
+  std::vector<IndexRow> rows{{3, 10, std::string("a\0b", 3), 4},
+                             {1, 27, "c", 2}};
   std::unique_ptr<void, decltype(&std::free)> buf(
       std::aligned_alloc(4096, p.disk_bytes()), std::free);
   if (!buf || p.disk_bytes() > PoolDevice::window) return 1;
