@@ -34,12 +34,11 @@ Queue* Layout::open(const Geometry& g, const uint64_t* streams,
 }
 
 int Layout::save(const Geometry&, const Op&, const int64_t* map, void* dst,
-                 bool snapshot, Stream stream) const {
+                 Stream stream) const {
   ascend::Mapping mapping;
   auto block = mapping.prepare(dst, map, kBlock, 0);
-  auto kind =
-      snapshot ? ACL_MEMCPY_DEVICE_TO_DEVICE : ACL_MEMCPY_DEVICE_TO_HOST;
-  return ascend::copy(planes, block, 0, bytes, kind, stream);
+  return ascend::copy(planes, block, 0, bytes, ACL_MEMCPY_DEVICE_TO_DEVICE,
+                      stream);
 }
 
 int Transfer::submit(Block* b, const TransferRange* ranges, int count,

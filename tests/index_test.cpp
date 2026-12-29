@@ -21,7 +21,7 @@ int main(int argc, char** argv) {
   using namespace cascadekv;
   std::string path = "test-index-" + std::to_string(getpid());
   TestPool t(2, 2);
-  Index idx(path, 2, 2, 16, false, false, t.cfg, t.socket, "test");
+  Index idx(path, 2, 2, 16, false, t.cfg, t.socket, "test");
   auto w0 = t.client(path, 0), w1 = t.client(path, 1);
   std::vector<uint32_t> pages(33);
   std::iota(pages.begin(), pages.end(), 4);
@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
   // Two async loads share a slot. Cancellation must not release either pin
   // before the corresponding TP receive acknowledgement.
   TestPool at(1, 2);
-  Index ai(path, 1, 2, 16, true, false, at.cfg, at.socket, "test");
+  Index ai(path, 1, 2, 16, true, at.cfg, at.socket, "test");
   auto a0 = at.client(path, 0), a1 = at.client(path, 1);
   auto save = [&](const std::string& key) {
     CHECK(!ai.lookup("writer", {key}, 257, 0));
@@ -109,7 +109,7 @@ int main(int argc, char** argv) {
   // With seven resident entries and one spare, a writer can commit without
   // waiting for the pinned front of the LRU to be released.
   TestPool pt(8, 1);
-  Index pool(path, 8, 1, 16, false, false, pt.cfg, pt.socket, "test");
+  Index pool(path, 8, 1, 16, false, pt.cfg, pt.socket, "test");
   auto writer = pt.client(path, 0);
   auto insert = [&](int i) {
     CHECK(!pool.lookup("w", {std::to_string(i)}, 257, 0));

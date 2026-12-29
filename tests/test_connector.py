@@ -200,30 +200,21 @@ class ConnectorTest(unittest.TestCase):
                 self.connector(budget=1024, **options)._fingerprint,
             )
 
-    def test_stages(self):
-        for stage in ("base", "cc", "cc_scheduler", "full"):
-            for async_restore in (False, True):
-                with self.subTest(stage=stage, async_restore=async_restore):
-                    c = self.connector(stage=stage, async_restore=async_restore)
-                    self.assertEqual(c._stage.name, stage)
-                    self.assertEqual(c._async, async_restore)
-        for opts in (
-            {"stage": "whole"},
-            {"async_restore": "false"},
-        ):
-            with self.assertRaises(ValueError):
-                self.connector(**opts)
+    def test_restore_config(self):
+        self.assertFalse(hasattr(native, "Stage"))
+        for async_restore in (False, True):
+            self.assertEqual(
+                self.connector(async_restore=async_restore)._async, async_restore
+            )
+        for stage in ("full", "unsupported", None):
+            with self.subTest(stage=stage), self.assertRaisesRegex(ValueError, "stage"):
+                self.connector(stage=stage)
+        with self.assertRaisesRegex(ValueError, "async_restore"):
+            self.connector(async_restore="false")
 
     def test_async_restore_keeps_early_export(self):
-        for stage in ("base", "cc", "cc_scheduler", "full"):
-            with self.subTest(stage=stage):
-                worker = self.connector(worker=True, stage=stage, async_restore=True)
-                self.assertEqual(
-                    worker._layers,
-                    ("a", "b")
-                    if native.DEVICE == "cuda" and stage in ("cc_scheduler", "full")
-                    else (),
-                )
+        worker = self.connector(worker=True, async_restore=True)
+        self.assertEqual(worker._layers, ("a", "b") if native.DEVICE == "cuda" else ())
 
     def test_async_scheduling_requires_long_lived_pins(self):
         with self.assertRaisesRegex(ValueError, "no-async-scheduling"):
@@ -267,7 +258,6 @@ class ConnectorTest(unittest.TestCase):
     def test_scheduler(self):
         connector = self.connector()
         self.assertTrue(connector._async)
-        self.assertEqual(connector._stage.name, "full")
         req = NS(
             request_id="test",
             num_tokens=300,

@@ -1,74 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "index.h"
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <algorithm>
-#include <chrono>
-#include <thread>
 #include <stdexcept>
-#include <system_error>
 
 namespace cascadekv {
-CpuBarrier::CpuBarrier(const std::string& path, int ranks, bool owner)
-    : path_(path), ranks_(ranks), owner_(owner) {
-  if (ranks <= 0 || ranks > 64)
-    throw std::invalid_argument("invalid barrier size");
-  const size_t bytes = sizeof(uint64_t) * kReaders * ranks;
-  int fd = open(
-      path.c_str(),
-      O_RDWR | O_NOFOLLOW | O_CLOEXEC | (owner ? O_CREAT | O_EXCL : 0), 0600);
-  if (fd < 0)
-    throw std::system_error(errno, std::generic_category(),
-                            "open barrier " + path);
-  struct stat st{};
-  if ((owner && ftruncate(fd, bytes)) || fstat(fd, &st) ||
-      st.st_size != static_cast<off_t>(bytes)) {
-    close(fd);
-    if (owner) unlink(path.c_str());
-    throw std::runtime_error("inconsistent CascadeKV barrier size");
-  }
-  cells_ = static_cast<uint64_t*>(
-      mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
-  auto error = errno;
-  close(fd);
-  if (cells_ == MAP_FAILED) {
-    if (owner) unlink(path.c_str());
-    throw std::system_error(error, std::generic_category(), "map barrier");
-  }
-}
-CpuBarrier::~CpuBarrier() {
-  munmap(cells_, sizeof(uint64_t) * kReaders * ranks_);
-  if (owner_) unlink(path_.c_str());
-}
-// Each ablation worker processes its own FIFO in the same order on all ranks.
-// Monotone sequence numbers let a faster rank move to its next request.
-void CpuBarrier::wait_cpu(int rank, int lane, uint64_t sequence) {
-  using namespace std::chrono_literals;
-  auto* row = cells_ + lane * ranks_;
-  __atomic_store_n(row + rank, sequence, __ATOMIC_RELEASE);
-  const auto until = std::chrono::steady_clock::now() + 30s;
-  for (int i = 0; i < ranks_; ++i) {
-    while (__atomic_load_n(row + i, __ATOMIC_ACQUIRE) < sequence) {
-      if (std::chrono::steady_clock::now() >= until)
-        throw std::runtime_error("CascadeKV CPU barrier timed out");
-      std::this_thread::sleep_for(10us);
-    }
-  }
-}
-
 Index::Index(std::string path, int capacity, int ranks, int page, bool async,
-             bool grouped, const std::string& profile,
-             const std::string& socket, const std::string& fingerprint)
+             const std::string& profile, const std::string& socket,
+             const std::string& fingerprint)
     : metadata_(socket, profile, path, fingerprint, -1, ranks, capacity),
-      grouped_(grouped || async) {
+      async_(async) {
   if (page < 16 || kBlock % page)
     throw std::invalid_argument("require a page divisor of 256 >= 16");
   per_ = kBlock / page;
-  if (grouped) barrier_ = std::make_unique<CpuBarrier>(path, ranks, true);
 }
 
 int Index::lookup(const std::string& rid, const std::vector<std::string>& keys,
@@ -114,7 +58,7 @@ void Index::allocate(const std::string& rid, std::vector<uint32_t> pages,
         make(ticket, r, block, std::max(0, r.local - block * kBlock)));
     ++block;
   }
-  if (grouped_ && !r.tickets.empty())
+  if (async_ && !r.tickets.empty())
     plan_.groups.emplace_back(rid, r.tickets.size());
   // vLLM allocates again after the remote prefix arrives. At that point it
   // supplies the complete page table but no new external tokens.

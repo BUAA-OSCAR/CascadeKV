@@ -60,18 +60,13 @@ PYBIND11_MODULE(_cascadekv, m) {
 #else
   m.attr("DEVICE") = "cuda";
 #endif
-  py::enum_<Stage>(m, "Stage")
-      .value("base", Stage::Base)
-      .value("cc", Stage::CC)
-      .value("cc_scheduler", Stage::Scheduler)
-      .value("full", Stage::Full);
   py::class_<Index>(m, "Index")
-      .def(py::init<std::string, int, int, int, bool, bool, std::string,
-                    std::string, std::string>(),
+      .def(py::init<std::string, int, int, int, bool, std::string, std::string,
+                    std::string>(),
            py::arg("directory"), py::arg("capacity"), py::arg("ranks"),
-           py::arg("page"), py::arg("async_restore"), py::arg("grouped"),
-           py::arg("profile"), py::arg("metadata_socket"),
-           py::arg("fingerprint"), py::call_guard<py::gil_scoped_release>())
+           py::arg("page"), py::arg("async_restore"), py::arg("profile"),
+           py::arg("metadata_socket"), py::arg("fingerprint"),
+           py::call_guard<py::gil_scoped_release>())
       .def("lookup", &Index::lookup)
       .def("allocate", &Index::allocate)
       .def("extend", &Index::extend)
@@ -87,17 +82,16 @@ PYBIND11_MODULE(_cascadekv, m) {
       .def(py::init([](std::string directory, std::string profile, int rank,
                        int ranks, int device, int page, int layers, int width,
                        int blocks, int capacity, std::optional<int> staging_gib,
-                       Stage stage, std::vector<uint64_t> pools, bool async,
+                       std::vector<uint64_t> pools, bool async,
                        std::string metadata_socket, std::string fingerprint,
                        int value_width, bool mla, int heads) {
         if (staging_gib && (*staging_gib < 1 || *staging_gib > 1024))
           throw std::invalid_argument("invalid staging GiB");
         py::gil_scoped_release release;
-        return std::make_unique<Worker>(
-            Geometry{rank, ranks, device, page, layers, width, blocks, capacity,
-                     uint64_t(staging_gib.value_or(0)) << 30, stage, profile,
-                     directory, pools, async, metadata_socket, fingerprint,
-                     value_width, mla, heads});
+        return std::make_unique<Worker>(Geometry{
+            rank, ranks, device, page, layers, width, blocks, capacity,
+            uint64_t(staging_gib.value_or(0)) << 30, profile, directory, pools,
+            async, metadata_socket, fingerprint, value_width, mla, heads});
       }))
       .def("restore",
            [](Worker& w, py::bytes plan) {

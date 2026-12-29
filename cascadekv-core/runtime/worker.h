@@ -5,11 +5,9 @@
 #include "index.h"
 
 namespace cascadekv {
-enum class Stage { Base, CC, Scheduler, Full };
 struct Geometry {
   int rank, ranks, device, page, layers, width, blocks, capacity;
   uint64_t staging_bytes;
-  Stage stage;
   std::string profile, directory;
   std::vector<uint64_t> pools;  // CUDA pool(s) or two Ascend planes per layer.
   bool async = false;

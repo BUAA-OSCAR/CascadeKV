@@ -20,7 +20,7 @@ if native.DEVICE != "npu" or not getattr(native, "TEST_STORAGE", False):
 
 
 class AscendTest(unittest.TestCase):
-    def round_trip(self, mla, asynchronous, stage, page):
+    def round_trip(self, mla, asynchronous, page):
         import torch_npu  # noqa: F401
 
         tmp = tempfile.TemporaryDirectory()
@@ -41,7 +41,6 @@ class AscendTest(unittest.TestCase):
                 shape,
                 4,
                 async_restore=asynchronous,
-                stage=stage,
             )
         )
         cls = KVConnectorFactory.get_connector_class(transfer)
@@ -164,13 +163,13 @@ class AscendTest(unittest.TestCase):
                 c.register_kv_caches({"layer": (tensor, tensor)})
 
     def test_gqa_async(self):
-        self.round_trip(False, True, "full", 128)
+        self.round_trip(False, True, 128)
 
     def test_mla_sync(self):
-        self.round_trip(True, False, "full", 16)
+        self.round_trip(True, False, 16)
 
-    def test_gqa_serial(self):
-        self.round_trip(False, False, "base", 16)
+    def test_gqa_sync(self):
+        self.round_trip(False, False, 16)
 
 
 if __name__ == "__main__":

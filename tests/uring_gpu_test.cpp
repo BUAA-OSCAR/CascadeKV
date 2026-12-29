@@ -47,7 +47,6 @@ int main(int argc, char** argv) try {
               blocks * 16,
               4,
               size,
-              Stage::Full,
               argv[1],
               engine,
               {uintptr_t(gpu)},

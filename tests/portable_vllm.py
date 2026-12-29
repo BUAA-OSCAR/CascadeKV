@@ -68,9 +68,12 @@ def run():
             profile.write_text(json.dumps(io))
             layout, _ = native.profile_info(str(profile))
             _, block_bytes, _, _, writers = native.profile_geometry(str(profile))
-            extra = dict(io_config=str(profile), metadata_socket=str(sock),
-                         cache_namespace=layout,
-                         stage="full", async_restore=True)
+            extra = dict(
+                io_config=str(profile),
+                metadata_socket=str(sock),
+                cache_namespace=layout,
+                async_restore=True,
+            )
             connector = dict(kv_connector="CascadeKVConnector",
                              kv_connector_module_path="cascadekv.connector",
                              kv_role="kv_both", kv_connector_extra_config=extra)

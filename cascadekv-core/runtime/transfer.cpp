@@ -57,7 +57,7 @@ struct Fifo {
   void PushReady(Job* j) {
     // A delayed read from an older request may overtake a newer ready
     // request. Do not wait for a missing piece, or reorder a request's peers.
-    if (!j->priority || !tail || tail->priority <= j->priority) {
+    if (!tail || tail->priority <= j->priority) {
       Push(j);
       return;
     }
@@ -218,7 +218,6 @@ struct Queue {
 struct Request {
   Queue* queue;
   int remaining;
-  bool ablation;
   std::condition_variable done;
   std::vector<Job*> jobs;
   std::vector<Job> pieces;
@@ -245,9 +244,6 @@ struct Lane {
   size_t mla_waiters = 0;
   unsigned read_qd;
 
-  bool serial_reads = false;
-  // CC keeps one eligible block per request. Other requests may issue
-  // immediately, even while this request waits for a completion.
   void Enqueue(Job* j) {
     if (last)
       last->next = j;
@@ -258,7 +254,7 @@ struct Lane {
 
   bool Blocked() const {
     if (!first) return false;
-    if (!first->priority || !first->block_id) return false;
+    if (!first->block_id) return false;
     return outstanding.size() - mla_waiters >= read_qd;
   }
 
@@ -303,15 +299,6 @@ extern "C" Lane* cascadekv_lane_create(ckv_io_t* client, const Region* slots,
     return nullptr;
   }
 }
-// Configure serial reads before publishing the lane to the I/O owner. Keep the
-// entire request staged even though only one block may be read at a time.
-extern "C" Lane* cascadekv_lane_create_serial(ckv_io_t* client,
-                                              const Region* slots, int count) {
-  Lane* lane = cascadekv_lane_create(client, slots, count, 1);
-  if (lane) lane->serial_reads = true;
-  return lane;
-}
-
 extern "C" void cascadekv_lane_destroy(Lane* lane) {
   delete lane;
 }
@@ -333,12 +320,9 @@ extern "C" int cascadekv_lane_slot(Lane* l, int index) {
   return i;
 }
 
-static Request* Begin(int parts, Lane* l, Queue* q, const Input* items, int n,
-                      const int64_t* map, int64_t len) {
-  // Zero holds every block on CPU until the request-wide barrier.
-  // A single chunk still observes the shared read depth.
-  const bool chunked = parts != 0;
-  if (!chunked) parts = 1;
+extern "C" Request* cascadekv_lane_restore(int parts, Lane* l, Queue* q,
+                                           const Input* items, int n,
+                                           const int64_t* map, int64_t len) {
   if (!l || !q || !map || !items || n <= 0 || len < 0 || parts < 1 ||
       n > INT32_MAX / parts)
     return nullptr;
@@ -379,8 +363,7 @@ static Request* Begin(int parts, Lane* l, Queue* q, const Input* items, int n,
   l->recycled = req->next;
   req->queue = q;
   req->remaining = n * parts;
-  req->ablation = !chunked;
-  const auto priority = chunked ? Now() : 0;
+  const auto priority = Now();
   for (int i = 0; i < n; ++i) {
     const auto& d = items[i];
     int idx = -1;
@@ -419,17 +402,11 @@ static Request* Begin(int parts, Lane* l, Queue* q, const Input* items, int n,
       j->buffer_offset = s.offset + offset;
       j->bytes = std::min(bytes, d.bytes - offset);
       j->block_offset = offset;
-      if (chunked || !l->serial_reads || i == 0) l->Enqueue(j);
+      l->Enqueue(j);
     }
   }
   l->wake.notify_one();
   return req;
-}
-
-extern "C" Request* cascadekv_lane_restore(int parts, Lane* l, Queue* q,
-                                           const Input* items, int n,
-                                           const int64_t* map, int64_t len) {
-  return Begin(parts, l, q, items, n, map, len);
 }
 
 // Fatal NVMe poll errors leave no poller to signal queued restore requests.
@@ -437,21 +414,13 @@ extern "C" Request* cascadekv_lane_restore(int parts, Lane* l, Queue* q,
 // through their normal events.
 extern "C" void cascadekv_lane_abort(Lane* l) {
   Lock lock(l->mu);
-  auto fail = [&](Job* j) {
-    auto* r = j->request;
-    if (l->serial_reads && r->ablation) {
-      while (r->remaining > 1)
-        l->Complete(r->jobs[r->jobs.size() - r->remaining + 1], -EIO);
-    }
-    l->Complete(j, -EIO);
-  };
   while (l->first) {
     Job* j = l->first;
     l->first = j->next;
-    fail(j);
+    l->Complete(j, -EIO);
   }
   l->last = nullptr;
-  for (auto* j : l->outstanding) fail(j);
+  for (auto* j : l->outstanding) l->Complete(j, -EIO);
   l->outstanding.clear();
   l->mla_waiters = 0;
 }
@@ -461,42 +430,9 @@ extern "C" int cascadekv_lane_peak_reads(Lane* l) {
   return l->peak;
 }
 
-// Only the restore thread waits here. The shared NVMe owner continues to
-// service writes and other requests while peer ranks finish their reads.
-static int WaitForCPU(Lock& guard, Request* r) {
-  r->done.wait(guard, [&] { return r->remaining == 0; });
-  for (auto* j : r->jobs)
-    if (j->io.gpu.status) return j->io.gpu.status;
-  return 0;
-}
-
-extern "C" int cascadekv_lane_wait_cpu(Lane* l, Request* r) {
-  Lock guard(l->mu);
-  return WaitForCPU(guard, r);
-}
-
-extern "C" int cascadekv_lane_finish(Lane* l, Request* r, Row* rows,
-                                     int cancel) {
+extern "C" int cascadekv_lane_finish(Lane* l, Request* r, Row* rows) {
   Lock guard(l->mu);
   int status = 0;
-  if (r->ablation) {
-    status = WaitForCPU(guard, r);
-    if (cancel && !status) status = -ECANCELED;
-    if (!status) {
-      r->remaining = static_cast<int>(r->jobs.size());
-      auto* q = r->queue;
-      guard.unlock();
-      {
-        Lock lock(q->mu);
-        for (auto* j : r->jobs) {
-          j->io.gpu.queued = Now();
-          q->pending.Push(j);
-        }
-      }
-      q->ready.notify_all();
-      guard.lock();
-    }
-  }
   r->done.wait(guard, [&] { return r->remaining == 0; });
   for (auto* j : r->jobs) {
     const auto& io = j->io;
@@ -548,10 +484,7 @@ extern "C" int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle,
       if (block.ticket.lease && !--block.pending)
         l->completed.push_back(block.ticket);
     }
-    if (error || j->request->ablation) {
-      auto* r = j->request;
-      if (r->ablation && l->serial_reads && r->remaining > 1)
-        l->Enqueue(r->jobs[r->jobs.size() - r->remaining + 1]);
+    if (error) {
       l->Complete(j, error);
       return;
     }

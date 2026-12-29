@@ -122,6 +122,11 @@ void exercise(bool mla) {
     }
     return n;
   };
+  // A single fence cannot publish several chunks as one shared read.
+  uint64_t id = 0;
+  const auto ref = mla ? 2 : ckv::Profile::pack_extent(1, 2);
+  CHECK(ranks[0].io.submit(false, ref, ckv::flight_id(1, 0), 0, 0, bytes,
+                           &id) == -EINVAL);
   for (unsigned b = 1; b <= blocks; ++b) {
     unsigned owner = b % 2;
     for (uint64_t pos = 0; pos < bytes; pos += chunk) {

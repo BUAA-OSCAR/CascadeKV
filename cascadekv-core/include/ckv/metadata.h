@@ -56,7 +56,7 @@ class Metadata {
  public:
   Metadata(const std::string& socket, const std::string& profile,
            const std::string& engine, const std::string& fingerprint, int rank,
-           int ranks, int capacity, bool pipeline = true);
+           int ranks, int capacity);
   ~Metadata();
   const WorkerPlan& plan() const { return plan_; }
   const std::string& pool() const { return pool_; }

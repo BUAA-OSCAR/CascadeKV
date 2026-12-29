@@ -99,19 +99,14 @@ int main() {
   items[0].disk_pin = {1, 11, 0};
   items[1].disk_pin = {2, 12, 1};
   ckv_result other[CKV_IO_BURST]{};
-  for (auto [parts, qd] : {std::pair{1, 1},
-                           {2, 1},
-                           {2, 2},
-                           {2, 4},
-                           {3, 4},
-                           {3, 8},
-                           {4, 8},
-                           {0, 1}}) {
+  for (auto [parts, qd] :
+       {std::pair{1, 1}, {2, 1}, {2, 2}, {2, 4}, {3, 4}, {3, 8}, {4, 8}}) {
     for (auto& item : items) item.chunk_bytes = parts == 3 ? 3ull << 20 : 0;
-    auto* lane = parts ? cascadekv_lane_create(&client, slots, 2, qd)
-                       : cascadekv_lane_create_serial(&client, slots, 2);
+    auto* lane = cascadekv_lane_create(&client, slots, 2, qd);
     CHECK(lane);
-    int expected_peak = parts ? std::min(qd, 2 * parts) : 1;
+    CHECK(
+        !cascadekv_lane_restore(0, lane, q, items, 2, map.data(), map.size()));
+    int expected_peak = std::min(qd, 2 * parts);
     for (bool short_read : {false, true}) {
       client.short_read = short_read;
       std::fill(gpu.begin(), gpu.end(), 0);
@@ -129,12 +124,7 @@ int main() {
       if (!short_read) CHECK(done[0].lease != done[1].lease);
       CHECK(cascadekv_lane_peak_reads(lane) == expected_peak);
       const int expected = short_read ? -EIO : 0;
-      if (!parts) {
-        CHECK(cascadekv_lane_wait_cpu(lane, req) == expected);
-        CHECK(
-            std::all_of(gpu.begin(), gpu.end(), [](auto b) { return b == 0; }));
-      }
-      CHECK(cascadekv_lane_finish(lane, req, nullptr, 0) == expected);
+      CHECK(cascadekv_lane_finish(lane, req, nullptr) == expected);
       if (short_read) {
         CHECK(
             std::all_of(gpu.begin(), gpu.end(), [](auto b) { return b == 0; }));
@@ -185,7 +175,7 @@ int main() {
     CHECK(cascadekv_lane_drive(lane, other, 0) == 0);
   }
   Row rows[2];
-  CHECK(!cascadekv_lane_finish(lane, req, rows, 0));
+  CHECK(!cascadekv_lane_finish(lane, req, rows));
   CHECK(tail_seen && rows[1].gpu.start < rows[0].burst);
   cascadekv_lane_destroy(lane);
   cascadekv_queue_destroy(q);

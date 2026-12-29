@@ -135,7 +135,7 @@ void Metadata::publish(uint32_t stage, uint64_t version) {
 }
 Metadata::Metadata(const std::string& socket_path, const std::string& profile,
                    const std::string& engine, const std::string& fingerprint,
-                   int rank, int ranks, int capacity, bool pipeline)
+                   int rank, int ranks, int capacity)
     : rank_(rank) {
   auto cfg = Profile::load(profile.c_str());
   if (ranks != int(cfg.ranks) || capacity != int(cfg.capacity) || rank < -1 ||
@@ -157,7 +157,7 @@ Metadata::Metadata(const std::string& socket_path, const std::string& profile,
     if (getsockopt(fd_, SOL_SOCKET, SO_PEERCRED, &cred, &len) ||
         cred.uid != geteuid())
       throw std::runtime_error("untrusted metadata socket");
-    auto piece = pipeline ? cfg.chunk_bytes() : cfg.block_bytes;
+    auto piece = cfg.chunk_bytes();
     auto join = call(Join, pack({engine, fingerprint, std::to_string(rank),
                                  std::to_string(piece), protocol}) +
                                cfg.identity());

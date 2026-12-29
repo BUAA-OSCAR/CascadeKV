@@ -35,7 +35,6 @@ size_t private_slots(const Op* ops, size_t n) {
 }
 struct Read {
   size_t slots;
-  uint64_t ticket;
   std::string rid;
   std::vector<Op> ops;
 };
@@ -119,7 +118,6 @@ struct Worker::State {
   }
   device::Stream streams[kMaxStreams]{};
   void* scratch[kMaxStreams]{};
-  std::unique_ptr<CpuBarrier> barrier;
   std::mutex mutex;
   std::condition_variable space;
   std::thread owner;
@@ -130,9 +128,7 @@ struct Worker::State {
   std::vector<std::thread> readers;
   std::deque<Read> ready_reads;
   std::vector<std::string> completed;
-  uint64_t issued = 0, retired = 0;
-  bool closing = false, aggregate = true;
-  int concurrency = 0;
+  bool closing = false;
   Clock::time_point first, last;
   std::deque<Write> buffered;
   struct Copy {
@@ -216,9 +212,9 @@ struct Worker::State {
       std::fputs("kind,bytes,queued_ns,start_ns,end_ns\n", trace.get());
     }
     check(device::select(g.device), "select device");
-    shared = std::make_unique<ckv::Metadata>(
-        g.metadata_socket, g.profile, g.directory, g.fingerprint, g.rank,
-        g.ranks, g.capacity, g.stage == Stage::Full);
+    shared = std::make_unique<ckv::Metadata>(g.metadata_socket, g.profile,
+                                             g.directory, g.fingerprint, g.rank,
+                                             g.ranks, g.capacity);
     auto& pool = shared->pool();
     check(ckv_open(g.profile.c_str(), g.rank, g.ranks, pool.c_str(), &client),
           "open NVMe");
@@ -251,25 +247,16 @@ struct Worker::State {
           "NVMe profile mismatch, expected bytes=" + std::to_string(bytes) +
           ", actual=" + std::to_string(m.block_bytes) +
           ", capacity=" + std::to_string(m.capacity_bytes));
-    aggregate = g.stage == Stage::Scheduler || g.stage == Stage::Full;
-    chunk = bytes;
-    if (g.stage != Stage::Full)
-      parts = 0;
-    else {
-      chunk = m.chunk_bytes;
-      if (!chunk || chunk % unit || chunk > bytes)
-        throw std::invalid_argument("invalid NVMe chunk size");
-      parts = 1 + (bytes - 1) / chunk;
-    }
+    chunk = m.chunk_bytes;
+    if (!chunk || chunk % unit || chunk > bytes)
+      throw std::invalid_argument("invalid NVMe chunk size");
+    parts = 1 + (bytes - 1) / chunk;
     std::fprintf(stderr,
                  "CascadeKV rank %d block=%lu target=%lu chunk=%lu parts=%d "
                  "read_qd=%u\n",
-                 g.rank, bytes, m.chunk_bytes, chunk, parts,
-                 parts ? m.read_qd : 1u);
-    // Scheduler and Full share the write path regardless of read chunking.
-    if (!shared_only && aggregate) {
-      if (device::can_wait_unrecorded && parts && g.async)
-        destinations.resize(g.blocks);
+                 g.rank, bytes, m.chunk_bytes, chunk, parts, m.read_qd);
+    if (!shared_only) {
+      if (device::can_wait_unrecorded && g.async) destinations.resize(g.blocks);
       check(device::create_stream(&outbound), "D2H stream");
       // One 2048-token prefill step, bounded by the host staging pool.
       ring.resize(std::min<size_t>(8, g.staging_bytes / bytes));
@@ -301,10 +288,7 @@ struct Worker::State {
     }
     for (uint64_t off = 0; off + bytes <= g.staging_bytes; off += bytes)
       slots.push_back({uintptr_t(base) + off, ref, off});
-    lane = parts ? cascadekv_lane_create(client, slots.data(), slots.size(),
-                                         m.read_qd)
-                 : cascadekv_lane_create_serial(client, slots.data(),
-                                                slots.size());
+    lane = cascadekv_lane_create(client, slots.data(), slots.size(), m.read_qd);
     if (!lane) throw std::runtime_error("cannot allocate read lane");
     uint64_t stream_ids[kMaxStreams]{};
     uint64_t scratch_ids[kMaxStreams]{};
@@ -323,11 +307,9 @@ struct Worker::State {
     queue = layout.open(g, stream_ids, scratch_ids);
     if (!queue) throw std::runtime_error("cannot create DMA queue");
     owner = std::thread([this, core = m.core] { io_loop(core); });
-    if (!parts || g.async) {
-      concurrency = g.stage == Stage::Base ? 1 : kReaders;
-      for (int i = 0; i < concurrency; ++i)
-        readers.emplace_back([this, i] { read_loop(i); });
-    }
+    if (g.async)
+      for (int i = 0; i < kReaders; ++i)
+        readers.emplace_back([this] { read_loop(); });
   }
   ~State() {
     {
@@ -368,11 +350,6 @@ struct Worker::State {
     if (ref) ckv_free(client, ref);
     if (client) ckv_close(client);
   }
-  void ensure_barrier() {
-    // Worker initialization can precede creation of the scheduler.
-    if (!parts && !barrier)
-      barrier = std::make_unique<CpuBarrier>(g.directory, g.ranks, false);
-  }
   void healthy() {
     if (error) std::rethrow_exception(error);
   }
@@ -401,8 +378,7 @@ struct Worker::State {
              stamp(last));
     for (auto& w : group) {
       w.staged = last;
-      if (w.op.stage && g.stage != Stage::Base)
-        shared->publish(w.op.stage, w.op.version);
+      if (w.op.stage) shared->publish(w.op.stage, w.op.version);
     }
     if (buffered.empty()) first = last;
     buffered.insert(buffered.end(), group.begin(), group.end());
@@ -431,9 +407,8 @@ struct Worker::State {
         if (sched_setaffinity(0, sizeof(mask), &mask))
           throw std::runtime_error("cannot pin NVMe worker");
       }
-      if (aggregate) check(device::select(g.device), "writeback device");
-      // Base issues one block at a time even when a step saves many blocks.
-      const size_t write_depth = g.stage == Stage::Base ? 1 : 4;
+      check(device::select(g.device), "writeback device");
+      constexpr size_t write_depth = 4;
       std::deque<Write> ready;
       std::unordered_map<uint64_t, Write> inflight;
       ckv_result out[CKV_IO_BURST];
@@ -465,9 +440,8 @@ struct Worker::State {
                         occupied + ready_reads.front().slots > slots.size());
           now = Clock::now();
           if (!buffered.empty() &&
-              (!aggregate || drain || high_water ||
-               buffered.size() * bytes >= 128 * MiB || now - last >= 20ms ||
-               now - first >= 100ms)) {
+              (drain || high_water || buffered.size() * bytes >= 128 * MiB ||
+               now - last >= 20ms || now - first >= 100ms)) {
             if (trace)
               record('B', bytes * buffered.size(), stamp(first), stamp(now),
                      stamp(now));
@@ -510,9 +484,7 @@ struct Worker::State {
           if (trace)
             record('W', bytes, stamp(w.staged), stamp(w.submitted),
                    stamp(Clock::now()));
-          // Only Scheduler and Full keep published copies after writeback.
-          const auto stage = aggregate ? uint32_t(w.op.stage) : 0u;
-          shared->commit({w.op.version, 0, w.op.slot, stage});
+          shared->commit({w.op.version, 0, w.op.slot, uint32_t(w.op.stage)});
           std::lock_guard lock(mutex);
           if (w.stage >= 0) {
             cascadekv_lane_slot(lane, w.stage);
@@ -524,8 +496,7 @@ struct Worker::State {
         // Throttle new submissions only. Already issued writes must keep
         // making progress, even while the lane has a continuous read stream.
         size_t depth = write_depth;
-        if (aggregate && !drain && !ready.empty() &&
-            cascadekv_lane_busy(lane)) {
+        if (!drain && !ready.empty() && cascadekv_lane_busy(lane)) {
           depth = high_water || aged ? 1 : 0;
         }
         if (trace) {
@@ -566,13 +537,14 @@ struct Worker::State {
     // Even an overflow MLA read borrows a shared mapping.
     return shared_mla ? 0 : private_slots(ops, count);
   }
-  void restore(const std::vector<Op>& reads, int reader, uint64_t sequence) {
-    // A full-path reader owns one window, even when the prefix spans many.
+  void restore(const std::vector<Op>& reads) {
+    // Each reader owns at most one window at a time.
     // lane_finish returns its private slots only after the GPU copies retire.
-    // Keep one request ticket and publish completion after the last window.
-    const bool windowed = !shared_mla &&
-        (!concurrency || (parts && reads.size() > slots.size() &&
-                          read_slots(reads.data(), reads.size()) > slots.size()));
+    // Publish request completion only after the last window.
+    const bool windowed =
+        !shared_mla &&
+        (!g.async || (reads.size() > slots.size() &&
+                      read_slots(reads.data(), reads.size()) > slots.size()));
     for (size_t i = 0; i < reads.size();) {
       const size_t count = windowed ? std::min(reads.size() - i, slots.size())
                                     : reads.size() - i;
@@ -583,13 +555,13 @@ struct Worker::State {
       for (size_t k = 0; k < count; ++k)
         mapping(ops[k], map.data() + k * kBlock);
       std::vector<Row> rows;
-      if (trace || bandwidth) rows.resize(count * std::max(1, parts));
+      if (trace || bandwidth) rows.resize(count * parts);
       Request* req;
       bool has_splits = false;
       {
         std::unique_lock lock(mutex);
         healthy();
-        if (!concurrency) wait_for(lock, read_slots(ops, count));
+        if (!g.async) wait_for(lock, read_slots(ops, count));
         for (size_t k = 0; k < count; ++k) {
           auto& op = ops[k];
           if (!op.lease) throw std::runtime_error("missing read lease");
@@ -632,18 +604,8 @@ struct Worker::State {
         if (!req) throw std::runtime_error("cannot enqueue restore");
         needs_fence = true;
       }
-      if (!parts) {
-        int bad = cascadekv_lane_wait_cpu(lane, req);
-        try {
-          check(bad, "read");
-          barrier->wait_cpu(g.rank, reader, sequence);
-        } catch (...) {
-          cascadekv_lane_finish(lane, req, nullptr, 1);
-          throw;
-        }
-      }
       int rc = cascadekv_lane_finish(lane, req,
-                                     rows.empty() ? nullptr : rows.data(), 0);
+                                     rows.empty() ? nullptr : rows.data());
       check(rc, "restore");
       std::vector<ckv::Ticket> tickets;
       for (size_t k = 0; k < count; ++k)
@@ -663,20 +625,19 @@ struct Worker::State {
       using Sample = std::array<int64_t, 5>;
       std::vector<Sample> samples;
       if (bandwidth) samples.reserve(rows.size());
-      int pieces = std::max(1, parts);
       for (size_t k = 0; k < rows.size(); ++k) {
         const auto& row = rows[k];
-        auto length = std::min(chunk, bytes - (k % pieces) * chunk);
-        if (kv.pages() && kv.shared_read(inputs[k / pieces].block_id))
+        auto length = std::min(chunk, bytes - (k % parts) * chunk);
+        if (kv.pages() && kv.shared_read(inputs[k / parts].block_id))
           length = ckv::page_range(bytes, g.ranks, g.rank,
-                                   kv.writer_tp(inputs[k / pieces].block_id), 0,
+                                   kv.writer_tp(inputs[k / parts].block_id), 0,
                                    length)
                        .length;
-        if (bandwidth && inputs[k / pieces].block_id && !row.joined)
+        if (bandwidth && inputs[k / parts].block_id && !row.joined)
           samples.push_back({static_cast<int64_t>(length), row.start, row.burst,
                              row.gpu.start, row.gpu.completed});
         if (!trace) continue;
-        if (!inputs[k / pieces].block_id)
+        if (!inputs[k / parts].block_id)
           record('H', length, row.queued, row.gpu.start, row.gpu.completed);
         else
           record(row.joined ? 'J' : 'R', length, row.queued, row.start,
@@ -691,19 +652,14 @@ struct Worker::State {
     }
   }
 
-  // Admit in scheduler order on every rank. Otherwise differently ordered
-  // CPU barriers can hold all staging while waiting for each other.
-  void read_loop(int id) noexcept {
+  void read_loop() noexcept {
     try {
       for (;;) {
         std::unique_lock lock(mutex);
         space.wait(lock, [&] {
           if (error || (closing && ready_reads.empty())) return true;
           if (ready_reads.empty()) return false;
-          const auto& r = ready_reads.front();
-          if (g.stage == Stage::Base && (writing || copying)) return false;
-          return (parts || r.ticket % concurrency == uint64_t(id)) &&
-                 occupied + r.slots <= slots.size();
+          return occupied + ready_reads.front().slots <= slots.size();
         });
         if (error || ready_reads.empty()) return;
         auto r = std::move(ready_reads.front());
@@ -712,12 +668,11 @@ struct Worker::State {
         occupied += r.slots;
         lock.unlock();
         space.notify_all();
-        restore(r.ops, id, r.ticket + 1);
+        restore(r.ops);
         lock.lock();
         --reading;
         occupied -= r.slots;
-        ++retired;
-        if (g.async) completed.push_back(std::move(r.rid));
+        completed.push_back(std::move(r.rid));
         lock.unlock();
         space.notify_all();
       }
@@ -743,18 +698,14 @@ struct Worker::State {
     mapping(op, map);
     auto dst =
         reinterpret_cast<char*>(op.stage ? window(op).host : slots[stage].host);
-    if (outbound) {
-      auto& slot = ring[next++ % ring.size()];
-      if (device::can_wait_unrecorded || next > ring.size())
-        check(device::wait_on(stream, slot.free), "reuse snapshot");
-      check(layout.save(g, op, map, slot.gpu, true, stream), "pack snapshot");
-      check(device::record(slot.ready, stream), "seal snapshot");
-      check(device::wait_on(outbound, slot.ready), "wait snapshot");
-      check(device::to_host(dst, slot.gpu, bytes, outbound), "snapshot D2H");
-      check(device::record(slot.free, outbound), "release snapshot");
-      return;
-    }
-    check(layout.save(g, op, map, dst, false, stream), "D2H");
+    auto& slot = ring[next++ % ring.size()];
+    if (device::can_wait_unrecorded || next > ring.size())
+      check(device::wait_on(stream, slot.free), "reuse snapshot");
+    check(layout.save(g, op, map, slot.gpu, stream), "pack snapshot");
+    check(device::record(slot.ready, stream), "seal snapshot");
+    check(device::wait_on(outbound, slot.ready), "wait snapshot");
+    check(device::to_host(dst, slot.gpu, bytes, outbound), "snapshot D2H");
+    check(device::record(slot.free, outbound), "release snapshot");
   }
 };
 
@@ -767,7 +718,9 @@ uint64_t Worker::read_bytes() const {
 }
 void Worker::flush() {
   std::unique_lock lock(s->mutex);
-  s->space.wait(lock, [&] { return s->error || s->issued == s->retired; });
+  s->space.wait(lock, [&] {
+    return s->error || (s->ready_reads.empty() && !s->reading);
+  });
   s->healthy();
   s->drain(lock);
   if (s->needs_fence) {
@@ -786,9 +739,6 @@ void Worker::save(const std::vector<Op>& writes, uint64_t stream_id) {
     auto needed = private_slots(writes.data() + i, count);
     {
       std::unique_lock lock(s->mutex);
-      s->healthy();
-      if (s->g.stage == Stage::Base)
-        s->space.wait(lock, [&] { return s->error || !s->reading; });
       s->healthy();
       s->wait_for(lock, needed);
       s->occupied += needed;
@@ -809,34 +759,23 @@ void Worker::save(const std::vector<Op>& writes, uint64_t stream_id) {
         group.push_back({op, slot});
         s->copy_out(op, slot, stream);
       }
-      if (s->aggregate) {
-        check(device::create_event(&done), "create save fence");
-        auto rc = device::record(done, s->outbound ? s->outbound : stream);
-        // Snapshot sources are reusable after the final gather. A direct
-        // copy holds the source pages until D2H completes.
-        auto pages_ready =
-            s->outbound ? s->ring[(s->next - 1) % s->ring.size()].ready : done;
-        if (!s->destinations.empty()) {
-          guard = pages_ready;
-        } else {
-          for (auto h2d : s->streams) {
-            if (rc != 0) break;
-            if (h2d) rc = device::wait_on(h2d, pages_ready);
-          }
-        }
-        check(rc, "order restore after save");
+      check(device::create_event(&done), "create save fence");
+      auto rc = device::record(done, s->outbound);
+      auto pages_ready = s->ring[(s->next - 1) % s->ring.size()].ready;
+      if (!s->destinations.empty()) {
+        guard = pages_ready;
       } else {
-        check(device::drain(stream), "save fence");
+        for (auto h2d : s->streams) {
+          if (rc != 0) break;
+          if (h2d) rc = device::wait_on(h2d, pages_ready);
+        }
       }
+      check(rc, "order restore after save");
       {
         std::lock_guard lock(s->mutex);
         s->healthy();
-        if (done) {
-          auto& copy = s->pending_copies.emplace_back();
-          copy = {done, copy_start, std::move(group), guard};
-        } else {
-          s->publish(group, copy_start);
-        }
+        auto& copy = s->pending_copies.emplace_back();
+        copy = {done, copy_start, std::move(group), guard};
         s->writing += count;
         s->copying = false;
       }
@@ -861,10 +800,6 @@ void Worker::save(const std::vector<Op>& writes, uint64_t stream_id) {
       throw;
     }
     cascadekv_lane_kick(s->lane);
-    if (s->g.stage == Stage::Base) {
-      std::unique_lock lock(s->mutex);
-      s->drain(lock);
-    }
   }
 }
 void Worker::restore(const std::vector<Op>& reads) {
@@ -873,34 +808,25 @@ void Worker::restore(const std::vector<Op>& reads) {
     s->healthy();
     return;
   }
-  if (s->concurrency)
+  if (s->g.async)
     throw std::logic_error("request groups required for this restore mode");
-  s->ensure_barrier();
-  s->restore(reads, 0, 0);
+  s->restore(reads);
 }
 
 void Worker::submit(std::vector<Op> reads,
                     const std::vector<ReadGroup>& groups) {
-  if (!s->concurrency) throw std::logic_error("unexpected grouped restore");
+  if (!s->g.async) throw std::logic_error("unexpected grouped restore");
   size_t offset = 0;
   std::vector<size_t> charges;
   charges.reserve(groups.size());
   for (const auto& [rid, n] : groups) {
     if (!n || n > reads.size() - offset)
       throw std::invalid_argument("invalid request group");
-    charges.push_back(s->read_slots(reads.data() + offset, n));
-    // Serial ablations use a cross-rank CPU barrier for the entire group.
-    if (s->parts)
-      charges.back() = std::min(charges.back(), s->slots.size());
-    else if (charges.back() > s->slots.size())
-      throw std::invalid_argument("insufficient staging: request needs " +
-                                  std::to_string(charges.back()) +
-                                  " private blocks, rank has " +
-                                  std::to_string(s->slots.size()));
+    charges.push_back(
+        std::min(s->read_slots(reads.data() + offset, n), s->slots.size()));
     offset += n;
   }
   if (offset != reads.size()) throw std::invalid_argument("missing read group");
-  s->ensure_barrier();
   std::unique_lock lock(s->mutex);
   s->healthy();
   s->protect_sources(reads);
@@ -908,14 +834,10 @@ void Worker::submit(std::vector<Op> reads,
   auto charge = charges.begin();
   for (const auto& [rid, n] : groups) {
     auto begin = reads.begin() + offset;
-    s->ready_reads.push_back({*charge++, s->issued++, rid, {begin, begin + n}});
+    s->ready_reads.push_back({*charge++, rid, {begin, begin + n}});
     offset += n;
   }
   s->space.notify_all();
-  if (!s->g.async) {
-    s->space.wait(lock, [&] { return s->error || s->issued == s->retired; });
-    s->healthy();
-  }
 }
 
 std::vector<std::string> Worker::finished() {

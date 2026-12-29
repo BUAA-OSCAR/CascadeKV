@@ -82,10 +82,7 @@ Queue* Layout::open(const Geometry& g, const uint64_t* stream_ids,
                     const uint64_t* scratch_ids) const {
   // During async prefill, let vLLM's small block-table copies run between
   // KV batches. Each cross-layer stream waits for its own batch to finish.
-  const int cross_depth =
-      g.async && (g.stage == Stage::Scheduler || g.stage == Stage::Full)
-          ? 1
-          : kDualStreamDepth;
+  const int cross_depth = g.async ? 1 : kDualStreamDepth;
   if (mla && !scratch) {
     if (g.layers > 64 || g.width > 65536) return nullptr;
     Transfer op{};
@@ -117,31 +114,10 @@ Queue* Layout::open(const Geometry& g, const uint64_t* stream_ids,
       kBatch, stream_ids, scratch_ids, bytes, kDualStreamDepth);
 }
 
-int Layout::save(const Geometry& g, const Op& op, const int64_t* map,
-                 void* output, bool snapshot, Stream stream) const {
-  if (snapshot)
-    return GatherSnapshot(g.pools.data(), mla, g.layers, g.width, g.page,
-                          op.pages.data(), output, stream);
-  auto* dst = static_cast<char*>(output);
-  if (!mla) {
-    uint64_t copies = 0;
-    return cascadekv_cross_layer_dma_batch(
-        reinterpret_cast<void*>(g.pools[0]), dst, map, g.layers, kBlock,
-        g.width, g.blocks, g.page, 0, 0, g.device, stream, &copies);
-  }
-  for (int t = 0; t < kBlock;) {
-    int end = t + 1;
-    while (end < kBlock && map[end] == map[end - 1] + 1) ++end;
-    for (int layer = 0; layer < g.layers; ++layer) {
-      auto from =
-          reinterpret_cast<const char*>(g.pools[layer]) + map[t] * g.width;
-      int rc = to_host(dst + (layer * kBlock + t) * g.width, from,
-                       (end - t) * g.width, stream);
-      if (rc) return rc;
-    }
-    t = end;
-  }
-  return 0;
+int Layout::save(const Geometry& g, const Op& op, const int64_t*, void* output,
+                 Stream stream) const {
+  return GatherSnapshot(g.pools.data(), mla, g.layers, g.width, g.page,
+                        op.pages.data(), output, stream);
 }
 
 int Transfer::submit(TransferBlock* b, const TransferRange* ranges, int count,

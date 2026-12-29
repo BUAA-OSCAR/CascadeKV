@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "ckv/metadata.h"
-#include <memory>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -24,26 +23,10 @@ struct Plan {
   std::vector<ReadGroup> groups;
 };
 
-// Whole-block ablations rendezvous across ranks before starting H2D.
-// No cache keys, addresses or publication state live in this mapping.
-class CpuBarrier {
- public:
-  CpuBarrier(const std::string& path, int ranks, bool owner);
-  ~CpuBarrier();
-  CpuBarrier(const CpuBarrier&) = delete;
-  void wait_cpu(int rank, int lane, uint64_t sequence);
-
- private:
-  uint64_t* cells_;
-  std::string path_;
-  int ranks_;
-  bool owner_;
-};
-
 class Index {
  public:
   Index(std::string path, int capacity, int ranks, int page, bool async,
-        bool grouped, const std::string& profile, const std::string& socket,
+        const std::string& profile, const std::string& socket,
         const std::string& fingerprint);
   int lookup(const std::string& rid, const std::vector<std::string>& keys,
              int tokens, int local);
@@ -66,10 +49,9 @@ class Index {
   };
   Op make(ckv::Ticket ticket, const Request& req, int block, int skip) const;
   int per_;
-  std::unique_ptr<CpuBarrier> barrier_;
   ckv::Metadata metadata_;
   std::unordered_map<std::string, Request> requests_;
-  bool grouped_;
+  bool async_;
   Plan plan_;
 };
 }  // namespace cascadekv

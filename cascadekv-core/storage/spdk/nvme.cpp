@@ -387,7 +387,7 @@ struct ckv_io final : ckv::BlobDisk {
       const auto window = slot * cfg.disk_bytes();
       if (!shared || write || region < 256 || !piece ||
           offset != window + range.source + pos || pos % piece ||
-          (bytes != cfg.block_bytes && bytes != std::min(piece, cfg.block_bytes - pos)) ||
+          bytes != std::min(piece, cfg.block_bytes - pos) ||
           window + range.offset + range.length > shared_bytes)
         return -EINVAL;
       offset = window + range.offset;
@@ -413,8 +413,7 @@ struct ckv_io final : ckv::BlobDisk {
     auto& c = active.back();
     if (pooled) {
       c.flight = region;
-      // Whole-block CPU barriers use flag zero. Registration prevents
-      // mixing a whole-block writer and chunk writers in one window.
+      // All readers of a shared window use the same chunk boundaries.
       const auto flag = page ? range.offset / 4096 : pos / piece;
       c.fence = &fences[slot * fence_stride + flag];
       if (peer || !c.fence->claim(region)) {

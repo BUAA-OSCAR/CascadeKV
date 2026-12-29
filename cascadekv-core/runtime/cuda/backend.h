@@ -29,7 +29,7 @@ struct Layout {
   Queue* open(const Geometry&, const uint64_t* streams,
               const uint64_t* scratch_ids) const;
   int save(const Geometry&, const Op&, const int64_t* map, void* dst,
-           bool snapshot, Stream stream) const;
+           Stream stream) const;
 };
 
 struct Transfer {

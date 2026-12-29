@@ -109,8 +109,8 @@ void exercise(const char* exe, const std::string& path, bool replicated,
     REQUIRE(scheduler.acquire({"c0"}).at(0).stage == cached[0].stage);
     return;
   }
-  Index writer(a, 1, 2, 256, false, false, cfg, socket, "model");
-  Index reader(b, 1, 2, 256, true, false, cfg, socket, "model");
+  Index writer(a, 1, 2, 256, false, cfg, socket, "model");
+  Index reader(b, 1, 2, 256, true, cfg, socket, "model");
   auto connect = [&](std::string id, int rank) {
     return Metadata(socket, cfg, id, "model", rank, 2, 1);
   };
@@ -118,8 +118,20 @@ void exercise(const char* exe, const std::string& path, bool replicated,
        r1 = connect(b, 1);
   REQUIRE(w0.pool() == r0.pool());
   if (replicated) {
-    reject(
-        [&] { Metadata mixed(socket, cfg, "mixed", "model", 0, 2, 1, false); });
+    // Ranks sharing an MLA window must agree on chunk boundaries.
+    auto other = path + "/smaller-chunks.json";
+    std::ifstream input(cfg);
+    std::string profile;
+    std::getline(input, profile);
+    REQUIRE(profile.back() == '}');
+    profile.pop_back();
+    std::ofstream(other)
+        << profile
+        << R"(,"chunk_sizing":{"ssd_gib_s":8,"h2d_gib_s":16,"control_us":0.25,)"
+        << R"("dseq_kib":128,"dseq_max_kib":128,"ssd_count":1,"stripe_kib":128}})";
+    REQUIRE(Profile::load(other.c_str()).chunk_bytes() !=
+            Profile::load(cfg.c_str()).chunk_bytes());
+    reject([&] { Metadata mixed(socket, other, "mixed", "model", 0, 2, 1); });
   }
   REQUIRE(access(a.c_str(), F_OK) != 0 && access(b.c_str(), F_OK) != 0);
   reject([&] { connect(a, 0); });

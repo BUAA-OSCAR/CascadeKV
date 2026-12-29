@@ -231,7 +231,7 @@ Op operation(ckv::Ticket t, uint32_t page = 0) {
   std::iota(op.pages.begin(), op.pages.end(), page);
   return op;
 }
-void exercise(Stage stage, bool async, unsigned qd) {
+void exercise(bool async, unsigned qd) {
   snapshots = writes = reads = 0;
   peak_reads = 0;
   read_qd = qd;
@@ -239,8 +239,7 @@ void exercise(Stage stage, bool async, unsigned qd) {
   auto path = "test-worker-" + std::to_string(getpid());
   TestPool pool(1, 1);
   auto observer = pool.client("observer", -1);
-  Index index(path, 1, 1, 16, async, stage != Stage::Full, pool.cfg,
-              pool.socket, "test");
+  Index index(path, 1, 1, 16, async, pool.cfg, pool.socket, "test");
   std::vector<uint32_t> pages(17);
   std::iota(pages.begin(), pages.end(), 0);
   std::vector<unsigned char> gpu(block);
@@ -253,7 +252,6 @@ void exercise(Stage stage, bool async, unsigned qd) {
                  16,
                  1,
                  block,
-                 stage,
                  pool.cfg,
                  path,
                  {uintptr_t(gpu.data())},
@@ -271,19 +269,14 @@ void exercise(Stage stage, bool async, unsigned qd) {
     // Force the private staging fallback to measure physical read depth.
     saves.at(0).stage = 0;
     worker.save(saves, version == 1 ? 1 : 0);
-    if (stage == Stage::Full && async) {
+    if (async) {
       CHECK(waits.size() == 2);
-    } else if (stage == Stage::Scheduler || stage == Stage::Full) {
+    } else {
       // The outbound copy and both H2D streams wait for the same gather.
       CHECK(waits.size() == 4);
       CHECK(waits[1].second == waits[2].second &&
             waits[1].second == waits[3].second);
       CHECK(waits[2].first != waits[3].first);
-    } else {
-      CHECK(waits.empty());
-    }
-    if (stage == Stage::Base) {
-      CHECK(ready(observer, key));
     }
     std::fill(gpu.begin(), gpu.end(), 0);
     if (version == 1) {
@@ -297,39 +290,36 @@ void exercise(Stage stage, bool async, unsigned qd) {
     CHECK(index.lookup("read", {key}, 257, 0) == 256);
     index.allocate("read", pages, 256);
     auto plan = index.finish_step();
-    if (!async && stage == Stage::Full)
+    if (!async) {
+      CHECK(plan.groups.empty());
       worker.restore(plan.reads);
-    else {
+    } else {
       CHECK(plan.groups.size() == 1);
       worker.submit(plan.reads, plan.groups);
-      if (async) {
-        auto deadline = std::chrono::steady_clock::now() + 2s;
-        std::vector<std::string> ids;
-        while (ids.empty() && std::chrono::steady_clock::now() < deadline) {
-          ids = worker.finished();
-          std::this_thread::yield();
-        }
-        CHECK(ids == std::vector<std::string>{"read"});
+      auto deadline = std::chrono::steady_clock::now() + 2s;
+      std::vector<std::string> ids;
+      while (ids.empty() && std::chrono::steady_clock::now() < deadline) {
+        ids = worker.finished();
+        std::this_thread::yield();
       }
+      CHECK(ids == std::vector<std::string>{"read"});
       CHECK(worker.finished().empty());
     }
     CHECK(std::all_of(gpu.begin(), gpu.end(),
                       [&](auto v) { return v == version; }));
   }
-  bool snapshot = stage == Stage::Scheduler || stage == Stage::Full;
-  CHECK(snapshots == (snapshot ? 2 : 0));
+  CHECK(snapshots == 2);
   CHECK(writes == 2 && index.evictions() == 1);
-  CHECK(reads == (stage == Stage::Full ? 4 : 2));
-  CHECK(peak_reads == (stage == Stage::Full ? std::min(qd, 2u) : 1));
+  CHECK(reads == 4);
+  CHECK(peak_reads == std::min(qd, 2u));
 }
 
-// Each request reads two whole blocks, one at a time. CC and Scheduler can
-// issue a second request even when the first SSD completion is withheld.
-void io_depth(Stage stage) {
+// A multi-block request can use the full queue, even with one reader.
+void io_depth() {
+  read_qd = 4;
   using namespace std::chrono_literals;
   auto path = "test-depth-" + std::to_string(getpid());
   TestPool pool(2, 1);
-  CpuBarrier barrier(path, 1, true);
   auto scheduler = pool.client(path, -1);
   std::vector<unsigned char> gpu(4 * block, 9);
   auto tickets = scheduler.reserve({"a", "b"});
@@ -348,35 +338,34 @@ void io_depth(Stage stage) {
                  64,
                  2,
                  4 * block,
-                 stage,
                  pool.cfg,
                  path,
                  {uintptr_t(gpu.data())},
-                 false,
+                 true,
                  pool.socket,
                  "test"});
-  const size_t expected = stage == Stage::Base ? 1 : 2;
   peak_writes = 0;
   // The depth test needs committed blocks on SSD, not host hits.
   for (auto& t : tickets) t.stage = 0;
   worker.save({operation(tickets.at(0)), operation(tickets.at(1), 16)}, 0);
   worker.flush();
-  CHECK(peak_writes == expected);
+  CHECK(peak_writes == 2);
   std::fill(gpu.begin(), gpu.end(), 0);
   peak_reads = 0;
   worker.submit(read(2), {{"single", 2}});
-  CHECK(peak_reads == 1);
+  worker.flush();
+  CHECK(peak_reads == 4);
   reads = 0;
   peak_reads = 0;
   hold_read = true;
   auto ops = read(4);
-  std::thread submit([&] { worker.submit(ops, {{"a", 2}, {"b", 2}}); });
+  worker.submit(ops, {{"a", 2}, {"b", 2}});
   auto deadline = std::chrono::steady_clock::now() + 2s;
-  while (peak_reads < expected && std::chrono::steady_clock::now() < deadline)
+  while (peak_reads < read_qd && std::chrono::steady_clock::now() < deadline)
     std::this_thread::sleep_for(1ms);
   hold_read = false;
-  submit.join();
-  CHECK(peak_reads == expected && reads == 4);
+  worker.flush();
+  CHECK(peak_reads == read_qd && reads == 8);
   CHECK(std::all_of(gpu.begin(), gpu.end(), [](auto v) { return v == 9; }));
 }
 
@@ -386,7 +375,7 @@ void grouped(bool async) {
   constexpr int n = 9;
   auto path = "test-group-" + std::to_string(getpid());
   TestPool pool(1, 2);
-  Index index(path, 1, 2, 16, async, true, pool.cfg, pool.socket, "test");
+  Index index(path, 1, 2, 16, async, pool.cfg, pool.socket, "test");
   std::vector<uint32_t> pages(17);
   std::iota(pages.begin(), pages.end(), 0);
   std::vector<unsigned char> gpu[2];
@@ -407,17 +396,16 @@ void grouped(bool async) {
                                                   n * 16,
                                                   1,
                                                   3 * block,
-                                                  Stage::CC,
                                                   pool.cfg,
                                                   path,
                                                   {uintptr_t(gpu[r].data())},
                                                   async,
                                                   pool.socket,
                                                   "test"});
-    // Both ranks share the staged hit until the last writer commits.
-    hold_write = r == 1 && !async;
+    // Exercise shared staging for sync and physical reads for async.
+    if (async) writes.at(0).stage = 0;
     worker[r]->save(writes, 0);
-    if (!hold_write) worker[r]->flush();
+    worker[r]->flush();
     std::fill(gpu[r].begin(), gpu[r].end(), 0);
   }
   for (int i = 0; i < n; ++i) {
@@ -428,8 +416,10 @@ void grouped(bool async) {
   }
   auto plan = index.finish_step();
   auto run = [&](int r) {
-    worker[r]->submit(plan.reads, plan.groups);
-    if (r == 1) hold_write = false;
+    if (async)
+      worker[r]->submit(plan.reads, plan.groups);
+    else
+      worker[r]->restore(plan.reads);
     worker[r]->flush();
     auto ids = worker[r]->finished();
     CHECK(ids.size() == (async ? n : 0));
@@ -440,7 +430,7 @@ void grouped(bool async) {
   std::this_thread::sleep_for(std::chrono::milliseconds(10));
   run(0);
   peer.join();
-  CHECK(reads == (async ? 2 * n : 0));
+  CHECK(reads == (async ? 4 * n : 0));
 }
 
 // Hold one SSD read through the idle flush. A normal write should wait
@@ -449,7 +439,6 @@ void read_priority(bool expire) {
   using namespace std::chrono_literals;
   auto path = "test-priority-" + std::to_string(getpid());
   TestPool pool(2, 1);
-  CpuBarrier barrier(path, 1, true);
   auto scheduler = pool.client(path, -1);
   std::vector<unsigned char> gpu(2 * block, 1);
   auto writes = scheduler.reserve({"a", "b"});
@@ -469,7 +458,6 @@ void read_priority(bool expire) {
                    32,
                    2,
                    4 * block,
-                   Stage::Scheduler,
                    pool.cfg,
                    path,
                    {uintptr_t(gpu.data())},
@@ -488,7 +476,7 @@ void read_priority(bool expire) {
     reads = 0;
     hold_read = true;
     worker.submit({operation(scheduler.acquire({"a"}).at(0))}, {{"test", 1}});
-    wait([] { return reads.load() == 1; });
+    wait([] { return reads.load() == 2; });
     worker.save({b}, 0);
     std::this_thread::sleep_for(40ms);
     bool deferred = !ready(scheduler, "b");
@@ -505,7 +493,7 @@ void read_priority(bool expire) {
     reads_seen += line.rfind("R,", 0) == 0;
     delays += line.rfind("D,", 0) == 0;
   }
-  CHECK(writes_seen == 2 && reads_seen == 1 && delays >= 1);
+  CHECK(writes_seen == 2 && reads_seen == 2 && delays >= 1);
   CHECK(unlink(csv.c_str()) == 0);
 }
 
@@ -527,7 +515,6 @@ void staged_hit(bool async) {
                  32,
                  1,
                  block,
-                 Stage::Full,
                  pool.cfg,
                  path,
                  {uintptr_t(gpu.data())},
@@ -566,11 +553,10 @@ void staged_hit(bool async) {
   CHECK(std::all_of(gpu.begin(), gpu.end(), [](auto v) { return v == 7; }));
 }
 
-// Two shared buffers need no private staging, even at a CPU barrier.
+// Shared hits need no private slots, even with a single-slot worker.
 void borrowed() {
   TestPool pool(2, 1);
   auto path = pool.root + "/borrowed";
-  CpuBarrier barrier(path, 1, true);
   auto scheduler = pool.client(path, -1);
   std::vector<unsigned char> gpu(2 * block, 7);
   Worker worker({0,
@@ -582,7 +568,6 @@ void borrowed() {
                  32,
                  2,
                  block,
-                 Stage::Scheduler,
                  pool.cfg,
                  path,
                  {uintptr_t(gpu.data())},
@@ -597,7 +582,7 @@ void borrowed() {
   CHECK(hits.size() == 2 && hits[0].stage && hits[1].stage);
   std::fill(gpu.begin(), gpu.end(), 0);
   reads = 0;
-  worker.submit({operation(hits[0]), operation(hits[1], 16)}, {{"both", 2}});
+  worker.restore({operation(hits[0]), operation(hits[1], 16)});
   worker.flush();
   auto next = scheduler.reserve({"c", "d"});
   CHECK(next.at(0).stage && next.at(1).stage && next[0].stage != next[1].stage);
@@ -610,8 +595,21 @@ void windowed_restore() {
   auto path = pool.root + "/window";
   auto scheduler = pool.client(path, -1);
   std::vector<unsigned char> gpu(3 * block, 9);
-  Worker worker({0, 1, 0, 16, 16, 1024, 48, 1, block, Stage::Full, pool.cfg,
-                 path, {uintptr_t(gpu.data())}, true, pool.socket, "test"});
+  Worker worker({0,
+                 1,
+                 0,
+                 16,
+                 16,
+                 1024,
+                 48,
+                 1,
+                 block,
+                 pool.cfg,
+                 path,
+                 {uintptr_t(gpu.data())},
+                 true,
+                 pool.socket,
+                 "test"});
   auto save = scheduler.reserve({"a"}).at(0);
   save.stage = 0;
   worker.save({operation(save)}, 0);
@@ -646,7 +644,6 @@ void early_reuse() {
                  16,
                  1,
                  block,
-                 Stage::Full,
                  pool.cfg,
                  path,
                  {uintptr_t(gpu.data())},
@@ -729,7 +726,6 @@ void bandwidth_trace(const char* directory = nullptr, size_t size = 5 << 20) {
                  32,
                  2,
                  2 * block,
-                 Stage::Full,
                  pool.cfg,
                  "bandwidth",
                  {uintptr_t(gpu.data())},
@@ -768,9 +764,8 @@ void protect_overlapping_snapshot(bool mla, bool batch_dma = false) {
   std::vector<uint64_t> pools;
   for (int i = 0; i < (mla ? layers : 1); ++i)
     pools.push_back(uintptr_t(gpu.data() + i * gpu.size() / layers));
-  Worker worker({0, 1, 0, 16, layers, 1024, 48, 2, 4 * block, Stage::Full,
-                 pool.cfg, "page-wait", pools, true, pool.socket, "test", 0,
-                 mla});
+  Worker worker({0, 1, 0, 16, layers, 1024, 48, 2, 4 * block, pool.cfg,
+                 "page-wait", pools, true, pool.socket, "test", 0, mla});
   auto t = scheduler.reserve({"a", "b"});
   worker.save({operation(t[0])}, 0);
   worker.flush();
@@ -810,7 +805,7 @@ void protect_overlapping_snapshot(bool mla, bool batch_dma = false) {
   }
 }
 
-void failed_save(Stage stage) {
+void failed_save() {
   TestPool pool(2, 1);
   std::vector<unsigned char> gpu(block);
   Worker worker({0,
@@ -822,7 +817,6 @@ void failed_save(Stage stage) {
                  16,
                  2,
                  2 * block,
-                 stage,
                  pool.cfg,
                  "failed-save",
                  {uintptr_t(gpu.data())},
@@ -852,9 +846,8 @@ int main(int argc, char** argv) {
   }
   bandwidth_trace();
   bandwidth_trace(nullptr, 128 << 10);  // 64 pieces in a single block.
-  for (auto mode : {Stage::Base, Stage::CC, Stage::Scheduler}) io_depth(mode);
-  failed_save(Stage::Base);
-  failed_save(Stage::Full);
+  io_depth();
+  failed_save();
   completions();
   protect_overlapping_snapshot(false);
   protect_overlapping_snapshot(true);
@@ -868,9 +861,8 @@ int main(int argc, char** argv) {
   read_priority(true);
   grouped(false);
   grouped(true);
-  for (auto mode : {Stage::Base, Stage::CC, Stage::Scheduler, Stage::Full})
-    for (bool async : {false, true}) {
-      exercise(mode, async, 4);
-      if (mode == Stage::Full) exercise(mode, async, 1);
-    }
+  for (bool async : {false, true}) {
+    exercise(async, 4);
+    exercise(async, 1);
+  }
 }

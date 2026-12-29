@@ -261,6 +261,7 @@ class Examples(unittest.TestCase):
                         self.assertNotIn("block_bytes", io)
                         self.assertEqual(extra["io_config"], str(dest / "io.json"))
                         self.assertEqual(extra["metadata_socket"], str(dest / "metadata.sock"))
+                        self.assertNotIn("stage", extra)
                         self.assertTrue(extra["async_restore"])
                         if backend == "spdk":
                             self.assertFalse(io["allow_raw_nvme"])
@@ -387,7 +388,8 @@ class Examples(unittest.TestCase):
                          system="cascadekv", backend="io_uring"))
             engine = replay.read(paths[0] / "engine.json")
             engine["kv_transfer_config"]["kv_connector_extra_config"] = dict(
-                stage="full", async_restore=False)
+                async_restore=False
+            )
             replay.write(ref / "engine.json", engine)
             replay.write(ref / "benchmark.json", replay.read(paths[0] / "benchmark.json"))
             replay.write(ref / "requests.json", [dict(r, prefill_ms=0.75) for r in rows])
@@ -395,6 +397,10 @@ class Examples(unittest.TestCase):
                          phase="all", read_bytes=123, ssd_gib_s=2, e2e_gib_s=1)])
             result = report.compare([ref, *paths])
             self.assertEqual([r["cascadekv_gain_pct"] for r in result], [None, 25, 25])
+            engine["kv_transfer_config"]["kv_connector_extra_config"]["stage"] = "full"
+            replay.write(ref / "engine.json", engine)
+            with self.assertRaisesRegex(ValueError, "stage"):
+                report.compare([ref, *paths])
             rows[0]["sha256"] = "other"
             replay.write(paths[0] / "requests.json", rows)
             with self.assertRaises(ValueError):

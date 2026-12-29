@@ -122,7 +122,12 @@ def configure(cfg, out, pool, socket, model="qwen2.5", system="cascadekv", workl
         kv_connector="CascadeKVConnector",
         kv_connector_module_path="cascadekv.connector",
         kv_role="kv_both",
-        kv_connector_extra_config=dict(stage="full"),
+        kv_connector_extra_config=dict(
+            io_config=str(out / "io.json"),
+            metadata_socket=str(socket),
+            cache_namespace=f"benchmark-{weights.name}-{workload}",
+            async_restore=False,
+        ),
     )
     if "model" in cfg["engine"]:
         raise ValueError("set the weights path with io.model_config or --model")
@@ -130,12 +135,6 @@ def configure(cfg, out, pool, socket, model="qwen2.5", system="cascadekv", workl
         raise ValueError("the benchmark manages kv_transfer_config")
     if "staging_gib" in cfg:
         raise ValueError("Set io.staging_gib to the instance budget in GiB")
-    connector["kv_connector_extra_config"].update(
-        io_config=str(out / "io.json"),
-        metadata_socket=str(socket),
-        cache_namespace=f"benchmark-{weights.name}-{workload}",
-        async_restore=False,
-    )
     if system != "cascadekv":
         connector = dict(kv_connector="LMCacheConnectorV1", kv_role="kv_both")
     engine = dict(

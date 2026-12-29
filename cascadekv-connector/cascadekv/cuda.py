@@ -6,12 +6,12 @@ class DeviceAdapter:
     layout_tag = ()
     early_export = True
 
-    def _init_export(self, worker, stage, model, layers):
+    def _init_export(self, worker, model, layers):
         self._export = None
         self._remaining = None
         self._early = False
         self._layers = ()
-        if worker and stage in ("cc_scheduler", "full") and model.enforce_eager:
+        if worker and model.enforce_eager:
             self._layers = tuple(layers)
 
     @property

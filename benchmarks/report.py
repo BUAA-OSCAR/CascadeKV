@@ -20,7 +20,9 @@ def compare(roots):
         system = run["system"]
         if system == "cascadekv":
             extra = connector["kv_connector_extra_config"]
-            sync = extra.get("async_restore") is False and extra["stage"] == "full"
+            if "stage" in extra:
+                raise ValueError(f"Unexpected connector option stage in {root}")
+            sync = extra.get("async_restore") is False
         else:
             sync = read(root / "lmcache.yaml")["enable_async_loading"] is False
         if not sync or engine["async_scheduling"] or not engine["enable_prefix_caching"]:

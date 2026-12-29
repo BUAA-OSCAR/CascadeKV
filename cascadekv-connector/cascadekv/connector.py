@@ -98,17 +98,17 @@ class CascadeKVConnector(DeviceAdapter, KVConnectorBase_V1):
         # receives hold references until vLLM reports completion on every rank.
         if vllm_config.scheduler_config.async_scheduling and not self._async:
             raise ValueError("synchronous restore requires --no-async-scheduling")
-        stage = self._options.get("stage", "full")
-        if stage not in native.Stage.__members__:
-            raise ValueError("stage must be base, cc, cc_scheduler or full")
-        self._stage = native.Stage.__members__[stage]
+        if "stage" in self._options:
+            raise ValueError(
+                "Remove stage from kv_connector_extra_config. "
+                "CascadeKV always uses the full pipeline."
+            )
         engine = sha256(self._kv_transfer_config.engine_id.encode()).hexdigest()
         self._path = f"/dev/shm/cascadekv-{getuid()}-{engine}"
         self._worker = self._index = None
         if self.early_export:
             self._init_export(
                 role == KVConnectorRole.WORKER,
-                stage,
                 model,
                 kv_cache_config.kv_cache_groups[0].layer_names,
             )
@@ -119,7 +119,6 @@ class CascadeKVConnector(DeviceAdapter, KVConnectorBase_V1):
                 self._ranks,
                 self._page,
                 self._async,
-                stage != "full",
                 self._profile,
                 self._socket,
                 self._fingerprint,
@@ -200,7 +199,6 @@ class CascadeKVConnector(DeviceAdapter, KVConnectorBase_V1):
             int(self._options["staging_gib"])
             if "staging_gib" in self._options
             else None,
-            self._stage,
             [t.data_ptr() for t in pools],
             self._async,
             self._socket,

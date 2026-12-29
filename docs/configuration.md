@@ -68,7 +68,7 @@ and [benchmark runner](../benchmarks/README.md) set this for you.
 CascadeKV reads the layer count and attention dimensions from the model
 or its `text_config` and checks the registered tensors at startup.
 
-Use one uniform BF16 KVCache group with `stage` set to `full`. The
+Use one uniform BF16 KVCache group. The
 bundled templates cover TP=1 and TP=2 for Qwen and TP=1, 2, 4 and 8
 for DeepSeek. For other supported group sizes, provide
 a matching `benchmark-tp<N>.json` with one I/O core per rank.
@@ -149,7 +149,7 @@ dividing the remaining memory among workers.
 | 1 | 20 GiB | 1,008 MiB | 19,440 MiB |
 | 2 | 40 GiB | 1,008 MiB | 19,968 MiB |
 
-In full mode a prefix can exceed the private staging space of a worker.
+A prefix can exceed the private staging space of a worker.
 CascadeKV copies one window of blocks to the GPU, reuses the slots after
 those copies finish and reports the request ready after the last window.
 For example, a Qwen2.5-14B worker at TP=1 can restore a 32,768-token

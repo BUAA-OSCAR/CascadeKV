@@ -65,8 +65,8 @@ void worker(int fd, int rank, const std::string& name, const std::string& cfg,
   }
   {
     Worker w({rank, 2, rank, 16, layers, width, pages, int(spec.capacity),
-              std::max<uint64_t>(256ull << 20, size), Stage::Full, cfg, name,
-              ptrs, async_restore, socket, "roundtrip", 0, mla});
+              std::max<uint64_t>(256ull << 20, size), cfg, name, ptrs,
+              async_restore, socket, "roundtrip", 0, mla});
     send_msg(fd, {'I', {}});
     while (true) {
       Message m;

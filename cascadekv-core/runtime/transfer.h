@@ -32,13 +32,11 @@ struct Row {
 const std::vector<ckv::Ticket>& completed_reads(const Lane* lane);
 
 // The caller owns the client, host regions and GPU pools through finish().
-// A single thread drives each client. parts=0 waits for a CPU barrier.
+// A single thread drives each client.
 // When requested, finish() returns one row for each transferred piece.
 extern "C" {
 Lane* cascadekv_lane_create(ckv_io_t* client, const Region* slots, int count,
                             unsigned read_qd);
-Lane* cascadekv_lane_create_serial(ckv_io_t* client, const Region* slots,
-                                   int count);
 void cascadekv_lane_destroy(Lane* lane);
 int cascadekv_lane_slot(Lane* l, int index);
 // Use precomputed per-block skips for a batch of independent requests.
@@ -47,8 +45,7 @@ Request* cascadekv_lane_restore(int parts, Lane* l, Queue* q,
                                 int64_t len);
 void cascadekv_lane_abort(Lane* l);
 int cascadekv_lane_peak_reads(Lane* l);
-int cascadekv_lane_wait_cpu(Lane* l, Request* r);
-int cascadekv_lane_finish(Lane* l, Request* r, Row* rows, int cancel);
+int cascadekv_lane_finish(Lane* l, Request* r, Row* rows);
 void cascadekv_lane_kick(Lane* l);
 int cascadekv_lane_busy(Lane* l);
 int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle,

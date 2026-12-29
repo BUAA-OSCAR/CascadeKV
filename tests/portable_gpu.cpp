@@ -102,8 +102,9 @@ int main(int argc, char** argv) try {
     for (int l = 0; l < (mla ? layers : 1); ++l)
       pools.push_back(uintptr_t(gpu) + l * width * 256 * group.size());
     {
-      Worker w({rank, tp, device, 16, layers, width, int(16 * group.size()), 4, bytes, Stage::Full,
-                argv[1], engine, pools, async, argv[2], "portable-test", 0, mla});
+      Worker w({rank, tp, device, 16, layers, width, int(16 * group.size()), 4,
+                bytes, argv[1], engine, pools, async, argv[2], "portable-test",
+                0, mla});
       if (read) {
         CHECK(cudaMemset(gpu, 0, total) == cudaSuccess);
         CHECK(cudaDeviceSynchronize() == cudaSuccess);
