@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from benchmarks.common import read, write
+from benchmarks.common import baselines, read, write
 from benchmarks.report import compare
 
 
@@ -14,15 +14,19 @@ class Report(unittest.TestCase):
             root = Path(temp)
             rows = [dict(request_id=str(i), sha256="a", prefill_ms=1, ttft_ms=2, tpot_ms=3)
                     for i in range(90)]
+            io = dict(cores=[0, 1], snapshot_core=2, capacity_gib=257, ranks=2)
             paths = [root / name for name in ("lmcache", "mooncake")]
             for p in paths:
                 p.mkdir()
                 write(p / "run.json", dict(system=p.name, backend=p.name, model="m",
-                             workload="vllm_benchmark", gpus="0", numa_node=0))
+                             workload="vllm_benchmark", gpus="0,1", numa_node=0, ranks=2))
                 write(p / "engine.json", dict(kv_transfer_config={}, async_scheduling=False,
-                             enable_prefix_caching=True))
-                write(p / "benchmark.json", dict(io=dict(cores=[0], snapshot_core=1)))
-                write(p / "lmcache.yaml", dict(enable_async_loading=False))
+                             enable_prefix_caching=True, tensor_parallel_size=2))
+                write(p / "benchmark.json", dict(io=io))
+                profile, env = baselines.profile(p.name, p, io)
+                write(p / "lmcache.yaml", profile)
+                if p.name == "mooncake":
+                    write(p / "offload.json", env)
                 write(p / "requests.json", rows)
                 write(p / "bandwidth.json", [dict(case=p.name, backend=p.name, phase="all",
                              read_bytes=123, ssd_gib_s=2, e2e_gib_s=1)])
@@ -41,15 +45,31 @@ class Report(unittest.TestCase):
                 async_restore=True
             )
             write(ref / "engine.json", engine)
-            write(ref / "benchmark.json", read(paths[0] / "benchmark.json"))
+            write(ref / "benchmark.json", dict(io=io))
+            write(ref / "io.json", io)
             write(ref / "requests.json", [dict(r, prefill_ms=0.75) for r in rows])
             write(ref / "bandwidth.json", [dict(case="cascadekv", backend="io_uring",
                          phase="all", read_bytes=123, ssd_gib_s=2, e2e_gib_s=1)])
             legacy_rows = compare([ref, *paths])
             self.assertTrue(all(r["cascadekv_gain_pct"] is None for r in legacy_rows))
+            self.assertEqual([r["capacity_gib"] for r in legacy_rows], [257] * 3)
+            # The old baseline could silently use 1 TiB despite the template.
+            lmcache, mooncake = paths
+            for file, field, wrong in (
+                (lmcache / "lmcache.yaml", "max_local_disk_size", 512),
+                (mooncake / "offload.json", "MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES", "1"),
+                (ref / "io.json", "capacity_gib", 1024),
+                (ref / "run.json", "capacity_gib", 1024),
+            ):
+                with self.subTest(file=file):
+                    saved = read(file)
+                    write(file, dict(saved, **{field: wrong}))
+                    with self.assertRaisesRegex(ValueError, "SSD capacity"):
+                        compare([ref, *paths])
+                    write(file, saved)
             for p in [ref, *paths]:
                 run = read(p / "run.json")
-                run.update(cpu_affinity="2,3", initial_cache_state="cold")
+                run.update(cpu_affinity="2,3", initial_cache_state="cold", capacity_gib=257)
                 if p == ref:
                     run.update(initial_committed_blocks=0)
                 write(p / "run.json", run)
@@ -63,6 +83,14 @@ class Report(unittest.TestCase):
             self.assertEqual(result[0]["initial_committed_blocks"], 0)
             self.assertEqual(result[1]["initial_cache_state"], "cold")
             original = read(ref / "run.json")
+            smaller = root / "smaller"
+            shutil.copytree(ref, smaller)
+            smaller_io = dict(io, capacity_gib=256)
+            write(smaller / "benchmark.json", dict(io=smaller_io))
+            write(smaller / "io.json", smaller_io)
+            write(smaller / "run.json", dict(original, capacity_gib=256))
+            with self.assertRaisesRegex(ValueError, "SSD capacity differs"):
+                compare([smaller, *paths])
             for change in [dict(cpu_affinity="2,3,4"),
                            dict(initial_cache_state="populated", initial_committed_blocks=5),
                            dict(initial_cache_state="populated")]:

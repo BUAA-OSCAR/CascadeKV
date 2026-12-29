@@ -103,7 +103,7 @@ def main():
     )
     run = dict(system=args.system, backend=backend, workload=args.workload,
                model=args.model, ranks=io["ranks"], gpus=resolved["CUDA_VISIBLE_DEVICES"],
-               numa_node=cfg["numa_node"])
+               numa_node=cfg["numa_node"], capacity_gib=io["capacity_gib"])
     if native:
         extra = engine["kv_transfer_config"]["kv_connector_extra_config"]
         run.update(async_restore=extra["async_restore"], read_qd=io.get("read_qd", 32),
@@ -123,7 +123,7 @@ def main():
         if native:
             preview.update(io=io, executable=str(meta), **calibration)
         else:
-            profile, env = baselines.profile(args.system, scratch / "<temporary-pool>", io["ranks"])
+            profile, env = baselines.profile(args.system, scratch / "<temporary-pool>", io)
             preview.update(lmcache=profile, offload=env)
         print(json.dumps(preview, indent=2))
         return
@@ -135,7 +135,7 @@ def main():
     if raw:
         validate_raw(io)
     else:
-        scratch = file_scratch(cfg, io, baseline=not native)
+        scratch = file_scratch(cfg, io)
     if not shutil.which("numactl"):
         raise RuntimeError("numactl is required")
     binding = cpu_binding(cfg)
@@ -178,7 +178,7 @@ def main():
             ))
             wait_for(child, socket.is_socket, 600)
         else:
-            profile, offload = baselines.profile(args.system, pool, io["ranks"])
+            profile, offload = baselines.profile(args.system, pool, io)
             write(out / "lmcache.yaml", profile)
             env.update(offload, LMCACHE_CONFIG_FILE=str(out / "lmcache.yaml"),
                        LMCACHE_USE_EXPERIMENTAL="True", LMCACHE_TRACK_USAGE="false")

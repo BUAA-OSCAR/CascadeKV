@@ -62,7 +62,12 @@ Leave additional space for metadata. CascadeKV rounds down to complete
 blocks. A 1 TiB pool fits 21,845 Qwen2.5-14B BF16 blocks at either TP
 size.
 
-If you need an exact block count, use `capacity` **instead of**
+For [vLLM Benchmark and ShareGPT](../benchmarks/README.md#vllm-benchmark-and-sharegpt),
+set `io.capacity_gib` in the benchmark JSON for all three systems.
+LMCache Disk and Mooncake SSD divide that total equally across TP ranks.
+Mounted SSD runs require an additional 4 GiB of free space.
+
+For a service that needs an exact block count, use `capacity` **instead of**
 `capacity_gib`. For example, `"capacity": 1024` and `"capacity_gib": 48`
 give Qwen2.5-14B the same 1,024 blocks. Set only one of these fields.
 

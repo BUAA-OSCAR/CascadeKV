@@ -9,7 +9,9 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from benchmarks.common import read
+from benchmarks.common import GIB, read
+from benchmarks.common.baselines import MOONCAKE_DISK_LIMITS
+from benchmarks.common.config import capacity_gib
 from benchmarks.common.metrics import summarize
 
 
@@ -30,16 +32,44 @@ def conditions(run, root):
     return mask, count
 
 
+def check_capacity(root, run, io, engine, profile):
+    """Cross-check the requested budget against the generated backend settings."""
+    gib = capacity_gib(io)
+    ranks = io["ranks"]
+    # Older baseline runs can have a fixed disk limit despite a custom benchmark.json.
+    recorded = run.get("capacity_gib", gib)
+    if (type(recorded) is not int or recorded != gib or run.get("ranks") != ranks
+            or engine.get("tensor_parallel_size") != ranks):
+        raise ValueError(f"inconsistent SSD capacity or rank count in {root}")
+    if run["system"] == "cascadekv":
+        actual = read(root / "io.json")
+        matches = capacity_gib(actual) == gib and actual["ranks"] == ranks
+    elif run["system"] == "lmcache":
+        limit = profile.get("max_local_disk_size")
+        matches = type(limit) in (int, float) and limit == gib / ranks
+    elif run["system"] == "mooncake":
+        offload = read(root / "offload.json")
+        limit = str(gib * GIB // ranks)
+        matches = all(offload.get(key) == limit for key in MOONCAKE_DISK_LIMITS)
+    else:
+        raise ValueError(f"unknown benchmark system in {root}")
+    if not matches:
+        raise ValueError(f"backend SSD capacity differs from benchmark.json in {root}")
+    return gib
+
+
 def compare(roots):
     records = []
     reference = None
     reference_conditions = None
+    reference_capacity = None
     for root in roots:
         run = read(root / "run.json")
         engine = read(root / "engine.json")
         connector = engine.pop("kv_transfer_config")
         cfg = read(root / "benchmark.json")
         system = run["system"]
+        profile = None
         if system == "cascadekv":
             extra = connector["kv_connector_extra_config"]
             if "stage" in extra:
@@ -48,9 +78,14 @@ def compare(roots):
             if type(async_restore) is not bool:
                 raise ValueError(f"missing or invalid async_restore in {root}")
         else:
-            async_restore = read(root / "lmcache.yaml")["enable_async_loading"]
+            profile = read(root / "lmcache.yaml")
+            async_restore = profile["enable_async_loading"]
             if async_restore is not False:
                 raise ValueError(f"expected synchronous baseline loading in {root}")
+        gib = check_capacity(root, run, cfg["io"], engine, profile)
+        if reference_capacity is not None and gib != reference_capacity:
+            raise ValueError(f"SSD capacity differs in {root} ({gib} vs {reference_capacity} GiB)")
+        reference_capacity = gib
         if engine["async_scheduling"] or not engine["enable_prefix_caching"]:
             raise ValueError(f"expected synchronous scheduling and prefix caching in {root}")
         timing = root / "timing.json"
@@ -75,7 +110,7 @@ def compare(roots):
             records.append(dict(model=run["model"], workload=run["workload"],
                                 system=system, backend=run["backend"], phase=phase,
                                 async_restore=async_restore, read_qd=run.get("read_qd"),
-                                cpu_affinity=run.get("cpu_affinity"),
+                                capacity_gib=gib, cpu_affinity=run.get("cpu_affinity"),
                                 pool_name=run.get("pool_name"), create_pool=run.get("create_pool"),
                                 initial_cache_state=run.get("initial_cache_state"),
                                 initial_committed_blocks=run.get("initial_committed_blocks"),

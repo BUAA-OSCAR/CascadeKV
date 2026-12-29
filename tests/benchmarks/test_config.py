@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from benchmarks.common import ROOT, baselines, read
-from benchmarks.common.config import configure, meta_command, select_storage
+from benchmarks.common import GIB, ROOT, baselines, read, write
+from benchmarks.common.config import configure, file_scratch, meta_command, select_storage
 
 
 def sizes(name):
@@ -43,6 +45,60 @@ class Capacity(unittest.TestCase):
             cfg["io"]["ranks"] = tp
             with self.assertRaisesRegex(ValueError, "requires TP"):
                 configure(cfg, root, root, root / "sock", "deepseek")
+
+    def test_custom_ssd_budget(self):
+        cfg = read(ROOT / "examples/qwen2.5-14b/benchmark-tp2.json")
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "input.json"
+            for gib in (256, 257):
+                cfg["io"]["capacity_gib"] = gib
+                write(config, cfg)
+                for workload in ("vllm_benchmark", "sharegpt"):
+                    for system in ("cascadekv", "lmcache", "mooncake"):
+                        with self.subTest(gib=gib, workload=workload, system=system):
+                            cmd = [sys.executable, "-B", ROOT / "benchmarks/benchmark.py",
+                                   "--dry-run", "--config", config,
+                                   "--workload", workload, "--system", system]
+                            result = json.loads(subprocess.check_output(cmd))
+                            self.assertEqual(result["capacity_gib"], gib)
+                            if system == "cascadekv":
+                                self.assertEqual(result["io"]["capacity_gib"], gib)
+                            elif system == "lmcache":
+                                self.assertEqual(result["lmcache"]["max_local_disk_size"], gib / 2)
+                            else:
+                                for key in ("TOTAL_SIZE_LIMIT_BYTES", "BUCKET_MAX_TOTAL_SIZE",
+                                            "BUCKET_MAX_PHYSICAL_BYTES"):
+                                    self.assertEqual(result["offload"]["MOONCAKE_OFFLOAD_" + key],
+                                                     str(gib * GIB // 2))
+
+    def test_ssd_budget_validation(self):
+        cfg = read(ROOT / "examples/qwen2.5-14b/benchmark.json")
+        with patch.dict(os.environ, LMCACHE_MAX_LOCAL_DISK_SIZE="999"):
+            _, _, env = configure(cfg, ROOT, ROOT, ROOT / "sock", system="lmcache")
+            self.assertNotIn("LMCACHE_MAX_LOCAL_DISK_SIZE", env)
+        for system in ("cascadekv", "lmcache", "mooncake"):
+            for value in (None, True, 0, -1, 1.5, "256"):
+                cfg["io"]["capacity_gib"] = value
+                with self.subTest(system=system, value=value):
+                    with self.assertRaisesRegex(ValueError, "capacity_gib"):
+                        configure(cfg, ROOT, ROOT, ROOT / "sock", system=system)
+        with self.assertRaisesRegex(ValueError, "whole bytes"):
+            baselines.profile("mooncake", ROOT, dict(ranks=3, capacity_gib=1))
+
+    def test_scratch_budget_with_headroom(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(Path, "is_mount", return_value=True),
+            patch("shutil.disk_usage") as usage,
+        ):
+            cfg = dict(scratch_mount=tmp)
+            for gib in (256, 2048):
+                io = dict(capacity_gib=gib, ranks=2)
+                usage.return_value.free = (gib + 4) * GIB
+                self.assertEqual(file_scratch(cfg, io), Path(tmp).resolve())
+                usage.return_value.free -= 1
+                with self.assertRaisesRegex(RuntimeError, "insufficient free space"):
+                    file_scratch(cfg, io)
 
     def test_identical_workload(self):
         root = ROOT
@@ -207,7 +263,8 @@ class Examples(unittest.TestCase):
     def test_systems_and_workloads(self):
         for ranks in (1, 2):
             for system in ("lmcache", "mooncake"):
-                profile, env = baselines.profile(system, Path("pool"), ranks)
+                io = dict(ranks=ranks, capacity_gib=1024)
+                profile, env = baselines.profile(system, Path("pool"), io)
                 self.assertEqual(profile["lookup_server_worker_ids"], list(range(ranks)))
                 self.assertFalse(profile["enable_async_loading"])
                 if system == "mooncake":

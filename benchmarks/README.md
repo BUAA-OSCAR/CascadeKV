@@ -37,9 +37,21 @@ NVMe. Both baselines use a mounted SSD.
 | `lmcache` | LMCache Disk with direct I/O requested | 50 GiB per rank |
 | `mooncake` | Mooncake Store with SSD offload through LMCacheConnectorV1 | Per rank, 10 GiB for LMCache, 38 GiB for the store and 1 GiB each for client and offload buffers |
 
-The templates target 1 TiB of KV storage per system. Host budgets differ
-by system. Model weights stay on the GPU. CascadeKV restores KV data
-asynchronously on both backends. LMCache Disk and Mooncake SSD keep
+Set **`io.capacity_gib`** in the JSON passed to `--config` to choose the
+total SSD cache budget for each system. Use the same file for all three
+runs. The templates specify 1,024 GiB (1 TiB). Use a positive whole
+number of GiB. CascadeKV applies the budget to one pool and rounds down
+to complete KV blocks. LMCache Disk and Mooncake SSD split the budget
+equally across TP ranks. With 257 GiB and TP=2, each baseline rank gets
+128.5 GiB. LMCache uses GiB and Mooncake uses bytes. Check the resolved
+settings with `--dry-run` before running the comparison.
+
+All mounted SSD runs require at least the configured total plus 4 GiB of
+free space. For SPDK, `store_gib` describes the entire store and leaves
+the per-pool budget unchanged.
+
+Host budgets differ by system. Model weights stay on the GPU. CascadeKV
+restores KV data asynchronously on both backends. LMCache Disk and Mooncake SSD keep
 synchronous loading. All three disable asynchronous vLLM scheduling.
 The io_uring templates use `read_qd=32`. SPDK benchmarks use `read_qd=4`
 per rank, including when the input template specifies another depth.
@@ -147,8 +159,8 @@ in subsequent prompts. Use a different history directory for a new model.
 ### io_uring
 
 Use the [io_uring build and shell exports](../docs/io_uring.md#1-build-and-install).
-Allow 4 GiB beyond the pool budget. File-based runs clean up their
-temporary cache directories on exit. Persistent services keep their pools.
+File-based runs clean up their temporary cache directories on exit.
+Persistent services keep their pools.
 
 ### Calibrate before launch
 
@@ -240,6 +252,11 @@ Compare older synchronous CascadeKV runs separately from asynchronous ones.
 
 Successful runs record these checks in `run.json`, `summary.json` and the CSV.
 
+- `capacity_gib` is the configured SSD budget across all ranks. The report
+  checks it against `benchmark.json` and the generated `io.json` for CascadeKV,
+  `lmcache.yaml` for LMCache Disk or `offload.json` for Mooncake SSD.
+  Keep these files with older results, too. If `run.json` lacks the budget,
+  the report verifies it from the saved configurations.
 - `cpu_affinity` lists the CPUs available to the offline worker at startup
   or the ShareGPT server after its health check. Both runners check the
   effective Linux affinity against the `numactl` mask before issuing requests.
@@ -251,10 +268,11 @@ Successful runs record these checks in `run.json`, `summary.json` and the CSV.
   `populated`. A missing or ambiguous recovery record fails the run.
   A populated pool does not guarantee hits for the current prompts.
 
-The report rejects different CPU lists, initial block counts and mixtures
-of verified and older runs. Older runs can be listed together with blank
-placement, cache and gain fields. Check memory budgets separately. Even
-equal block counts cannot establish that two pools contain the same keys.
+The report rejects unequal SSD budgets, inconsistent backend limits,
+different CPU lists, different initial block counts and mixtures of
+verified and older CPU or cache records. Older runs can be listed together
+with blank placement, cache and gain fields. Check memory budgets separately.
+Even equal block counts cannot establish that two pools contain the same keys.
 
 With one CascadeKV run and verified conditions,
 `cascadekv_gain_pct` on each baseline row is the reduction in mean

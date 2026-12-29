@@ -1,18 +1,24 @@
 """LMCache Disk and Mooncake Store through LMCacheConnectorV1."""
 
 from . import GIB
+from .config import capacity_gib
 from .processes import port_open, process, wait_for
 
 SSD_HOST_GIB = 50
 MOONCAKE_SEGMENT_GIB = 38
 MOONCAKE_CLIENT_GIB = 1
 MOONCAKE_OFFLOAD_GIB = 1
+MOONCAKE_DISK_LIMITS = (
+    "MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES",
+    "MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE",
+    "MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES",
+)
 
 
-def profile(system, cache, ranks):
-    # Match the per-rank host allocations in fast-ae. Split 1 TiB across ranks.
+def profile(system, cache, io):
     mooncake = system == "mooncake"
-    disk_gib = 1024 // ranks
+    ranks = io["ranks"]
+    disk_bytes = capacity_gib(io) * GIB // ranks
     config = dict(
         chunk_size=256,
         local_cpu=not mooncake,
@@ -27,7 +33,7 @@ def profile(system, cache, ranks):
     if not mooncake:
         config.update(
             local_disk=f"file://{cache}",
-            max_local_disk_size=disk_gib,
+            max_local_disk_size=disk_bytes / GIB,
             extra_config={"use_odirect": True},
         )
     else:
@@ -56,13 +62,11 @@ def profile(system, cache, ranks):
             MOONCAKE_OFFLOAD_FILE_STORAGE_PATH=str(cache),
             MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR="bucket_storage_backend",
             MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=str(MOONCAKE_OFFLOAD_GIB * GIB),
-            MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES=str(disk_gib * GIB),
             MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT="1",
-            MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE=str(disk_gib * GIB),
-            MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES=str(disk_gib * GIB),
             MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS="1",
             MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS="10000",
         )
+        env.update(dict.fromkeys(MOONCAKE_DISK_LIMITS, str(disk_bytes)))
         env["MOONCAKE_URING_READ_METRICS"] = "1"
     config["extra_config"]["save_only_first_rank"] = False
     return config, env
