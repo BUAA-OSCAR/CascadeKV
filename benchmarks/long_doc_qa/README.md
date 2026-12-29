@@ -10,7 +10,7 @@ it, then starts the selected system and runs one trial.
 | `qwen` (Qwen2.5-14B) | 16 | 32 |
 | `deepseek` (DeepSeek-V2-Lite) | 100 | 200 |
 
-The client sends five short requests, warms each document once, waits for
+In a full run the client sends five short requests, warms each document once, waits for
 writes to settle and queries each document twice in random order (seed 0).
 It keeps up to four requests in flight with 16 output tokens at most.
 The length parameter is 32,768. The prompt also includes a document ID, so
@@ -27,6 +27,68 @@ qa=benchmarks/long_doc_qa
 python3 "$qa/run.py" --model deepseek --system cascadekv --dry-run
 ```
 
+## Fill once and reuse the pool
+
+For CascadeKV, choose a phase with `--phase`. LMCache and FastFile keep the
+original full run. Each invocation uses a fresh result directory and a
+separate memory baseline without a connector. The baseline cannot populate
+the measured pool.
+
+| Phase | Pool | Requests sent to the measured server |
+| --- | --- | --- |
+| `full` (default) | Create a new pool | Five short requests, one pass over the documents, then two shuffled passes |
+| `fill` | Create a new pool and wait for a checkpoint | One pass over the documents |
+| `query` | Open an existing pool with committed blocks | Two shuffled passes without initialization or warmup |
+
+For split runs and SPDK, build and install [the pool tools](../../docs/pool.md)
+with `-DCKV_BUILD_POOL_TOOLS=ON`. Use the installation for the selected
+backend. Stop any service using the pool before running the benchmark.
+Keep the same model path, weights, tokenizer and connector settings.
+Query mode checks the saved index before starting the model. It skips the
+fill phase but retains normal connector behavior on a cache miss, including
+writeback. Check `cached_pct` and `native_read_bytes` in the query result.
+
+### io_uring
+
+Choose an unused directory under an existing writable parent. Set the
+model and cgroup paths as described below. Use a new output path each time.
+The second command reuses the first command's pool.
+
+```bash
+qa=benchmarks/long_doc_qa
+common=(--system cascadekv --model qwen --model-dir /models/Qwen2.5-14B
+        --cgroup /sys/fs/cgroup/memory/longqa --gpu 0 --numa-node 1)
+files=(--ckv-prefix /opt/ckv-uring --pool-dir /mnt/ssd/qwen-longqa)
+python3 "$qa/run.py" "${common[@]}" "${files[@]}" --phase fill --output /tmp/qa-fill
+python3 "$qa/run.py" "${common[@]}" "${files[@]}" --phase query --output /tmp/qa-query
+```
+
+`--pool-dir` names the exact pool. The original `--ssd-dir` option selects
+a parent and appends `qwen-ck` or `deepseek-ck`. For a pool with custom
+capacity, use its TP=1 service profile with `--io-config` instead of the
+parent. Use `--pool-dir` to override a relocated profile's `storage_path`.
+
+### SPDK
+
+Use an [already formatted named store](../../docs/pool.md#prepare-a-named-spdk-store).
+Pass a complete TP=1 **pool** profile, including capacity, PCI addresses,
+store size, offset, CPU placement and shared memory ID. `--pool-name` overrides
+the profile's name. The runner never formats the store. Both `fill` and
+`full` refuse to replace an existing pool. For an imported pool, **run
+only the query command** with its original geometry.
+
+```bash
+raw=(--ckv-prefix /opt/ckv-spdk --io-config /etc/ckv/qwen-spdk.json
+     --pool-name qwen-longqa)
+python3 "$qa/run.py" "${common[@]}" "${raw[@]}" --phase fill --output /tmp/raw-fill
+python3 "$qa/run.py" "${common[@]}" "${raw[@]}" --phase query --output /tmp/raw-query
+```
+
+The profile selects the backend. You can also pass `--backend spdk` or
+`--backend io_uring` to check that it matches. Use `--dry-run` to inspect
+the effective profile without accessing the devices. For DeepSeek, change
+the model, weights path and pool profile together.
+
 ## Run one case
 
 Use the Python environment of the selected **server** to launch `run.py`.
@@ -36,11 +98,11 @@ experiment used OpenAI Python 2.8.0 and pandas 3.1.2.
 
 | `--system` | Server environment | Storage and host pool |
 | --- | --- | --- |
-| `cascadekv` | vLLM 0.18.0 and an installed CascadeKV io_uring build under `CKV_PREFIX` | QD 32, 48 GiB staging, asynchronous restore. DeepSeek defaults to high-priority CUDA scatter. The report records the restore mode used by the worker. |
+| `cascadekv` | vLLM 0.18.0 and a matching CascadeKV build under `CKV_PREFIX` | The default file profile uses QD 32, 48 GiB staging and asynchronous restore. Custom profiles supply their own settings. DeepSeek defaults to high-priority CUDA scatter. The report records the restore mode used by the worker. |
 | `lmcache` | vLLM 0.18.0 with LMCache 0.4.3 | LocalDisk, direct I/O requested, 48 GiB CPU pool |
 | `fast_file` | SGLang with HiCache FastFile (tested with 1.0.1) | 32 read workers, write_through, wait_complete, 39 GiB host pool. The wrapper preserves the fractional decimal GB setting and allows for the allocator's 10 GiB reserve. |
 
-Choose a dedicated GPU, a quiet mounted SSD, `numactl` and an empty,
+Choose a dedicated GPU, quiet storage, `numactl` and an empty,
 writable **cgroup v1 memory** leaf delegated to the benchmark user.
 The server and metadata processes join that group. The client stays outside.
 The runner temporarily sets the group's memory limit to 50 GiB for the
@@ -49,10 +111,9 @@ the trial. It restores the previous limit after the services exit.
 The original run shared a vLLM baseline between CascadeKV and LMCache.
 This runner remeasures it per invocation so cases can run independently.
 
-Use an existing SSD parent and a separate output parent. Each case creates
-fresh subdirectories and leaves them in place. All backends use a 512 GiB
-disk budget. The free-space preflight requires 550 GiB for CascadeKV or
-140 GiB for the other systems. Adjust the following example to the host.
+For a full file-backed run with the default 512 GiB budget, use an existing
+SSD parent and a separate output parent. The free-space preflight requires
+550 GiB for the default CascadeKV pool or 140 GiB for the other systems. Adjust the following example to the host.
 Use the mounted block device name first, then optional RAID members.
 For a single SSD, give only the mounted device (or partition).
 
@@ -73,8 +134,11 @@ Keep results off the measured disk and choose fresh parents for a repeat.
 
 ## Verify results
 
-Each successful case writes `result.json`, client and server logs, CSV
-timings, per-request usage, prompt hashes and resource counters. The report
+Each successful case writes `result.json`, logs, per-request usage, prompt
+hashes and resource counters for the phases it ran. Full runs also write
+CSV timings. Split runs record committed counts before and after the run.
+Fill reports warmup and drain times. Query reports TTFT, throughput and
+elapsed query time without including model loading or the baseline. The report
 accepts one or more case directories, including the original retry suffixes.
 Keep the sibling `.rc` files. Use a regular Python interpreter without `-O`
 so all result checks run.
@@ -88,8 +152,10 @@ python3 benchmarks/long_doc_qa/report.py \
 The report checks the workload version, request counts, concurrency, input
 order and backend settings. TTFT includes server queueing after a client
 slot opens. RPS uses the measured query round. P95 uses nearest rank.
-SSD bytes come from the device's sector counter during queries. The report
-requires more than 1 GiB of reads, a difference under 100 MiB from process
+CascadeKV records `native_read_bytes` from its restore trace on both
+backends. `native_read_GiB_sec` divides this by the entire query duration.
+SPDK bypasses Linux block counters, so omit `--devices`. For file storage,
+supply `--devices` to also measure Linux sector counters. These checks require more than 1 GiB of reads, a difference under 100 MiB from process
 read counters and an exact match with the member sum if supplied.
 Other traffic or process churn can invalidate these checks. GPU, host
 and page-cache hits remain enabled. Device totals cannot establish that every

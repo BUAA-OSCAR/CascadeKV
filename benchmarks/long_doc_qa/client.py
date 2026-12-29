@@ -5,18 +5,22 @@ import asyncio
 import hashlib
 import json
 import os
+import random
+import re
 import runpy
 import sys
 import threading
 import time
 from pathlib import Path
 
-from openai.resources.completions import AsyncCompletions
-
 from monitor import arguments, cg, mem, urlget, write
+from openai import AsyncOpenAI
+from openai.resources.completions import AsyncCompletions
+from phases import documents
 
-m, b, base = sys.argv[1:]
-devices = os.environ["LONGQA_DEVICES"].split(",")
+m, b, base, mode = sys.argv[1:]
+devices = list(filter(None, os.environ["LONGQA_DEVICES"].split(",")))
+io = json.loads(Path("io.json").read_text()) if b == "ck" else {}
 source = Path(__file__).with_name("long_doc_qa.py")
 mod = runpy.run_path(str(source))
 args = mod["create_argument_parser"]().parse_args(arguments(m, base))
@@ -26,7 +30,7 @@ root.update(completions_mode=True, OUTPUT_FILE="answers.txt", visualize=False, e
 raw = mod["test_long_document_qa"]
 orig = AsyncCompletions.create
 invoice = []
-phases = ["init", "warmup", "query"]
+phases = {"full": ["init", "warmup", "query"], "fill": ["warmup"], "query": ["query"]}[mode]
 phase = ""
 order = []
 
@@ -111,6 +115,23 @@ sampler = threading.Thread(target=monitor, daemon=True)
 sampler.start()
 
 
+async def wait_for_snapshot():
+    # A raw SPDK device has no Linux diskstats. Require a published checkpoint
+    # covering the document prefixes before stopping the writer or starting reads.
+    required = args.num_documents * (args.document_length // 256 - 1)
+    period = io.get("snapshot_interval_ms", 5000) / 1000
+    start = time.monotonic()
+    while time.monotonic() - start < max(150, 3 * period):
+        log = Path("meta.log").read_text(errors="replace")
+        if "snapshot failed" in log:
+            raise RuntimeError("CascadeKV checkpoint failed")
+        counts = re.findall(r"CascadeKV snapshot blocks=(\d+)", log)
+        if counts and int(counts[-1]) >= required:
+            return int(counts[-1])
+        await asyncio.sleep(1)
+    raise TimeoutError(f"No checkpoint with at least {required} blocks")
+
+
 async def measured(*a, **kw):
     global phase, order, invoice
     phase = phases.pop(0)
@@ -133,24 +154,50 @@ async def measured(*a, **kw):
         flush=True,
     )
     if phase == "warmup":
-        # Wait outside both timed phases. Observe actual writeback and SSD quiet.
         phase = "drain"
-        last = end["disk"][devices[0]][1]
-        stable = 0
-        for i in range(150):
-            await asyncio.sleep(1)
-            a = snapshot()
-            w = a["disk"][devices[0]][1]
-            stable = stable + 1 if w - last < 2**20 and not a["disk"][devices[0]][2] else 0
-            if stable >= 5 and i >= 9:
-                break
-            last = w
-        print("DRAIN", i + 1, stable, flush=True)
-        write("drain.json", {"seconds": i + 1, "stable": stable})
-        if stable < 5:
-            raise TimeoutError("SSD did not become idle after warmup")
+        start = time.monotonic()
+        drain = {}
+        if devices:
+            last = end["disk"][devices[0]][1]
+            stable = 0
+            for i in range(150):
+                await asyncio.sleep(1)
+                sample = snapshot()["disk"][devices[0]]
+                stable = stable + 1 if sample[1] - last < 2**20 and not sample[2] else 0
+                last = sample[1]
+                if stable >= 5 and i >= 9:
+                    break
+            if stable < 5:
+                raise TimeoutError("SSD did not become idle after warmup")
+            drain["stable"] = stable
+        if b == "ck" and (not devices or mode == "fill"):
+            drain["checkpoint_blocks"] = await wait_for_snapshot()
+        drain["seconds"] = time.monotonic() - start
+        print("DRAIN", drain, flush=True)
+        write("drain.json", drain)
         metric("warmup")
     return out
+
+
+async def split_run():
+    # Generate the same input as the upstream full run without issuing init
+    # or sending a warmup request in query mode.
+    prompts = documents(args.num_documents, args.document_length)
+    if mode == "query":
+        random.seed(args.shuffle_seed)
+        prompts = mod["repeat_prompts"](prompts, args.repeat_count, mode=args.repeat_mode)
+        prompts, _ = mod["add_cache_misses"](prompts, args.hit_miss_ratio)
+        metric("before_query")
+    async with AsyncOpenAI(base_url=mod["get_url_from_args"](args), timeout=None) as client:
+        results = await measured(
+            client=client,
+            model=m,
+            prompts=prompts,
+            output_len=args.output_len,
+            max_inflight_requests=args.max_inflight_requests,
+        )
+    if len(results) != len(prompts) or not all(r.successful for r in results):
+        raise RuntimeError(f"incomplete {mode} round")
 
 
 root["test_long_document_qa"] = measured
@@ -158,16 +205,18 @@ write(
     "parameters.json",
     {
         "args": vars(args),
+        "phase": mode,
         "source": str(source),
         "devices": devices,
         "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
     },
 )
 try:
-    asyncio.run(root["main"](args))
+    asyncio.run(root["main"](args) if mode == "full" else split_run())
     phase = "closing"
-    time.sleep(6)
-    metric("query")
+    if mode != "fill":
+        time.sleep(6)
+        metric("query")
 finally:
     done.set()
     sampler.join()

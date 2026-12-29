@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Run one Long Doc QA S3 case on a dedicated GPU and mounted SSD."""
+"""Run one Long Doc QA S3 case on a dedicated GPU with persistent storage."""
 
 import argparse
 import contextlib
@@ -17,6 +17,7 @@ import urllib.request
 from pathlib import Path
 
 from monitor import Gi, arguments, cg, mem, urlget, write
+from phases import configure, inspect, prepare_pool, service_profile
 from report import report
 
 HERE = Path(__file__).resolve().parent
@@ -31,6 +32,15 @@ def read(p):
 
 def options():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--phase", choices=["full", "fill", "query"], default="full")
+    parser.add_argument(
+        "--backend",
+        choices=["io_uring", "spdk"],
+        help="Defaults to profile backend or io_uring",
+    )
+    parser.add_argument("--io-config", type=Path, help="TP=1 service io.json, required for SPDK")
+    parser.add_argument("--pool-name", help="Named pool in an existing SPDK store")
+    parser.add_argument("--pool-dir", type=Path, help="Exact io_uring pool directory")
     parser.add_argument("--model", choices=MODELS, required=True)
     parser.add_argument("--system", choices=SYSTEMS, required=True)
     parser.add_argument(
@@ -46,17 +56,25 @@ def options():
     parser.add_argument("--cgroup", type=Path, help="Empty delegated cgroup v1 memory directory")
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--numa-node", type=int, default=1)
-    parser.add_argument("--cores", nargs=2, type=int, metavar=("IO", "SNAPSHOT"), default=[48, 49])
+    parser.add_argument("--cores", nargs=2, type=int, metavar=("IO", "SNAPSHOT"))
     parser.add_argument(
         "--client-python", default=sys.executable, help="Python with openai and pandas"
     )
     parser.add_argument("--ckv-prefix", type=Path, default=os.getenv("CKV_PREFIX"))
     parser.add_argument(
-        "--dry-run", action="store_true", help="Preview without starting services or writing files"
+        "--dry-run",
+        action="store_true",
+        help="Preview without starting services or writing files",
     )
     a = parser.parse_args()
+    configure(a, parser)
+    a.override_cores = a.cores is not None
+    a.cores = a.cores or [48, 49]
     if not a.dry_run:
-        for key in ("model_dir", "output", "ssd_dir", "devices", "cgroup"):
+        required = ["model_dir", "output", "cgroup"]
+        if a.system != "cascadekv":
+            required += ["ssd_dir", "devices"]
+        for key in required:
             if not getattr(a, key):
                 parser.error("missing --" + key.replace("_", "-"))
         if a.system == "cascadekv" and not a.ckv_prefix:
@@ -64,7 +82,7 @@ def options():
     a.model_dir = (a.model_dir or Path("/models") / MODELS[a.model]).resolve()
     a.ssd_dir = (a.ssd_dir or Path("/mnt/ssd")).resolve()
     a.output = (a.output or Path("/tmp/longqa")).resolve()
-    a.devices = a.devices or ["md126", "nvme9n1", "nvme10n1"]
+    a.devices = a.devices or []
     if len(set(a.devices)) != len(a.devices) or any(
         Path(x).name != x or x in (".", "..") or "," in x for x in a.devices
     ):
@@ -78,7 +96,7 @@ def options():
 def plan(a, out, b, baseline, port):
     m = a.model
     model = str(a.model_dir)
-    pool = a.ssd_dir / out.name
+    pool = a.pool_dir or a.ssd_dir / out.name
     url = f"http://127.0.0.1:{port}"
     meta = None
     files = {}
@@ -168,15 +186,7 @@ def plan(a, out, b, baseline, port):
         if not baseline:
             if b == "ck":
                 example = EXAMPLES / MODELS[m]
-                io = read(example / "benchmark.json")["io"]
-                io.update(
-                    model_config=str(a.model_dir / "config.json"),
-                    staging_gib=48,
-                    capacity_gib=512,
-                    storage_path=str(pool),
-                    cores=[a.cores[0]],
-                    snapshot_core=a.cores[1],
-                )
+                io = service_profile(a, read(example / "benchmark.json")["io"], pool)
                 files["io.json"] = io
                 meta = [
                     str(a.ckv_prefix / "bin/ckv-meta"),
@@ -199,7 +209,10 @@ def plan(a, out, b, baseline, port):
                     "py_enable_gc": False,
                     "local_disk": "file://" + str(pool),
                     "max_local_disk_size": 512,
-                    "extra_config": {"use_odirect": True, "save_only_first_rank": False},
+                    "extra_config": {
+                        "use_odirect": True,
+                        "save_only_first_rank": False,
+                    },
                     "lookup_server_worker_ids": [0],
                 }
                 env["LMCACHE_CONFIG_FILE"] = str(out / "lmcache.yaml")
@@ -229,7 +242,12 @@ def start(out, cmd, log, env, a):
     ]
     with (out / log).open("w") as stream:
         return sp.Popen(
-            wrapper + cmd, cwd=out, env=env, stdout=stream, stderr=sp.STDOUT, start_new_session=True
+            wrapper + cmd,
+            cwd=out,
+            env=env,
+            stdout=stream,
+            stderr=sp.STDOUT,
+            start_new_session=True,
         )
 
 
@@ -334,11 +352,18 @@ def serve(a, out, b, baseline, limit):
 def measure(a, b, out):
     with serve(a, out, b, True, 50 * Gi) as url:
         payload = json.dumps(
-            {"model": a.model, "prompt": "hello " * 1000, "temperature": 0, "max_tokens": 16}
+            {
+                "model": a.model,
+                "prompt": "hello " * 1000,
+                "temperature": 0,
+                "max_tokens": 16,
+            }
         ).encode()
         with urllib.request.urlopen(
             urllib.request.Request(
-                url + "/v1/completions", data=payload, headers={"Content-Type": "application/json"}
+                url + "/v1/completions",
+                data=payload,
+                headers={"Content-Type": "application/json"},
             ),
             timeout=150,
         ) as resp:
@@ -354,43 +379,84 @@ def measure(a, b, out):
 
 
 def run(a, b, out):
-    if a.output == a.ssd_dir:
-        raise ValueError("Use separate output and SSD directories")
-    if out.exists() or out.with_suffix(".rc").exists() or (a.ssd_dir / out.name).exists():
-        raise FileExistsError("Use fresh output and SSD case directories")
+    pool = a.pool_dir or a.ssd_dir / out.name
+    io = plan(a, out, b, False, 0)["files"].get("io.json")
+    tool = a.ckv_prefix / "bin/ckv-pool"
+    if (
+        out.exists()
+        or out.with_suffix(".rc").exists()
+        or (a.output / ("base-" + out.name)).exists()
+    ):
+        raise FileExistsError("Use a fresh result directory for each invocation")
     if not (a.model_dir / "config.json").is_file():
         raise FileNotFoundError(a.model_dir / "config.json")
-    if not a.ssd_dir.is_dir() or shutil.disk_usage(a.ssd_dir).free < (
-        (550 if b == "ck" else 140) * Gi
-    ):
-        raise RuntimeError("missing SSD directory or insufficient disk space")
+    if a.backend != "spdk":
+        if pool.resolve() in (a.output, *a.output.parents) or a.output == a.ssd_dir:
+            raise ValueError("Use separate output and SSD directories")
+        if a.phase == "query":
+            if not (pool / "layout").is_file():
+                raise FileNotFoundError(f"No existing io_uring pool at {pool}")
+        else:
+            if pool.exists():
+                raise FileExistsError(
+                    f"Pool already exists: {pool}. Use --phase query to reuse it."
+                )
+            if not pool.parent.is_dir():
+                raise FileNotFoundError(pool.parent)
+            if (b != "ck" or not a.profile) and shutil.disk_usage(pool.parent).free < (
+                550 if b == "ck" else 140
+            ) * Gi:
+                raise RuntimeError("insufficient disk space")
     if b == "ck" and len(os.fsencode(out / "meta.sock")) >= 108:
         raise ValueError("Choose a shorter path for the metadata socket")
     for dev in a.devices:
         (Path("/sys/class/block") / dev / "stat").read_text()
-    device = a.ssd_dir.stat().st_dev
-    mounted = f"{os.major(device)}:{os.minor(device)}"
-    if (Path("/sys/class/block") / a.devices[0] / "dev").read_text().strip() != mounted:
-        raise ValueError("First --devices entry must back the SSD directory")
+    if a.devices:
+        device = (pool if a.phase == "query" else pool.parent).stat().st_dev
+        mounted = f"{os.major(device)}:{os.minor(device)}"
+        if (Path("/sys/class/block") / a.devices[0] / "dev").read_text().strip() != mounted:
+            raise ValueError("First --devices entry must back the SSD directory")
+    if b == "ck" and (a.phase != "full" or a.backend == "spdk") and not tool.is_file():
+        raise FileNotFoundError(f"Install CascadeKV with CKV_BUILD_POOL_TOOLS=ON: {tool}")
     if sp.check_output(
-        ["nvidia-smi", "-i", str(a.gpu), "--query-compute-apps=pid", "--format=csv,noheader"],
+        [
+            "nvidia-smi",
+            "-i",
+            str(a.gpu),
+            "--query-compute-apps=pid",
+            "--format=csv,noheader",
+        ],
         text=True,
     ).strip():
         raise RuntimeError("GPU occupied")
+    if a.phase == "query":
+        before = prepare_pool(tool, io, a.phase)
     a.output.mkdir(parents=True, exist_ok=True)
     base = measure(a, b, a.output / ("base-" + out.name))
-    (a.ssd_dir / out.name).mkdir()
+    if b != "ck":
+        pool.mkdir()
+    elif a.phase != "query":
+        before = prepare_pool(tool, io, a.phase)
     with serve(a, out, b, False, base + 50 * Gi) as url:
         write(
             out / "budget.json",
             {
                 "base": base,
                 "limit": base + 50 * Gi,
-                "backend_pool": (39 if b == "sg" else 48) * Gi,
+                "backend_pool": (io.get("staging_gib", 50) if io else (39 if b == "sg" else 48))
+                * Gi,
                 "allowance": 50 * Gi,
             },
         )
-        cmd = [a.client_python, "-uB", str(HERE / "client.py"), a.model, b, url]
+        cmd = [
+            a.client_python,
+            "-uB",
+            str(HERE / "client.py"),
+            a.model,
+            b,
+            url,
+            a.phase,
+        ]
         with (out / "client.log").open("w") as output:
             p = sp.Popen(cmd, stdout=output, stderr=sp.STDOUT, cwd=out, start_new_session=True)
             try:
@@ -406,6 +472,9 @@ def run(a, b, out):
             finally:
                 stop(p)
 
+    if b == "ck" and (a.phase != "full" or a.backend == "spdk"):
+        after = inspect(tool, io)
+        write(out / "pool.json", {"committed_before": before, "committed_after": after})
     write(out / "result.json", report([out], require_status=False))
     out.with_suffix(".rc").write_text("0")
     print(out / "result.json")
@@ -419,6 +488,8 @@ def main():
         print(
             json.dumps(
                 {
+                    "phase": a.phase,
+                    "backend": a.backend,
                     "baseline": plan(a, a.output / ("base-" + out.name), b, True, 8000),
                     "service": plan(a, out, b, False, 8001),
                     "client": arguments(a.model, "http://127.0.0.1:8001"),

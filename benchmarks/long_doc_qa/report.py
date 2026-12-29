@@ -43,7 +43,7 @@ def prom(d, phase):
     return r
 
 
-def analyze(d, primary):
+def analyze(d, primary, phase):
     case = d.name
     m, b = case.split("-")[:2]
     a, z = [get(d / ("query-" + f + ".json")) for f in ["before", "after"]]
@@ -52,24 +52,30 @@ def analyze(d, primary):
     times = get(d / "query-times.json")
     usages = get(d / "query-usage.json")
     n = len(times)
-    warm = get(d / "warmup-usage.json")
+    warm = get(d / "warmup-usage.json") if phase == "full" else None
     assert n == len(usages) == (32 if m == "qwen" else 200) and all(x["successful"] for x in times)
     cnt = collections.Counter(x["hash"] for x in usages)
-    assert len(cnt) == n // 2 and set(cnt.values()) == {2} and set(cnt) == {x["hash"] for x in warm}
+    assert len(cnt) == n // 2 and set(cnt.values()) == {2}
+    if warm is not None:
+        assert set(cnt) == {x["hash"] for x in warm}
     assert all(x["index"] == j for j, x in enumerate(usages))
     fingerprint = hashlib.sha256(" ".join(x["hash"] for x in usages).encode()).hexdigest()
 
-    log = (d / "client.log").read_text()
-    j = json.loads(
-        next(line for line in log.splitlines() if line.startswith('{"query_ttft_per_prompt"'))
-    )
-    duration = j["query_round_time_per_prompt"] * n
+    if phase == "full":
+        log = (d / "client.log").read_text()
+        j = json.loads(
+            next(line for line in log.splitlines() if line.startswith('{"query_ttft_per_prompt"'))
+        )
+        duration = j["query_round_time_per_prompt"] * n
+    else:
+        duration = z["mono"] - a["mono"]
     inp = sum(v["usage"]["prompt_tokens"] for v in usages)
     outputs = [v["usage"]["completion_tokens"] for v in usages]
     e2e = [x["request_end"] - x["request_start"] for x in times]
     ttft = [x["ttft"] for x in times]
     tpot = [(e - t) / (out - 1) for e, t, out in zip(e2e, ttft, outputs) if out > 1]
-    assert abs(st.mean(ttft) - j["query_ttft_per_prompt"]) < 1e-6
+    if phase == "full":
+        assert abs(st.mean(ttft) - j["query_ttft_per_prompt"]) < 1e-6
 
     def delta(k, i):
         return z["disk"][k][i] - a["disk"][k][i]
@@ -89,13 +95,13 @@ def analyze(d, primary):
         "backend": b,
         "n": n,
         "success": n,
-        "unique_prompts": len(warm),
+        "unique_prompts": len(cnt),
         "input_hash": fingerprint,
         "input_tokens": inp,
         "output_tokens": sum(outputs),
         "lengths": dict(collections.Counter(outputs)),
         "query_s": duration,
-        "warmup_s": j["warmup_round_time_per_prompt"] * len(warm),
+        "warmup_s": j["warmup_round_time_per_prompt"] * len(warm) if warm else None,
         "rps": n / duration,
         "output_tps": sum(outputs) / duration,
         "ttft_ms": stats([1000 * x for x in ttft]),
@@ -103,8 +109,8 @@ def analyze(d, primary):
         "tpot_ms": stats([1000 * x for x in tpot]) if tpot else None,
         "device_reads": reads,
         "device_writes": writes,
-        "read_GiB_req": reads[primary] / n / Gi,
-        "read_GiB_sec": reads[primary] / Gi / duration,
+        "read_GiB_req": reads[primary] / n / Gi if primary else None,
+        "read_GiB_sec": reads[primary] / Gi / duration if primary else None,
         "cpu_cores": cpu / duration,
         "cpu_s_req": cpu / n,
         "cpu_pid_changed": set(a["cpu"]) != set(z["cpu"]),
@@ -115,12 +121,13 @@ def analyze(d, primary):
         "peak_file_GiB": max(x["file"] for x in qs) / Gi,
         "avg_file_GiB": st.mean(x["file"] for x in qs) / Gi,
         "charge_fail_delta": z["mem"]["fail"] - a["mem"]["fail"],
-        "drain": get(d / "drain.json"),
+        "drain": get(d / "drain.json") if warm else None,
     }
     for k in ["gpu", "cpu", "ssd", "external", "recomputed", "storage"]:
         r[k + "_pct"] = None
     if b != "sg":
-        pre, post = [prom(d, x) for x in ["warmup", "query"]]
+        pre = prom(d, "warmup" if warm else "before_query")
+        post = prom(d, "query")
         bysrc = (
             None
             if pre is None or post is None
@@ -166,9 +173,7 @@ def analyze(d, primary):
 
 
 def mla_restore(log):
-    match = re.search(
-        r"MLA restore=(scatter|batch_dma)\b[^\n]*?\bstreams=(\d+) depth=(\d+)\b", log
-    )
+    match = re.search(r"MLA restore=(scatter|batch_dma)\b[^\n]*?\bstreams=(\d+) depth=(\d+)\b", log)
     if not match:
         raise ValueError("Missing MLA restore mode and queue settings in engine.log")
     mode, streams, depth = match.groups()
@@ -179,24 +184,26 @@ def verify(d, require_status):
     if require_status and d.with_suffix(".rc").read_text().strip() != "0":
         raise ValueError(f"failed run: {d}")
     p = get(d / "parameters.json")
-    # Original S3 captures predate the configurable device list.
-    primary, *members = p.get("devices", ["md126", "nvme9n1", "nvme10n1"])
-    r = analyze(d, primary)
-    if "devices" not in p:
-        # Preserve field names in the archived md126 reports.
-        r["md_read_bytes"] = r["device_reads"][primary]
-        r["nvme_read_bytes"] = sum(r["device_reads"][k] for k in members)
-    b = r["backend"]
-    m = r["model"]
+    from phases import prompt_hashes
+
+    phase = p.get("phase", "full")
+    m, b = d.name.split("-")[:2]
     cfg = p["args"]
     assert cfg["num_documents"] == (16 if m == "qwen" else 100)
-    assert len(get(d / "warmup-usage.json")) == cfg["num_documents"]
-    for stage in ("warmup", "query"):
-        assert all(x["usage"]["prompt_tokens"] >= 32768 for x in get(d / (stage + "-usage.json")))
+    warm, query = prompt_hashes(
+        cfg["num_documents"],
+        cfg["document_length"],
+        cfg["repeat_count"],
+        cfg["shuffle_seed"],
+    )
+    for stage, expected in (("warmup", warm), ("query", query)):
+        if (phase == "query" and stage == "warmup") or (phase == "fill" and stage == "query"):
+            continue
+        usages = get(d / (stage + "-usage.json"))
+        assert all(x["usage"]["prompt_tokens"] >= 32768 for x in usages)
+        assert [x["hash"] for x in usages] == expected, f"{stage} input mismatch"
         times = get(d / (stage + "-times.json"))
-        assert len(times) == len(get(d / (stage + "-usage.json"))) and all(
-            x["successful"] for x in times
-        )
+        assert len(times) == len(usages) and all(x["successful"] for x in times)
     assert [
         cfg[k]
         for k in (
@@ -208,19 +215,48 @@ def verify(d, require_status):
             "output_len",
         )
     ] == [4, "random", 2, 0, 32768, 16]
+    pool = get(d / "pool.json") if (d / "pool.json").exists() else {}
+    if phase == "fill":
+        start, end = [get(d / f"warmup-{x}.json")["mono"] for x in ("before", "after")]
+        drain = get(d / "drain.json")
+        return {
+            "case": d.name,
+            "model": m,
+            "backend": b,
+            "phase": phase,
+            "storage_backend": get(d / "io.json")["backend"],
+            "benchmark_sha256": p["sha256"],
+            "n": len(warm),
+            "success": len(warm),
+            "warmup_hash": hashlib.sha256(" ".join(warm).encode()).hexdigest(),
+            "warmup_s": end - start,
+            "drain": drain,
+            "warmup_including_drain_s": end - start + drain["seconds"],
+            **pool,
+        }
+    # Original S3 captures predate the configurable device list.
+    devices = p.get("devices", ["md126", "nvme9n1", "nvme10n1"])
+    primary = devices[0] if devices else None
+    members = devices[1:]
+    r = analyze(d, primary, phase)
+    r.update(phase=phase, **pool)
+    if "devices" not in p:
+        r["md_read_bytes"] = r["device_reads"][primary]
+        r["nvme_read_bytes"] = sum(r["device_reads"][k] for k in members)
     snaps = [get(d / ("query-" + f + ".json")) for f in ("before", "after")]
     a, z = snaps
     assert set(a["proc_io"]) == set(z["proc_io"]) and not r["cpu_pid_changed"]
     r["proc_read_bytes"] = sum(v[0] - a["proc_io"][pid][0] for pid, v in z["proc_io"].items())
     r["member_read_bytes"] = sum(r["device_reads"][k] for k in members) if members else None
-    r["primary_read_bytes"] = r["device_reads"][primary]
-    assert r["primary_read_bytes"] > Gi and (
-        not members or r["member_read_bytes"] == r["primary_read_bytes"]
-    )
-    r["disk_vs_process_delta_bytes"] = r["primary_read_bytes"] - r["proc_read_bytes"]
-    assert abs(r["disk_vs_process_delta_bytes"]) < 100 * 2**20
-    r["device_read_GiB"] = r["primary_read_bytes"] / Gi
-    r["device_write_GiB"] = r["device_writes"][primary] / Gi
+    if primary:
+        r["primary_read_bytes"] = r["device_reads"][primary]
+        assert r["primary_read_bytes"] > Gi and (
+            not members or r["member_read_bytes"] == r["primary_read_bytes"]
+        )
+        r["disk_vs_process_delta_bytes"] = r["primary_read_bytes"] - r["proc_read_bytes"]
+        assert abs(r["disk_vs_process_delta_bytes"]) < 100 * 2**20
+        r["device_read_GiB"] = r["primary_read_bytes"] / Gi
+        r["device_write_GiB"] = r["device_writes"][primary] / Gi
     r["peak_above_baseline_GiB"] = r["peak_usage_GiB"] - r["base_GiB"]
     r["pool_setting_GiB"] = (
         get(d / "effective.json")["host_GiB"]
@@ -246,8 +282,19 @@ def verify(d, require_status):
             }
     if b == "ck":
         io = get(d / "io.json")
-        assert io["backend"] == "io_uring" and io["read_qd"] == 32
-        r["read_qd"] = 32
+        r["storage_backend"] = io["backend"]
+        r["read_qd"] = io.get("read_qd", 32)
+        if (not primary or phase == "query") and not r.get("native_read_bytes"):
+            raise ValueError("No CascadeKV reads during query, check pool and input identity")
+        if r.get("native_read_bytes"):
+            r["native_read_GiB_sec"] = r["native_read_bytes"] / Gi / r["query_s"]
+        details = [
+            (x["usage"].get("prompt_tokens_details") or {}).get("cached_tokens")
+            for x in get(d / "query-usage.json")
+        ]
+        if all(v is not None for v in details):
+            r["cached_tokens"] = sum(details)
+            r["cached_pct"] = 100 * sum(details) / r["input_tokens"]
         if m == "deepseek":
             r["restore"] = mla_restore(log)
     if b == "lm":
@@ -267,18 +314,18 @@ def verify(d, require_status):
     r["client_peak_inflight"] = peak
     r["benchmark_sha256"] = p["sha256"]
     r["warmup_including_drain_s"] = r.pop("warmup_s")
-    r["warmup_s"] = get(d / "warmup-after.json")["mono"] - get(d / "warmup-before.json")["mono"]
-    r["warmup_hash"] = hashlib.sha256(
-        " ".join(x["hash"] for x in get(d / "warmup-usage.json")).encode()
-    ).hexdigest()
-    r["warmup_io_GiB_before_drain"] = {
-        k: (
-            get(d / "warmup-after.json")["disk"][primary][i]
-            - get(d / "warmup-before.json")["disk"][primary][i]
-        )
-        / Gi
-        for i, k in enumerate(["read", "write"])
-    }
+    if phase == "full":
+        r["warmup_s"] = get(d / "warmup-after.json")["mono"] - get(d / "warmup-before.json")["mono"]
+        r["warmup_hash"] = hashlib.sha256(" ".join(warm).encode()).hexdigest()
+        if primary:
+            r["warmup_io_GiB_before_drain"] = {
+                k: (
+                    get(d / "warmup-after.json")["disk"][primary][i]
+                    - get(d / "warmup-before.json")["disk"][primary][i]
+                )
+                / Gi
+                for i, k in enumerate(["read", "write"])
+            }
     r["query_start_unix"] = a["at"]
     r["query_end_unix"] = z["at"]
     return r
@@ -292,7 +339,7 @@ def report(paths, *, require_status=True):
     for model in {r["model"] for r in results}:
         group = [r for r in results if r["model"] == model]
         for key in ("warmup_hash", "input_hash", "input_tokens"):
-            assert len({r[key] for r in group}) == 1, f"{model}: mismatched {key}"
+            assert len({r[key] for r in group if key in r}) <= 1, f"{model}: mismatched {key}"
     return {
         "benchmark": "LMCache Long Doc QA",
         "workload": "S3",
