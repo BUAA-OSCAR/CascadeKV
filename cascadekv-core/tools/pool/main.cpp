@@ -48,8 +48,8 @@ int main(int argc, char** argv) try {
     return 0;
   }
   if (argc == 3 &&
-      (op == "mkfs" || op == "list" || (op == "create" && cfg.store_gib))) {
-    require(cfg.store_gib, "expected named SPDK store");
+      (op == "mkfs" || op == "list" || (op == "create" && cfg.named_store()))) {
+    require(cfg.named_store(), "expected named SPDK store");
     cfg.action = op == "mkfs"   ? Action::Format
                  : op == "list" ? Action::List
                                 : Action::Create;
@@ -58,13 +58,13 @@ int main(int argc, char** argv) try {
     return 0;
   }
   if (argc == 4 && op == "delete") {
-    require(cfg.store_gib && cfg.pool_name == argv[3], "invalid pool deletion");
+    require(cfg.named_store() && cfg.pool_name == argv[3], "invalid pool deletion");
     cfg.action = Action::Delete;
     auto dev = open_pool_device(cfg, PoolMode::Import);
     return 0;
   }
-  if (op == "check" && cfg.store_gib) cfg.action = Action::Check;
-  require(!(cfg.store_gib && op == "create-blobstore"),
+  if (op == "check" && cfg.named_store()) cfg.action = Action::Check;
+  require(!(cfg.named_store() && op == "create-blobstore"),
           "use mkfs for named stores");
 #else
   auto cfg = Profile::from_config({json.get()}, nullptr);

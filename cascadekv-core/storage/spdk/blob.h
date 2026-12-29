@@ -30,7 +30,7 @@ class SPDKStorageMap {
 
  public:
   SPDKStorageMap(const Profile& cfg, const SPDKStorageAddress* map)
-      : entries(map), count(cfg.extent_count()), named(cfg.store_gib != 0) {}
+      : entries(map), count(cfg.extent_count()), named(cfg.named_store()) {}
   uint64_t persistent_id(uint64_t ref) const {
     checked(ref);
     return named ? ref : entries[ref - 1].blob_id;
@@ -63,6 +63,20 @@ bool initialize_pool(const Profile& cfg, uint64_t pages, void* buffer,
   return cfg.create_blobstore;
 }
 
+// Equal striping is limited by the smallest namespace, after the per-drive
+// offset. Count complete stripes before rounding the aggregate down to GiB.
+inline void size_named_store(Profile& cfg, uint64_t smallest) {
+  if (!cfg.auto_store) return;
+  if (cfg.devices.empty() || smallest <= cfg.offset_bytes)
+    throw std::invalid_argument("no usable SPDK store range");
+  constexpr uint64_t stripes_per_gib = (1ull << 30) / stripe;
+  const auto stripes = (smallest - cfg.offset_bytes) / stripe;
+  cfg.store_gib = std::min<uint64_t>(Profile::max_store_gib,
+                                     stripes * cfg.devices.size() / stripes_per_gib);
+  if (cfg.store_gib < 4)
+    throw std::invalid_argument("SPDK store needs at least 4 GiB");
+}
+
 struct BlobDisk {
   virtual void submit(bool write, uint64_t offset, void* data, size_t bytes,
                       void* token) = 0;
@@ -76,7 +90,7 @@ struct BlobPool {
   std::string
       snapshot_tag;  // Empty for CKV1, bound to store and pool UUIDs in CKV2.
   static uint64_t size(const Profile& cfg);
-  static std::unique_ptr<BlobPool> open(const Profile&, BlobDisk&,
+  static std::unique_ptr<BlobPool> open(Profile&, BlobDisk&,
                                         SPDKStorageAddress* map,
                                         spdk_thread* owner = nullptr);
   static void complete(void* token, int status);

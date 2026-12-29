@@ -53,10 +53,12 @@ access disabled. Keep the printed configuration directory for terminal 2.
 Follow the [SPDK setup guide](https://spdk.io/doc/system_configuration.html)
 to reserve 2 MiB huge pages and grant your account device access.
 [Select the SSD and CPU cores](spdk.md#select-the-ssd-and-cpu-cores)
-in `$conf/io.json`. Start the metadata service on a fresh pool.
+in `$conf/io.json`. Follow the [SPDK store and pool creation steps](spdk.md#3-start-the-services-for-the-first-time)
+once for new storage. Skip formatting on an existing store. Run the
+metadata service in the Ascend environment.
 
 ```bash
-ckv-meta --create-blobstore "$conf/io.json" "$conf/metadata.sock"
+ckv-meta "$conf/io.json" "$conf/metadata.sock"
 ```
 
 ## 3. Verify KVCache reuse

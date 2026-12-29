@@ -107,7 +107,7 @@ Profile Profile::from_config(Config cfg, const char* path) {
 }
 
 std::string Profile::identity() const {
-  return storage_identity() + "|session/" + std::to_string(ranks) + "/" +
+  return storage_identity(true) + "|session/" + std::to_string(ranks) + "/" +
          std::to_string(read_qd) + "/" + std::to_string(chunk_bytes()) + "/" +
          std::to_string(priority) + "/" + std::to_string(staging.total) + "/" +
          std::to_string(staging.private_bytes) + "/" +

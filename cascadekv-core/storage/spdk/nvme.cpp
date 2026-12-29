@@ -226,11 +226,16 @@ struct ckv_io final : ckv::BlobDisk {
     write_bytes = cfg.write_bytes();
     if (!media_only && !offline && write_bytes)
       write_base = map_zone(writes, write_bytes);
-    auto needed = ckv::BlobPool::size(cfg);
+    uint64_t smallest = UINT64_MAX;
     for (auto& d : drives) {
       if (!d.ctrl || !(d.ns = spdk_nvme_ctrlr_get_ns(d.ctrl, 1)) ||
           !spdk_nvme_ns_is_active(d.ns))
         throw std::runtime_error("no active namespace 1");
+      smallest = std::min<uint64_t>(smallest, spdk_nvme_ns_get_size(d.ns));
+    }
+    ckv::size_named_store(cfg, smallest);
+    const auto needed = ckv::BlobPool::size(cfg);
+    for (auto& d : drives) {
       d.sector = spdk_nvme_ns_get_sector_size(d.ns);
       d.limit = std::min<uint32_t>(spdk_nvme_ns_get_max_io_xfer_size(d.ns),
                                    ckv::stripe);
@@ -541,6 +546,7 @@ class NvmeSnapshot final : public SnapshotDevice {
   NvmeSnapshot(Profile& cfg, const std::string& pool) {
     io.init(cfg, -1, pool.c_str());
     cfg.sizing = io.cfg.sizing;
+    cfg.store_gib = io.cfg.store_gib;
     snapshot_tag = io.blobs->snapshot_tag;
   }
   void prepare_splits(uint32_t count) override {
@@ -560,7 +566,7 @@ class NvmeSnapshot final : public SnapshotDevice {
 };
 }  // namespace
 #ifdef CKV_POOL_OFFLINE
-std::unique_ptr<OfflineMedia> open_media(const Profile& cfg) {
+std::unique_ptr<OfflineMedia> open_media(Profile& cfg) {
   struct NvmeMedia final : OfflineMedia {
     ckv_io io;
     explicit NvmeMedia(const Profile& cfg) {
@@ -597,7 +603,9 @@ std::unique_ptr<OfflineMedia> open_media(const Profile& cfg) {
         throw std::runtime_error("offline NVMe transfer failed");
     }
   };
-  return std::make_unique<NvmeMedia>(cfg);
+  auto media = std::make_unique<NvmeMedia>(cfg);
+  cfg.store_gib = media->io.cfg.store_gib;
+  return media;
 }
 #endif
 

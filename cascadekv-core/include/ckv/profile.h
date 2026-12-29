@@ -27,7 +27,7 @@ struct Profile : StorageOptions, KVLayout {
   uint64_t calibration_limit() const;
   uint64_t chunk_bytes() const;
   std::string identity() const;
-  std::string storage_identity() const;
+  std::string storage_identity(bool session = false) const;
   static Profile load(const char* path);
   static Profile from_config(Config cfg, const char* path);
   static Profile service(int argc, char** argv);

@@ -28,7 +28,8 @@ def prepare(example, tp, model_dir, output, storage_path=None):
         # explicit steps, even when the user has edited the device template.
         devices = Path(__file__).resolve().parents[1] / "benchmarks/spdk.json"
         raw = json.loads(devices.read_text())
-        io.update(backend="spdk", devices=raw["devices"], offset_mib=raw["offset_mib"],
+        io.update(backend="spdk", pool_name=example.resolve().name,
+                  devices=raw["devices"], offset_mib=raw["offset_mib"],
                   shm_id=raw["shm_id"], allow_raw_nvme=False, read_qd=4,
                   read_priority=raw["read_priority"])
     else:

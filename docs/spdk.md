@@ -55,7 +55,7 @@ target GPU, see [CUDA architecture](configuration.md#choose-the-gpu-architecture
 
 ```bash
 python -m pip install '.[vllm]'
-command -v ckv-meta ckv-pool ckv-pool-spdk
+command -v ckv-meta ckv-mkfs ckv-pool ckv-pool-spdk
 ```
 
 ### 2. Configure the cache
@@ -85,7 +85,10 @@ Edit the generated `io.json`.
 | --- | --- |
 | `devices` | Replace `YOUR_NVME_BDF` with the verified PCI address of your SSD, for example `0000:5e:00.0`. |
 | `cores`, `snapshot_core` | Choose two available CPU IDs. Use one for I/O and the other for snapshots. |
-| `capacity_gib` | The template reserves 1 TiB of KV data. Check that the device also has room for the 1 GiB offset and Blobstore metadata. |
+| `offset_mib` | Start on each SSD. The template skips the first 1 GiB. Set to 0 only on a dedicated blank SSD. |
+| `store_gib` | Omit to use the available striped space, or limit the total store size in GiB. |
+| `pool_name` | The generator uses the model example directory name. Choose a unique name for each pool. |
+| `capacity_gib` | The model pool reserves 1 TiB of KV data by default. Allow extra space for metadata and partially filled blobs. |
 | `allow_raw_nvme` | Set to `true` only after confirming that the selected range can be erased. |
 
 The one-GPU profile uses **20 GiB of staging memory**. Reserve enough
@@ -95,18 +98,28 @@ before creating it.
 
 ### 3. Start the services for the first time
 
-**Terminal 1.** For an existing pool, skip the creation command and use
-the [restart command](#5-restart-and-check-the-cache-hit). For a
-[named store](pool.md#prepare-a-named-spdk-store), use the model profile
-with `store_gib` and `pool_name`. Create any missing pool with
-[`ckv-pool create`](pool.md#create-a-pool-for-each-model) before starting
-the service.
-
-Only run the following command once, on a new, dedicated single-pool
-range. Leave `ckv-meta` running.
+**Terminal 1.** On new, dedicated SSDs only, check the proposed range
+and format it once. Both commands scan the entire range and reject nonzero
+data. If the [store](pool.md#prepare-a-named-spdk-store) already exists,
+skip both commands. For devices shared with another range, review the
+`--protect` instructions in the store guide first.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 ckv-meta --create-blobstore "$conf/io.json" "$conf/metadata.sock"
+ckv-mkfs --config "$conf/io.json" --dry-run
+ckv-mkfs --config "$conf/io.json" --create-blobstore
+```
+
+Create the model pool once. Skip `create` if the pool already exists.
+
+```bash
+ckv-pool list --config "$conf/io.json"
+ckv-pool create --config "$conf/io.json"
+```
+
+Start the metadata service and leave it running.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 ckv-meta "$conf/io.json" "$conf/metadata.sock"
 ```
 
 **Terminal 2.** Wait for `CascadeKV metadata ready`. Repeat the
@@ -173,10 +186,9 @@ For faster startup, [calibrate offline](configuration.md#offline-calibration).
 
 ### Storage layout
 
-The quickstart uses one pool per dedicated NVMe range. To keep several
-models on the same devices, [prepare a named store](pool.md#prepare-a-named-spdk-store)
-and choose one pool at startup. Use the offline tools to create named
-pools. Never pass a creation flag to the service for a named store.
+The quickstart creates one [named store](pool.md#prepare-a-named-spdk-store).
+To add another model, reuse the store settings and create a different
+`pool_name` with `ckv-pool create`. Start one pool at a time.
 
 The generated profile sets
 `model_config` so a new pool can [change TP](configuration.md#reuse-a-pool-across-tp-sizes).

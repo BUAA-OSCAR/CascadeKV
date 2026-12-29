@@ -50,8 +50,7 @@ addresses, interval, CPU and SPDK shared memory group.
 {
   "backend": "spdk",
   "devices": ["0000:aa:00.0"],
-  "offset_mib": 1024,
-  "store_gib": 256,
+  "offset_mib": 0,
   "snapshot_core": 8,
   "shm_id": 501,
   "read_priority": false,
@@ -59,10 +58,21 @@ addresses, interval, CPU and SPDK shared memory group.
 }
 ```
 
-`store_gib` is the total size of the striped store, including metadata and
-unused space. `offset_mib` is the start on **each** member. Keep the device
-order, addresses, start and total size fixed. For two drives, 256 GiB uses
-128 GiB per drive starting at the chosen offset.
+By default, `ckv-mkfs` uses the space available from `offset_mib` on
+each drive. Use zero only for a dedicated, blank device. With multiple
+drives, the smallest remaining space determines how many full 128 KiB
+stripes each drive can contribute. The total rounds down to whole GiB
+and is capped at 64 TiB. A store needs at least 4 GiB.
+
+To reserve a smaller range, set `store_gib` to the **total** across
+all drives, including metadata. For example, `"store_gib": 256` on two
+drives uses 128 GiB per drive. Use `capacity_gib` separately for each
+model. Creating the store does not allocate all its space to one model.
+
+Keep the device order, addresses and offsets fixed. On reopen, CascadeKV
+checks the recorded size and never expands the store. If specified,
+`store_gib` must match that size. Check the total and free GiB with
+`ckv-pool list`.
 
 > [!WARNING]
 > Formatting can destroy data. Verify the full range on every device.
@@ -78,7 +88,8 @@ commands below.
 For a new store, run a read-only preflight first. For striped stores, a secondary member may
 have no header. Pass every known overlapping-device store profile with
 `--protect existing.json` on **both** commands. This checks half-open ranges
-on each shared member. A clean scan cannot prove that a zero-filled area
+on each shared member. For protection, an omitted `store_gib` covers
+the rest of that drive. A clean scan cannot prove that a zero-filled area
 is unallocated. Creation repeats the scan while holding the device locks.
 
 ```bash
@@ -95,13 +106,13 @@ build/spdk/ckv-mkfs --config store.json --create-blobstore
 ### Create a pool for each model
 
 Generate an [SPDK service profile](spdk.md#2-configure-the-cache) for
-each model. Copy the store settings above into each profile, including
-`store_gib`, and check that `snapshot_core` is distinct from the I/O cores.
+each model. Copy the store settings into each profile and choose a
+`snapshot_core` distinct from the I/O cores.
 Add a unique `pool_name` and set `capacity_gib`
 for that pool's KV data (or `capacity` in blocks). Keep `model_config`,
 `cores`, `ranks` and the other service settings in the model profile.
 For example, use `pool_name` values `qwen-longqa` and `deepseek-longqa`
-with 100 GiB each in this 256 GiB store.
+with 100 GiB each if the store has enough free space.
 
 ```bash
 "${pool[@]}" create --config qwen-spdk.json
@@ -266,7 +277,7 @@ build/spdk/ckv-fsck --config qwen-spdk.json
 - To permanently remove a named pool, stop all users, check the store and
   explicitly confirm the name, for example
   `ckv-pool delete --config qwen-spdk.json --confirm-name qwen-longqa`.
-- A profile without `store_gib` or `pool_name` opens the original
+- A model profile with neither `store_gib` nor `pool_name` opens the original
   single-pool SPDK layout. Export and verify it on separate storage before
   provisioning a new named store. There is no in-place conversion.
 

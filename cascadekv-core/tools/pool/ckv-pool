@@ -97,9 +97,12 @@ def main():
         backend, exe = helper(args.config)
         op = args.command
         cfg = json.loads(args.config.read_text())
-        named = backend == "spdk" and "store_gib" in cfg
+        store_only = "capacity" not in cfg and "capacity_gib" not in cfg
+        named = backend == "spdk" and (
+            "pool_name" in cfg or "store_gib" in cfg or store_only
+        )
         if op in ("mkfs", "delete", "list") and not named:
-            parser.error("requires a named SPDK store (store_gib)")
+            parser.error("use a named SPDK pool or a store-only profile")
         if op == "delete":
             if args.confirm_name != cfg.get("pool_name"):
                 parser.error("--confirm-name must match pool_name")
@@ -131,18 +134,21 @@ def main():
             def span(p):
                 # Reserve whole stripes on each drive, including the last one.
                 n = len(p["devices"])
-                size, offset = p["store_gib"], p["offset_mib"]
+                size, offset = p.get("store_gib"), p["offset_mib"]
                 if (
                     p.get("backend", "spdk") != "spdk"
                     or not n
-                    or type(size) is not int
+                    or ("store_gib" in p and (type(size) is not int or not 4 <= size <= 65536))
                     or type(offset) is not int
-                    or size < 4
                     or offset < 0
                     or len(set(p["devices"])) != n
                 ):
                     parser.error("invalid SPDK store range")
                 start = offset * 8
+                # Before claiming the devices an automatic range may extend
+                # to the end of any shared member. Never understate it.
+                if size is None:
+                    return start, float("inf")
                 return start, start + (size * 8192 + n - 1) // n
 
             start, end = span(cfg)

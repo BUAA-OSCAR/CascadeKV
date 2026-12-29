@@ -91,7 +91,31 @@ def test(root, uring, spdk):
             }
         )
     )
+    # Use an isolated image for automatic sizing, then reopen it on a
+    # larger simulated device. No open operation may grow the existing store.
+    auto = root / "auto.json"
+    settings = json.loads(store.read_text())
+    del settings["store_gib"]
+    auto.write_text(json.dumps(settings))
+    scratch = root / "auto.img"
+    os.environ["CKV_TEST_IMAGE"] = str(scratch)
+    os.environ["CKV_TEST_MEMBER_MIB"] = str(5 * 1024 + 1)
+    mkfs = root / "ckv-mkfs"
+    run(mkfs, "--config", auto, "--protect", store, "--dry-run",
+        failure="range overlaps protected store")
+    run(mkfs, "--config", store, "--protect", auto, "--dry-run",
+        failure="range overlaps protected store")
+    run(mkfs, "--config", auto, "--create-blobstore")
+    assert scratch.stat().st_size == 5 << 30
+    os.environ["CKV_TEST_MEMBER_MIB"] = str(10 * 1024 + 1)
+    assert "store_gib=5" in run(tool, "list", "--config", auto)
+    run(tool, "check", "--config", auto)
+    assert scratch.stat().st_size == 5 << 30
+    os.environ["CKV_TEST_IMAGE"] = str(image)
     run(root / "ckv-mkfs", "--config", store, "--create-blobstore")
+    os.environ["CKV_TEST_MEMBER_MIB"] = str(16 * 1024 + 1)
+    assert "store_gib=12" in run(tool, "list", "--config", auto)
+    print("PASS auto format, fixed store discovery and no implicit growth")
     assert "pools=0" in run(tool, "list", "--config", store)
     fsck, mkfs = root / "ckv-fsck", root / "ckv-mkfs"
     run(
@@ -133,6 +157,12 @@ def test(root, uring, spdk):
     assert "missing=136" in copy(a, ds, "--dry-run")
     copy(a, ds)
     verify(a, ds)
+    automatic = root / "auto-model.json"
+    cfg = json.loads(ds.read_text())
+    del cfg["store_gib"]
+    automatic.write_text(json.dumps(cfg))
+    verify(a, automatic)
+    assert "committed=136" in run(tool, "check", "--config", automatic)
 
     # Inspect cluster starts directly, without the C++ address map. A
     # symmetric bug in the reader and writer could pass a round trip.

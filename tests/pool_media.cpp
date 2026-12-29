@@ -15,7 +15,7 @@ namespace {
 struct FileMedia final : OfflineMedia {
   int fd = -1;
   bool started = false;
-  void init(const Profile& cfg) {
+  void init(Profile& cfg) {
     const char* file = std::getenv("CKV_TEST_IMAGE");
     if (!file) throw std::runtime_error("CKV_TEST_IMAGE required");
     auto flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW;
@@ -25,8 +25,13 @@ struct FileMedia final : OfflineMedia {
     if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
         st.st_uid != geteuid() || flock(fd, LOCK_EX | LOCK_NB))
       throw std::runtime_error("bad test image");
+    if (cfg.auto_store) {
+      const char* mib = std::getenv("CKV_TEST_MEMBER_MIB");
+      if (!mib) throw std::runtime_error("test namespace size required");
+      size_named_store(cfg, std::stoull(mib) << 20);
+    }
     off_t bytes = BlobPool::size(cfg);
-    if (cfg.create_blobstore ? ftruncate(fd, bytes) : st.st_size != bytes)
+    if (cfg.create_blobstore ? ftruncate(fd, bytes) : st.st_size > bytes || (!cfg.auto_store && st.st_size != bytes))
       throw std::runtime_error("wrong test image size");
     spdk_env_opts opts{};
     opts.opts_size = sizeof(opts);
@@ -73,7 +78,7 @@ struct FileMedia final : OfflineMedia {
   }
 };
 }  // namespace
-std::unique_ptr<OfflineMedia> open_media(const Profile& cfg) {
+std::unique_ptr<OfflineMedia> open_media(Profile& cfg) {
   auto disk = std::make_unique<FileMedia>();
   disk->init(cfg);
   return disk;

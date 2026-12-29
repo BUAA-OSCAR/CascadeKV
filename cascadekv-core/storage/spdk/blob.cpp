@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "blob.h"
 #include "directory.h"
+#include "format_guard.h"
 #include "ckv/snapshot.h"
 #include <spdk/blob.h>
 #include <spdk/thread.h>
@@ -159,7 +160,7 @@ struct Device : spdk_bs_dev {
 };
 
 class Pool final : public BlobPool {
-  const Profile& cfg;
+  Profile& cfg;
   std::unique_ptr<void, decltype(&spdk_dma_free)> scratch{
       spdk_dma_zmalloc(buffer_bytes, page, nullptr), spdk_dma_free};
   Device dev;
@@ -270,7 +271,7 @@ class Pool final : public BlobPool {
   }
 
  public:
-  Pool(const Profile& p, BlobDisk& disk, spdk_thread* owner)
+  Pool(Profile& p, BlobDisk& disk, spdk_thread* owner)
       : cfg(p),
         dev(disk, BlobPool::size(p), scratch.get()),
         thread(owner),
@@ -292,7 +293,6 @@ class Pool final : public BlobPool {
     if (named &&
         cfg.create_blobstore != (cfg.action == Profile::Action::Format))
       throw std::invalid_argument("use ckv-mkfs for a named store");
-    found.reserve((named ? cfg.store_gib : cfg.extent_count()) + 1);
     const bool fresh = initialize_pool(cfg, dev.blockcnt, scratch.get(), buffer_bytes,
         [&](uint64_t pos, uint32_t n) {
           require(!dev.sync(false, pos, scratch.get(), n), "Blobstore superblock read failed");
@@ -302,6 +302,20 @@ class Pool final : public BlobPool {
                     "refusing to format nonzero store header");
           }
         });
+    if (named && !fresh) {
+      // Never grow a store on open, even if more media is available now.
+      const auto bytes = stored_bytes(scratch.get());
+      if (bytes % catalog::cluster || bytes / catalog::cluster < 4 ||
+          bytes > dev.blockcnt * page ||
+          (!cfg.auto_store && bytes != dev.blockcnt * page))
+        throw std::runtime_error("SPDK store size mismatch or outside device range");
+      cfg.store_gib = bytes / catalog::cluster;
+      dev.blockcnt = bytes / page;
+    }
+    if (named && cfg.capacity &&
+        cfg.capacity > cfg.store_gib * catalog::cluster / cfg.disk_bytes())
+      throw std::invalid_argument("capacity exceeds store_gib");
+    found.reserve((named ? cfg.store_gib : cfg.extent_count()) + 1);
     spdk_bs_opts opts{};
     spdk_bs_opts_init(&opts, sizeof(opts));
     opts.cluster_sz = named ? catalog::cluster : cfg.disk_bytes();
@@ -451,6 +465,7 @@ class Pool final : public BlobPool {
 }  // namespace
 uint64_t BlobPool::size(const Profile& cfg) {
   if (cfg.store_gib) return cfg.store_gib * catalog::cluster;
+  if (cfg.auto_store) throw std::logic_error("unresolved SPDK store size");
   const auto md = uint64_t(md_pages(cfg)) * page;
   // Leave room for Blobstore bitmaps, page padding and the index blob.
   const auto n = cfg.extent_count() + index_clusters(cfg) + 2 +
@@ -465,7 +480,7 @@ void BlobPool::complete(void* token, int status) {
   auto* cb = static_cast<spdk_bs_dev_cb_args*>(token);
   cb->cb_fn(cb->channel, cb->cb_arg, status);
 }
-std::unique_ptr<BlobPool> BlobPool::open(const Profile& cfg, BlobDisk& disk,
+std::unique_ptr<BlobPool> BlobPool::open(Profile& cfg, BlobDisk& disk,
                                          SPDKStorageAddress* map,
                                          spdk_thread* owner) {
   auto p = std::make_unique<Pool>(cfg, disk, owner);

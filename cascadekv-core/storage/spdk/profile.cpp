@@ -57,7 +57,7 @@ void load_devices(Profile& p, Config cfg) {
     throw std::invalid_argument(
         "exclusive scratch NVMe access must be explicitly enabled");
   p.shm_id = cfg.number("shm_id", INT32_MAX);
-  p.offset_bytes = cfg.number("offset_mib", 1ll << 30) << 20;
+  p.offset_bytes = cfg.number("offset_mib", 1ll << 30, 0) << 20;
   auto* devs = cfg.field("devices", json_type_array);
   std::set<std::string> used;
   for (size_t i = 0; i < json_object_array_length(devs); i++) {
@@ -70,10 +70,16 @@ void load_devices(Profile& p, Config cfg) {
     throw std::invalid_argument("invalid device count");
 }
 
+void load_store_size(Profile& p, Config cfg) {
+  p.auto_store = !cfg.has("store_gib");
+  if (!p.auto_store)
+    p.store_gib = cfg.number("store_gib", Profile::max_store_gib, 4);
+}
+
 void Profile::load_storage(Config cfg, const char* path) {
   load_devices(*this, cfg);
   if (cfg.has("store_gib") || cfg.has("pool_name")) {
-    store_gib = cfg.number("store_gib", 65536, 4);
+    load_store_size(*this, cfg);
     pool_name = cfg.text("pool_name");
     if (pool_name.empty() || pool_name.size() > 95 ||
         pool_name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP"
@@ -142,11 +148,15 @@ void save_calibration(const Profile& p) {
                s.ssd_gib_s, s.h2d_gib_s, s.control_us, c.optimum, c.minimum,
                c.target, c.bytes);
 }
-std::string Profile::storage_identity() const {
+std::string Profile::storage_identity(bool session) const {
   auto id = "spdk/" + shape_id() + "/" + std::to_string(capacity) + "/" +
             std::to_string(offset_bytes);
   for (const auto& addr : devices) id += "/" + addr;
-  if (store_gib) id += "/v2/" + std::to_string(store_gib) + "/" + pool_name;
+  if (named_store()) {
+    // Workers join before probing PCI. Snapshots always use the resolved size.
+    const auto size = session && auto_store ? "auto" : std::to_string(store_gib);
+    id += "/v2/" + size + "/" + pool_name;
+  }
   return id;
 }
 std::string Profile::session_suffix() const {

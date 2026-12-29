@@ -48,8 +48,7 @@ def configure(a, parser):
                 "SPDK devices belong in --io-config, omit file and Linux device options"
             )
         if (
-            not profile.get("store_gib")
-            or not profile.get("devices")
+            not profile.get("devices")
             or profile.get("allow_raw_nvme") is not True
         ):
             parser.error(
@@ -113,7 +112,7 @@ def prepare_pool(tool, profile, phase):
         return inspect(tool, profile)
     if profile["backend"] == "spdk":
         # The named directory rejects duplicate names atomically.
-        if not profile.get("pool_name") or not profile.get("store_gib"):
+        if not profile.get("pool_name"):
             raise ValueError("a named SPDK pool is required")
         pool_command(tool, "create", profile)
     else:

@@ -135,7 +135,7 @@ Profile Profile::service(int argc, char** argv) {
   return cfg;
 }
 
-std::string Profile::storage_identity() const {
+std::string Profile::storage_identity(bool) const {
   auto layout = shape_id();
   return std::string("uring/") + layout + "/" + std::to_string(capacity) +
          "/" + std::to_string(disk_bytes()) + "/" +

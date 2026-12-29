@@ -78,6 +78,10 @@ class PoolSelection(unittest.TestCase):
                 )
                 self.assertEqual(raw["client"], files["client"])
                 self.assertFalse((root / "pool").exists())
+            del profile["store_gib"]
+            config.write_text(json.dumps(profile))
+            preview = self.preview("--phase", "query", "--io-config", config)
+            self.assertNotIn("store_gib", preview["service"]["files"]["io.json"])
             self.preview(
                 "--phase",
                 "query",

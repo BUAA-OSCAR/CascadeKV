@@ -144,6 +144,8 @@ class ConnectorTest(unittest.TestCase):
             sample = output / "io.json"
             profile = json.loads(sample.read_text())
             self.assertFalse(profile["allow_raw_nvme"])
+            self.assertEqual(profile["pool_name"], "qwen2.5-14b")
+            self.assertNotIn("store_gib", profile)
             self.assertEqual(profile["capacity_gib"], 1024)
             self.assertNotIn("staging_gib", profile)
             profile.update(allow_raw_nvme=True, devices=["ffff:ff:1f.7"])

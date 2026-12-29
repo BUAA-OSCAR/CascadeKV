@@ -25,6 +25,7 @@ bool Directory::manage(size_t selected) {
                 hex(header.store).c_str(), header.epoch, entries.size(),
                 spdk_bs_free_cluster_count(bs), orphans);
   if (cfg.action == Action::List) {
+    std::printf("store_gib=%lu\n", cfg.store_gib);
     if (shared()) {
       size_t count = 1;
       for (auto id : extensions) count += id != SPDK_BLOBID_INVALID;

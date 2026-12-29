@@ -14,7 +14,7 @@ namespace ckv {
 Profile store_profile(Config cfg) {
   Profile p{};
   load_devices(p, cfg);
-  p.store_gib = cfg.number("store_gib", 65536, 4);
+  load_store_size(p, cfg);
   p.snapshot_core = cfg.number("snapshot_core", 1023, 0);
   p.priority = cfg.has("read_priority") && cfg.flag("read_priority");
   return p;
@@ -94,6 +94,9 @@ class OfflinePool final : public PoolDevice, private BlobDisk {
       if (!buffer) throw std::bad_alloc();
       media->check_prefix(buffer.get());
       const auto bytes = BlobPool::size(cfg);
+      if (cfg.named_store())
+        std::printf("store_gib=%lu devices=%zu offset_mib=%lu\n",
+                    cfg.store_gib, cfg.devices.size(), cfg.offset_bytes >> 20);
       // Hold the same exclusive claim through the scan and initialization.
       for (uint64_t pos = 0; pos < bytes;) {
         size_t n = std::min<uint64_t>(window, bytes - pos);
@@ -138,9 +141,9 @@ class OfflinePool final : public PoolDevice, private BlobDisk {
 }  // namespace
 
 std::unique_ptr<PoolDevice> open_pool_device(Profile& cfg, PoolMode mode) {
-  if (cfg.store_gib && mode == PoolMode::Create)
+  if (cfg.named_store() && mode == PoolMode::Create)
     cfg.action = Profile::Action::Create;
-  cfg.create_blobstore = cfg.store_gib ? cfg.action == Profile::Action::Format
+  cfg.create_blobstore = cfg.named_store() ? cfg.action == Profile::Action::Format
                                        : mode == PoolMode::Create;
   cfg.calibration_file.clear();
   return std::make_unique<OfflinePool>(cfg, mode);

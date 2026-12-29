@@ -13,5 +13,5 @@ struct OfflineMedia {
   virtual void check_prefix(void*) = 0;
   virtual void transfer(bool write, uint64_t logical, void* dma, size_t n) = 0;
 };
-std::unique_ptr<OfflineMedia> open_media(const Profile&);
+std::unique_ptr<OfflineMedia> open_media(Profile&);
 }  // namespace ckv
