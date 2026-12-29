@@ -31,6 +31,23 @@ class Documentation(unittest.TestCase):
                                    for h in headings}
                         self.assertIn(unquote(url.fragment), anchors)
 
+    def test_connector_reference(self):
+        doc = (ROOT / "docs/configuration.md").read_text()
+        section = doc.split("## Connect vLLM to CascadeKV\n", 1)[1].split("\n## ", 1)[0]
+        fields = dict(re.findall(r"^\| `(\w+)` \| ([^|]+) \|", section, re.M))
+        expected = dict(
+            io_config="Required", metadata_socket="Required", cache_namespace="Required",
+            async_restore="`true`", save_decode="`false`",
+        )
+        self.assertEqual(fields, expected)
+        for model in ("qwen2.5-14b", "deepseek-v2-lite"):
+            with self.subTest(model=model):
+                path = ROOT / "examples" / model / "connector.json"
+                options = json.loads(path.read_text())["kv_connector_extra_config"]
+                self.assertEqual(options.keys(), expected.keys())
+                self.assertIs(options["async_restore"], True)
+                self.assertIs(options["save_decode"], False)
+
     def test_examples(self):
         for doc in DOCS:
             for language, code in re.findall(r"^```(\w+)\n(.*?)^```", doc.read_text(), re.M | re.S):

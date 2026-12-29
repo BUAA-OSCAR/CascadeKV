@@ -105,26 +105,50 @@ class ConnectorTest(unittest.TestCase):
         self.addCleanup(connector.shutdown)
         return connector
 
-    def test_capacity_from_profile(self):
+    def test_profile_and_connector_defaults(self):
         worker = self.connector(worker=True)
         self.assertEqual(worker._capacity, 2)
-        self.assertEqual(self.connector(worker=True, capacity=2)._capacity, 2)
-        with self.assertRaisesRegex(ValueError, "capacity differs"):
-            self.connector(worker=True, capacity=3)
-        with self.assertRaisesRegex(ValueError, "only in the I/O profile"):
-            self.connector(worker=True, capacity_gib=1)
-
-    def test_instance_staging_budget(self):
-        # Existing connector-only settings stay per worker.
-        self.connector(worker=True, staging_gib=2)
+        self.assertTrue(worker._async)
+        self.assertIsNone(worker._hashes)
         profile = Path(self.options["io_config"])
         cfg = json.loads(profile.read_text())
         cfg["staging_gib"] = 1
         other = profile.with_name("budget.json")
         other.write_text(json.dumps(cfg))
         self.connector(worker=True, io_config=str(other))
-        with self.assertRaisesRegex(ValueError, "Set staging_gib only in io.json"):
-            self.connector(worker=True, io_config=str(other), staging_gib=1)
+
+    def test_unknown_options(self):
+        for key, value in (
+            ("capacity", 2), ("capacity_gib", 1), ("staging_gib", 2),
+            ("stage", "full"), ("async_restor", False), ("save_decod", True),
+        ):
+            for worker in (False, True):
+                with self.subTest(key=key, worker=worker), self.assertRaisesRegex(
+                    ValueError, f"Unknown .*{key}"
+                ):
+                    self.connector(worker=worker, **{key: value})
+
+    def test_required_strings(self):
+        for key in self.options:
+            for value in (None, "  ", 1):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(
+                    ValueError, key
+                ):
+                    self.connector(worker=True, **{key: value})
+
+    def test_worker_binding(self):
+        # Exercise the actual Python/C++ argument list. Zero blocks must fail
+        # native geometry validation before device selection or any I/O.
+        c = self.connector(worker=True)
+        pool = NS(
+            device=NS(type=native.DEVICE, index=0), dtype="torch.bfloat16",
+            is_contiguous=lambda: True, data_ptr=lambda: 1,
+        )
+        with (
+            patch("cascadekv.connector.get_tensor_model_parallel_rank", return_value=0),
+            self.assertRaisesRegex(ValueError, "bad KV geometry"),
+        ):
+            c._register([pool], layers=1, blocks=0, page=16, width=128)
 
     def test_spdk_profiles(self):
         # Parsing the sample must never open a real device.
@@ -208,9 +232,6 @@ class ConnectorTest(unittest.TestCase):
             self.assertEqual(
                 self.connector(async_restore=async_restore)._async, async_restore
             )
-        for stage in ("full", "unsupported", None):
-            with self.subTest(stage=stage), self.assertRaisesRegex(ValueError, "stage"):
-                self.connector(stage=stage)
         with self.assertRaisesRegex(ValueError, "async_restore"):
             self.connector(async_restore="false")
 

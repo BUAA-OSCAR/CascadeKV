@@ -3,7 +3,6 @@
 #include <pybind11/stl.h>
 
 #include <cstring>
-#include <optional>
 #include <type_traits>
 
 #include "worker.h"
@@ -36,20 +35,12 @@ PYBIND11_MODULE(_cascadekv, m) {
   m.attr("BLOCK_TOKENS") = kBlock;
   m.def(
       "profile_info",
-      [](const std::string& path, bool per_rank) {
+      [](const std::string& path) {
         const auto cfg = ckv::Profile::load(path.c_str());
-        if (per_rank && cfg.staging.explicit_budget)
-          throw std::invalid_argument(
-              "Set staging_gib only in io.json or the connector, not both");
-        if (per_rank)
-          py::print(
-              "CascadeKV: connector staging_gib sets private GiB per worker. "
-              "Use io.json staging_gib for a total including shared buffers.",
-              py::arg("file") = py::module_::import("sys").attr("stderr"));
         const char* layout = cfg.pages() ? "page" : "mla";
         return py::make_tuple(layout, cfg.capacity);
       },
-      py::arg("path"), py::arg("per_rank") = false);
+      py::arg("path"));
   m.def("profile_geometry", [](const std::string& path) {
     auto cfg = ckv::Profile::load(path.c_str());
     return py::make_tuple(cfg.ranks, cfg.block_bytes, cfg.capacity,
@@ -81,16 +72,14 @@ PYBIND11_MODULE(_cascadekv, m) {
   py::class_<Worker>(m, "Worker")
       .def(py::init([](std::string directory, std::string profile, int rank,
                        int ranks, int device, int page, int layers, int width,
-                       int blocks, int capacity, std::optional<int> staging_gib,
+                       int blocks, int capacity,
                        std::vector<uint64_t> pools, bool async,
                        std::string metadata_socket, std::string fingerprint,
                        int value_width, bool mla, int heads) {
-        if (staging_gib && (*staging_gib < 1 || *staging_gib > 1024))
-          throw std::invalid_argument("invalid staging GiB");
         py::gil_scoped_release release;
         return std::make_unique<Worker>(Geometry{
             rank, ranks, device, page, layers, width, blocks, capacity,
-            uint64_t(staging_gib.value_or(0)) << 30, profile, directory, pools,
+            0, profile, directory, pools,
             async, metadata_socket, fingerprint, value_width, mla, heads});
       }))
       .def("restore",

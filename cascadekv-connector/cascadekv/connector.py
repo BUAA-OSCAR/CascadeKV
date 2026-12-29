@@ -40,31 +40,25 @@ class CascadeKVConnector(DeviceAdapter, KVConnectorBase_V1):
         self._page = kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
         self._ranks = parallel.tensor_parallel_size
         self._mla = vllm_config.model_config.use_mla
-        self._options = self._kv_transfer_config.kv_connector_extra_config
-        self._profile = self._options.get("io_config", "")
-        self._socket = self._options.get("metadata_socket", "")
-        namespace = self._options.get("cache_namespace")
-        if not namespace or not self._profile or not self._socket:
+        options = self._kv_transfer_config.kv_connector_extra_config
+        required = ("io_config", "metadata_socket", "cache_namespace")
+        unknown = options.keys() - {*required, "async_restore", "save_decode"}
+        if unknown:
             raise ValueError(
-                "CascadeKV requires io_config, metadata_socket and cache_namespace"
+                "Unknown CascadeKV kv_connector_extra_config keys: "
+                + ", ".join(sorted(unknown))
             )
+        for key in required:
+            if not isinstance(options.get(key), str) or not options[key].strip():
+                raise ValueError(f"CascadeKV requires a nonempty string for {key}")
+        self._profile = options["io_config"]
+        self._socket = options["metadata_socket"]
+        namespace = options["cache_namespace"]
         seed = getenv("PYTHONHASHSEED")
         if seed is None or not seed.isdecimal() or int(seed) > 4294967295:
             raise ValueError("CascadeKV requires a fixed numeric PYTHONHASHSEED")
         model = vllm_config.model_config
-        layout_kind, self._capacity = native.profile_info(
-            self._profile, "staging_gib" in self._options
-        )
-        if "capacity_gib" in self._options:
-            raise ValueError("Set capacity_gib only in the I/O profile")
-        if (
-            "capacity" in self._options
-            and int(self._options["capacity"]) != self._capacity
-        ):
-            raise ValueError(
-                "Connector capacity differs from the I/O profile. "
-                "Remove capacity from kv_connector_extra_config."
-            )
+        layout_kind, self._capacity = native.profile_info(self._profile)
         if (
             str(model.dtype) != "torch.bfloat16"
             or vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16")
@@ -87,22 +81,17 @@ class CascadeKVConnector(DeviceAdapter, KVConnectorBase_V1):
             layout += (vllm_config.scheduler_config.max_num_batched_tokens,)
         layout += self.layout_tag
         self._fingerprint = sha256(repr(layout).encode()).hexdigest()
-        save_decode = self._options.get("save_decode", False)
+        save_decode = options.get("save_decode", False)
         if not isinstance(save_decode, bool):
             raise ValueError("save_decode must be a boolean")
         self._hashes = {} if save_decode else None
-        self._async = self._options.get("async_restore", True)
+        self._async = options.get("async_restore", True)
         if not isinstance(self._async, bool):
             raise ValueError("async_restore must be a boolean")
         # A synchronous plan pins slots only for its scheduling step. Async
         # receives hold references until vLLM reports completion on every rank.
         if vllm_config.scheduler_config.async_scheduling and not self._async:
             raise ValueError("synchronous restore requires --no-async-scheduling")
-        if "stage" in self._options:
-            raise ValueError(
-                "Remove stage from kv_connector_extra_config. "
-                "CascadeKV always uses the full pipeline."
-            )
         engine = sha256(self._kv_transfer_config.engine_id.encode()).hexdigest()
         self._path = f"/dev/shm/cascadekv-{getuid()}-{engine}"
         self._worker = self._index = None
@@ -196,9 +185,6 @@ class CascadeKVConnector(DeviceAdapter, KVConnectorBase_V1):
             width,
             blocks,
             self._capacity,
-            int(self._options["staging_gib"])
-            if "staging_gib" in self._options
-            else None,
             [t.data_ptr() for t in pools],
             self._async,
             self._socket,

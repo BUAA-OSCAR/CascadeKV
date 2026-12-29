@@ -178,10 +178,6 @@ DeepSeek MLA can share a read pool at TP=2, 4 or 8. See the
 [io_uring](io_uring.md#staging-memory) and [SPDK](spdk.md#staging-memory)
 guides for the allocation on each backend.
 
-For an instance budget, configure `staging_gib` only in `io.json`.
-A legacy connector-only setting controls private memory per worker.
-Setting the field in both files is an error.
-
 ### Assign GPUs and CPUs
 
 Set `ranks` to the number of GPUs in the TP group. Assign one distinct
@@ -271,15 +267,23 @@ engines before restarting the metadata service.
 ## Connect vLLM to CascadeKV
 
 In `connector.json`, keep `"kv_role": "kv_both"` so the same vLLM
-instance can save and restore prefixes. Set the following fields under
-`kv_connector_extra_config`.
+instance can save and restore prefixes. The connector accepts only the
+following keys in `kv_connector_extra_config`. Unknown keys fail at startup.
+Use nonempty strings for the three required fields and JSON booleans for
+the two optional fields.
 
-| Setting | What to set |
-| --- | --- |
-| `io_config` | Path to the same I/O profile you pass to `ckv-meta`. Use an absolute path if the services start in different directories. |
-| `metadata_socket` | The [absolute socket path](#restart-the-metadata-socket) passed as the last argument to `ckv-meta`. |
-| `cache_namespace` | A stable name for this model and its weights. Use a separate namespace and pool when switching weights. |
-| `async_restore` | Defaults to `true`. vLLM can run other ready requests while a prefix loads. For synchronous restores, set `false` and start vLLM with `--no-async-scheduling`. |
+| Setting | Required or default | Purpose |
+| --- | --- | --- |
+| `io_config` | Required | Path to the I/O profile passed to `ckv-meta`. Use an absolute path if the services start in different directories. |
+| `metadata_socket` | Required | The [absolute socket path](#restart-the-metadata-socket) passed as the last argument to `ckv-meta`. |
+| `cache_namespace` | Required | A stable name for this model and its weights. Use a separate namespace and pool when switching weights. |
+| `async_restore` | `true` | Allow other ready requests to run during restore. For synchronous restores, set `false` and start vLLM with `--no-async-scheduling`. |
+| `save_decode` | `false` | Save new complete 256-token KV blocks formed during decoding for reuse by later requests. |
+
+With `save_decode` enabled, a 253-token prompt can produce a cacheable
+block once the model has computed KV for three more tokens. Partial
+blocks are never written. This can improve reuse across conversation
+turns at the cost of additional writes.
 
 With asynchronous restore, vLLM can schedule other ready requests while
 a request waits for remote KV. Synchronous restore blocks the current
@@ -289,14 +293,15 @@ In vLLM 0.18.0 the connector propagates a restore exception to the worker.
 This can stop the engine. Do not rely on automatic recomputation of just
 the affected request.
 
-Older configurations used `stage` to select how much of the cache pipeline
-to run. Remove that key from `kv_connector_extra_config`, even when its
-value is `full`. The connector always runs the full pipeline and rejects
-`stage`. The Long Doc QA [fill and query phases](../benchmarks/long_doc_qa/README.md#fill-once-and-reuse-the-pool)
-select which requests the client sends.
+### Reuse cached prefixes after a restart
 
-To reuse a prefix after a restart, keep the model path, revision, data
-type, page size, namespace and numeric `PYTHONHASHSEED` unchanged.
+Set `PYTHONHASHSEED` to a fixed decimal value from 0 to 4294967295
+before starting vLLM. Keep the same seed, model path, revision, weights,
+namespace, model dtype, KV cache dtype setting, page size and prefix
+hash algorithm. Use the same KV layout and accelerator family. For MLA,
+also keep `max_num_batched_tokens` fixed because different prefill splits
+can change BF16 values. See [reuse across TP sizes](#reuse-a-pool-across-tp-sizes)
+for the supported layouts.
 
 ## Offline calibration
 

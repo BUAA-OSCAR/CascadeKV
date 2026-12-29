@@ -6,6 +6,7 @@
     "io_config": "/absolute/path/to/io.json",
     "metadata_socket": "/absolute/path/to/metadata.sock",
     "cache_namespace": "deepseek-v2-lite-bf16-v1",
-    "async_restore": true
+    "async_restore": true,
+    "save_decode": false
   }
 }
