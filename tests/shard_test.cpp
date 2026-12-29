@@ -68,6 +68,11 @@ int main() {
   for (unsigned writer : {1, 2, 4, 8})
     for (unsigned reader : {1, 2, 4, 8})
       for (unsigned rank = 0; rank < reader; ++rank) {
+        // Consecutive blocks rotate within their own writer group.
+        const unsigned group = std::max(1u, reader / writer);
+        const auto base = rank / group * group;
+        for (unsigned id = 1; id <= group * 2; ++id)
+          check(ckv::shared_read_owner(id, writer, reader, rank) == base + id % group);
         check_mapping(writer, reader, rank, 2048, 1 << 20);
         check_mapping(writer, reader, rank, 1536, 4096);  // partial rows
       }

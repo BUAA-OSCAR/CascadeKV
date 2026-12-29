@@ -76,7 +76,7 @@ struct Cmd {
   ckv::ReadFence* fence = nullptr;
   uint64_t flight = 0;
   bool joined = false;
-  uint64_t deadline = 0;
+  uint64_t wait_start = 0;
 };
 void complete(void* ctx, const spdk_nvme_cpl* result) {
   auto& cmd = *static_cast<Cmd*>(ctx);
@@ -355,7 +355,7 @@ struct ckv_io final : ckv::BlobDisk {
              uint64_t pos, uint64_t bytes, uint64_t* id) {
     // The calibration primary addresses untagged physical blobs directly.
     const bool page = cfg.pages() && rank >= 0;
-    const auto writer = page ? cfg.writer_tp(block) : cfg.ranks;
+    const auto writer = page ? cfg.writer_tp(block) : cfg.shards();
     if (page) {
       if (!ckv::Profile::page_tp(writer) || (write && writer != cfg.ranks))
         return -EINVAL;
@@ -407,10 +407,12 @@ struct ckv_io final : ckv::BlobDisk {
       // mixing a whole-block writer and chunk writers in one window.
       const auto flag = page ? range.offset / 4096 : pos / piece;
       c.fence = &fences[slot * fence_stride + flag];
-      if (!c.fence->claim(region)) {
+      const bool peer = rank >= 0 &&
+          ckv::shared_read_owner(block, writer, cfg.ranks, rank) != uint32_t(rank);
+      if (peer || !c.fence->claim(region)) {
         c.joined = true;
         *id = c.id |= CKV_MLA_WAITER;
-        c.deadline = spdk_get_ticks() + 30 * spdk_get_ticks_hz();
+        c.wait_start = spdk_get_ticks();
         return 0;
       }
     }
@@ -434,14 +436,29 @@ struct ckv_io final : ckv::BlobDisk {
     for (auto it = active.begin(); it != active.end() && n < max;) {
       if (it->joined) {
         int status = it->fence->result(it->flight);
-        if (status == -EAGAIN && spdk_get_ticks() < it->deadline) {
-          ++it;
-          continue;
+        const auto elapsed = spdk_get_ticks() - it->wait_start;
+        // A designated reader can arrive late or process blocks in a
+        // different order. After 100 ms take over only an unclaimed piece.
+        if (status == -ESTALE) {
+          if (elapsed < spdk_get_ticks_hz() / 10) {
+            ++it;
+            continue;
+          }
+          if (it->fence->claim(it->flight))
+            it->joined = false;
+          else
+            status = it->fence->result(it->flight);
         }
-        it->error = status == -EAGAIN ? -ETIMEDOUT : status;
-        it->left = 0;
-      } else
-        issue(*it);
+        if (it->joined) {
+          if (status == -EAGAIN && elapsed < 30 * spdk_get_ticks_hz()) {
+            ++it;
+            continue;
+          }
+          it->error = status == -EAGAIN ? -ETIMEDOUT : status;
+          it->left = 0;
+        }
+      }
+      if (!it->joined) issue(*it);
       if (it->pending || (!it->error && it->left)) {
         ++it;
         continue;

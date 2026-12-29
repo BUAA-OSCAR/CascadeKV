@@ -404,8 +404,78 @@ void staging_budget() {
   }
 }
 
-// A pooled MLA chunk has one reader and three followers, regardless of
-// submission order. A full block includes a short final chunk.
+// Submit rank 0 first for every chunk. Each TP1 block should have just
+// one TP2 reader, including when the designated owner submits second.
+void shared_pages() {
+  Scratch tmp;
+  TestModel model;
+  auto path = tmp.path / "io.json";
+  std::ofstream out(path);
+  out << R"({"backend":"io_uring","storage_path":)" << (tmp.path / "pool")
+      << R"(,"model_config":)" << model.gqa(48, 8, 128)
+      << R"(,"capacity":2,"ranks":2,"cores":[0,1],"snapshot_core":2,)"
+      << R"("read_priority":true,"auto_calibrate":false})";
+  out.close();
+  auto cfg = Profile::load(path.c_str());
+  auto name = "pages-" + std::to_string(getpid());
+  auto device = open_snapshot_device(cfg, name);
+  auto ref = Profile::pack_extent(1, 1);
+  const auto chunk = cfg.chunk_bytes();
+  std::vector<std::unique_ptr<ckv_io_t, decltype(&ckv_close)>> ranks;
+  ckv_layout layout{};
+  for (unsigned r = 0; r < 2; ++r) {
+    ckv_io_t* io = nullptr;
+    REQUIRE(!ckv_open(path.c_str(), r, 2, name.c_str(), &io));
+    ranks.emplace_back(io, ckv_close);
+    REQUIRE(!ckv_get_layout(io, &layout));
+  }
+  auto submit = [&](unsigned rank, unsigned index, bool wait) {
+    uint64_t id;
+    auto pos = index * chunk;
+    REQUIRE(!ckv_read(ranks[rank].get(), ref, CKV_SPLIT_REGION, pos, pos, chunk, &id));
+    REQUIRE(bool(id & CKV_MLA_WAITER) == wait);
+  };
+  auto drain = [&](unsigned rank, bool joined) {
+    auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    ckv_result result{};
+    int n;
+    do {
+      REQUIRE(std::chrono::steady_clock::now() < end);
+      n = ckv_poll(ranks[rank].get(), &result, 1);
+    } while (!n);
+    REQUIRE(n == 1 && !result.status && result.joined == joined);
+  };
+  for (unsigned block : {1u, 2u}) {
+    ref = Profile::pack_extent(1, block);
+    const auto owner = block % 2;
+    for (auto& io : ranks) {
+      void* ptr = nullptr;
+      REQUIRE(!layout.split.map(io.get(), ref, &ptr));
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+      submit(0, i, owner != 0);
+      submit(1, i, owner != 1);
+      drain(owner, false);
+      drain(1 - owner, true);
+    }
+    REQUIRE(ckv_read_bytes(ranks[owner].get()) == 8 * chunk);
+    REQUIRE(ckv_read_bytes(ranks[1 - owner].get()) == (block - 1) * 8 * chunk);
+    if (block == 1)
+      for (auto& io : ranks) REQUIRE(!layout.split.unmap(io.get(), ref));
+  }
+  // The designated rank 0 is late. Rank 1 may take over an unclaimed
+  // piece, and rank 0 must then join without reading those bytes twice.
+  submit(1, 4, true);
+  drain(1, false);
+  submit(0, 4, true);
+  drain(0, true);
+  REQUIRE(ckv_read_bytes(ranks[0].get()) == 8 * chunk);
+  REQUIRE(ckv_read_bytes(ranks[1].get()) == 10 * chunk);
+  for (auto& io : ranks) REQUIRE(!layout.split.unmap(io.get(), ref));
+}
+
+// Rotate the reader once per MLA block, including its short final chunk.
+// Reuse the same shared slot across generations and submit the owner last.
 void shared_mla(unsigned tp) {
   Scratch tmp;
   TestModel model;
@@ -413,7 +483,7 @@ void shared_mla(unsigned tp) {
   std::ofstream out(path);
   out << R"({"backend":"io_uring","storage_path":)" << (tmp.path / "pool")
       << R"(,"model_config":)" << model.mla(27, 512, 64)
-      << R"(,"capacity":2,"ranks":)" << tp << R"(,"cores":[)";
+      << R"(,"capacity":)" << tp << R"(,"ranks":)" << tp << R"(,"cores":[)";
   for (unsigned i = 0; i < tp; ++i) out << (i ? "," : "") << i;
   out << R"(],"snapshot_core":)" << tp
       << R"(,"read_priority":true,"auto_calibrate":false})";
@@ -428,31 +498,36 @@ void shared_mla(unsigned tp) {
     ranks.emplace_back(io, ckv_close);
   }
   const auto chunk = cfg.chunk_bytes();
-  constexpr uint64_t region = 1ull << 16;  // First lease of shared slot 0.
-  uint64_t remaining = 0;
-  for (uint64_t pos = 0; pos < cfg.block_bytes; pos += chunk) {
-    const auto length = std::min(chunk, cfg.block_bytes - pos);
-    const auto owner = (1 + pos / chunk) % tp;
-    for (unsigned r = 0; r < ranks.size(); ++r) {
-      uint64_t id;
-      REQUIRE(!ckv_read(ranks[r].get(), 1, region, pos, pos, length, &id));
-      REQUIRE(bool(id & CKV_MLA_WAITER) == (r != owner));
-      ++remaining;
+  for (uint64_t block = 1; block <= tp; ++block) {
+    const uint64_t region = block << 16;
+    const unsigned owner = block % tp;
+    uint64_t remaining = 0;
+    for (uint64_t pos = 0; pos < cfg.block_bytes; pos += chunk) {
+      const auto length = std::min(chunk, cfg.block_bytes - pos);
+      for (unsigned i = 1; i <= tp; ++i) {
+        const unsigned r = (owner + i) % tp;
+        uint64_t id;
+        REQUIRE(!ckv_read(ranks[r].get(), block, region, pos, pos, length, &id));
+        REQUIRE(bool(id & CKV_MLA_WAITER) == (r != owner));
+        ++remaining;
+      }
     }
-  }
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (remaining) {
-    REQUIRE(std::chrono::steady_clock::now() < deadline);
-    for (const auto& io : ranks) {
-      ckv_result result{};
-      int n = ckv_poll(io.get(), &result, 1);
-      REQUIRE(n >= 0 && !result.status);
-      remaining -= n;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (remaining) {
+      REQUIRE(std::chrono::steady_clock::now() < deadline);
+      for (unsigned r = 0; r < tp; ++r) {
+        ckv_result result{};
+        int n = ckv_poll(ranks[r].get(), &result, 1);
+        REQUIRE(n >= 0 && !result.status);
+        if (n) REQUIRE(result.joined == (r != owner));
+        remaining -= n;
+      }
     }
+    uint64_t bytes = 0;
+    for (const auto& io : ranks) bytes += ckv_read_bytes(io.get());
+    REQUIRE(bytes == block * cfg.block_bytes);
+    REQUIRE(ckv_read_bytes(ranks[owner].get()) == cfg.block_bytes);
   }
-  uint64_t bytes = 0;
-  for (const auto& io : ranks) bytes += ckv_read_bytes(io.get());
-  REQUIRE(bytes == cfg.block_bytes);
 }
 
 void layouts() {
@@ -570,6 +645,7 @@ void layouts() {
 }
 int main() try {
   layouts();
+  shared_pages();
   for (unsigned tp : {2u, 4u, 8u}) shared_mla(tp);
   staging_budget();
   run(48 * MiB, MiB, 21);

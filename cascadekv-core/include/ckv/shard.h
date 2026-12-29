@@ -5,6 +5,15 @@
 #include <cerrno>
 
 namespace ckv {
+// One reader per stored shard for all chunks of a block. MLA stores one
+// shard regardless of TP. Extent IDs keep peers in sync across submit orders.
+inline uint32_t shared_read_owner(uint64_t extent, uint32_t shards,
+                                  uint32_t ranks, uint32_t rank) {
+  if (ranks <= shards) return rank;
+  const auto group = ranks / shards;
+  return rank - rank % group + extent % group;
+}
+
 // A portable block stores consecutive shards in writer rank order. Several
 // readers can share one wider source, or one reader can merge several shards.
 struct PageRange {

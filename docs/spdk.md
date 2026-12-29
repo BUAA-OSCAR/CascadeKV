@@ -237,6 +237,8 @@ compressed KV data.
 ### How shared MLA restores work
 
 At TP=2, 4 or 8, rank 0 writes one copy of each MLA block.
-The first worker to claim a chunk reads it into a shared huge page.
-All workers can then [copy it to their GPUs](configuration.md#control-mla-transfers).
+For shared reads, ranks take turns reading whole blocks in extent ID order.
+The assigned rank reads the block in chunks into shared huge pages.
+All workers can [copy each chunk to their GPUs](configuration.md#control-mla-transfers)
+as soon as it is ready. After 100 ms a peer can take over an unclaimed chunk.
 When shared slots are busy, workers can read independently.

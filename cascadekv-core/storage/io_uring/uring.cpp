@@ -105,7 +105,7 @@ struct ckv_io {
     if (fatal) return fatal;
     if (free.empty()) return -EAGAIN;
     if (sequence == CKV_MLA_WAITER - 1) return -EOVERFLOW;
-    auto writer = cfg.pages() ? cfg.writer_tp(id) : cfg.ranks;
+    const auto writer = cfg.pages() ? cfg.writer_tp(id) : cfg.shards();
     if (cfg.pages() && (!ckv::Profile::page_tp(writer) || (write && writer != cfg.ranks)))
       return -EINVAL;
     const bool pooled =
@@ -135,6 +135,8 @@ struct ckv_io {
     auto where = ckv::file::locate(id, cfg.disk_bytes());
     uint64_t logical = len;
     uint32_t* fence = nullptr;
+    const bool peer = (pooled || split) &&
+        ckv::shared_read_owner(id, writer, cfg.ranks, rank) != rank;
     if (split) {
       // MLA consumers all use the same bytes. GQA consumers instead
       // select different heads from one wider source shard.
@@ -152,23 +154,20 @@ struct ckv_io {
     *q = {++sequence, where.offset + pos, len,   0, pool.files[where.file],
           0,          mem.base + off,     write, 0, Clock::now()};
     q->logical = logical;
-    // All ranks agree on one reader per chunk, even if a peer arrives first.
-    // Rotate the short final chunk across ranks on adjacent extents.
-    const bool peer = cfg.single_mla() && ((id + pos / chunk) % cfg.ranks != rank);
     if (pooled) {
       auto* flags = reinterpret_cast<ckv::ReadFence*>(mla.base + cfg.mla_bytes());
       q->pooled = flags + off / 4096;
       q->flight = region;
       q->follower = peer || !q->pooled->claim(region);
-      if (q->follower) q->id |= CKV_MLA_WAITER;
-      if (q->follower) q->issued = len;
     } else if (fence) {
       q->fence = fence;
       uint32_t empty = 0;
       q->follower = peer || !__atomic_compare_exchange_n(fence, &empty, 1, false,
                                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-      if (cfg.single_mla() && q->follower) q->id |= CKV_MLA_WAITER;
-      if (q->follower) q->issued = len;
+    }
+    if (q->follower) {
+      q->id |= CKV_MLA_WAITER;
+      q->issued = len;
     }
     q->full = {q, chunk};
     q->tail = {q, len % chunk};
@@ -275,7 +274,7 @@ struct ckv_io {
         }
       } else if (q->follower) {
         auto state = __atomic_load_n(q->fence, __ATOMIC_ACQUIRE);
-        if (!state && cfg.single_mla()) {
+        if (!state) {
           // Same bounded takeover as a pooled read. A late owner joins
           // the outstanding read instead of issuing a second one.
           if (Clock::now() - q->queued < std::chrono::milliseconds(100))

@@ -276,10 +276,10 @@ in `/dev/shm`.
 With DeepSeek-V2-Lite at TP=2, 4 or 8, all GPUs hold the same MLA data.
 Only rank 0 copies it back to the host and writes it to disk.
 
-On restore, ranks take turns reading chunks. The starting rank rotates
-across adjacent disk blocks. Each chunk is read once into shared host memory.
-Each rank can copy it to its GPU as soon as it is ready. Waiting for
-a peer uses no SSD queue credit. After 100 ms a peer may take over an
+On restore, ranks take turns reading whole blocks in extent ID order.
+The assigned rank reads the block in chunks into shared host memory.
+Each rank can copy a chunk to its GPU as soon as that chunk is ready.
+Waiting for a peer uses no SSD queue credit. After 100 ms a peer can take over an
 unstarted read. The slot is reusable after all GPU copies finish.
 
 See [MLA transfer settings](configuration.md#control-mla-transfers) to
