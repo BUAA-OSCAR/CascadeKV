@@ -54,6 +54,9 @@ through the five-second RPC timeout and to return an invalid ticket count.
 It checks that neither cleanup nor another RPC reuses the failed session.
 The `uring` test opens a 40-file sparse pool under a 24-descriptor limit,
 queues 40 concurrent reads and rejects an equal-sized file replacement.
+The `uring_relocate` and `pool_roundtrip` tests check that the service and
+offline tools reject path-based pools even at the original path. The
+relocation test also checks UUID-based recovery after a directory move.
 
 The `index` test covers 1,024 and 1,025 blocks, prefix gaps and lease
 cleanup across several messages. The `uring_shared_timeout` test pauses

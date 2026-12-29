@@ -85,6 +85,14 @@ def test(root, build, model, mla):
         worker(build, root, src, "write")
     files = [p for p in (root / "original").rglob("*") if p.is_file()]
     before = {p: digest(p) for p in files}
+    # Offline opens must also reject a path-based marker at its original path.
+    layout = root / "original" / "layout"
+    marker = layout.read_text()
+    legacy = marker.rsplit("/uuid:", 1)[0] + "/" + str(layout.parent)
+    layout.write_text(legacy)
+    run(tool, "info", "--config", src, failure="path-based pools are unsupported")
+    assert layout.read_text() == legacy
+    layout.write_text(marker)
     print(run(tool, "info", "--config", src).strip())
     lock = os.open(root / "original", os.O_DIRECTORY)
     try:

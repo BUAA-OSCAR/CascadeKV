@@ -162,6 +162,10 @@ still determine whether prefixes can be reused.
 
 ## Copy and verify
 
+Every io_uring source or destination must use a [UUID-based
+pool](io_uring.md#what-survives-a-restart). The offline tools cannot read
+or convert older path-based pools, even at the original path.
+
 Use model service profiles for both endpoints. Keep the same model, KV
 layout and data type. Point `dst` at a newly created, unused pool. If it
 already contains data, [merge](#merge-into-an-existing-pool) instead.

@@ -259,7 +259,12 @@ python3 tests/hardware/cuda/uring_vllm.py /path/to/Qwen2.5-14B "$b/ckv-meta" "$T
 
 ### What survives a restart?
 
-For a restart on the same system, keep the pool directory intact.
+Keep the pool directory intact. The `layout` file must end in
+`/uuid:<UUID>` with a version 4 UUID. The service and offline tools reject
+older pools identified by an absolute path, even at their original location.
+Leave those pools untouched. Choose a new, empty `storage_path` and
+repopulate the cache. Editing `layout` cannot convert existing snapshots.
+
 On restart, `ckv-meta` checks `metadata/snapshot_A.dat` and
 `metadata/snapshot_B.dat` and loads the newest valid
 [prefix index](configuration.md#save-the-prefix-index).
@@ -268,8 +273,8 @@ Keep the [model and connector settings](configuration.md#connect-vllm-to-cascade
 stable, including the prefill token limit for MLA. See the
 [restart check](#5-restart-and-check-the-cache-hit) to verify recovery.
 
-**Existing page-layout pools.** The first model connection upgrades older
-writer-TP tags in both snapshots in place. KV data files stay unchanged.
+**Page-layout pools with a UUID.** The first model connection upgrades
+older writer-TP tags in both snapshots in place. KV data files stay unchanged.
 If interrupted, reopen the pool with the new release to finish the upgrade.
 Keep a separate copy before upgrading if you need to run an older release
 again. Offline inspection and verification leave snapshots untouched.
@@ -279,8 +284,9 @@ again. Offline inspection and verification leave snapshots untouched.
 To copy cached prefixes between io_uring and SPDK, follow the
 [offline pool migration guide](pool.md).
 
-You can move a KV cache pool to another directory, filesystem or host
-and reuse cached prefixes without recomputing them.
+You can move a [UUID-based pool](#what-survives-a-restart) to another
+directory, filesystem or host and reuse cached prefixes. The copy keeps
+the same UUID. Point the service and all its workers at the same copy.
 
 1. Wait for a completed snapshot, then stop vLLM and `ckv-meta`.
 2. Copy the entire pool to an empty directory or remount it at the

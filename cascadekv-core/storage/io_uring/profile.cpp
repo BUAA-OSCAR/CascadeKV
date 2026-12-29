@@ -31,11 +31,10 @@ void Profile::load_storage(Config cfg, const char* path) {
 std::string Profile::storage_identity(bool) const {
   auto layout = shape_id();
   return std::string("uring/") + layout + "/" + std::to_string(capacity) +
-         "/" + std::to_string(disk_bytes()) + "/" +
-         (pool_uuid.empty() ? storage_path : "uuid:" + pool_uuid);
+         "/" + std::to_string(disk_bytes()) + "/uuid:" + pool_uuid;
 }
 std::string Profile::session_suffix() const {
   // A detached copy shares its UUID, never its live worker session.
-  return pool_uuid.empty() ? "" : "|path/" + storage_path;
+  return "|path/" + storage_path;
 }
 }  // namespace ckv

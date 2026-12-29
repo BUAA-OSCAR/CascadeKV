@@ -85,19 +85,19 @@ void PoolFiles::read_layout(int root, Profile& cfg, bool required) const {
   if (TEMP_FAILURE_RETRY(read(fd, saved.data(), saved.size())) != st.st_size)
     throw std::runtime_error("short read of pool layout");
 
-  // Old markers end in an absolute path. Never silently re-key their snapshots.
-  auto previous = cfg.pool_uuid;
-  cfg.pool_uuid.clear();
-  if (saved != cfg.storage_identity()) {
-    auto pos = saved.rfind("/uuid:");
-    if (pos == saved.npos || !valid_uuid(std::string_view(saved).substr(pos + 6)))
-      throw std::runtime_error("incompatible KV geometry or pool layout (legacy pools require the original path)");
-    cfg.pool_uuid = saved.substr(pos + 6);
-    if (saved != cfg.storage_identity())
-      throw std::runtime_error("incompatible KV geometry or pool layout");
-  }
-  if (!previous.empty() && previous != cfg.pool_uuid)
+  // Snapshots are keyed by UUID. Never re-key a path-based pool in place.
+  const auto pos = saved.rfind("/uuid:");
+  if (pos == saved.npos)
+    throw std::runtime_error(
+        "io_uring pool UUID required; path-based pools are unsupported. "
+        "Create a new pool in an empty directory");
+  const auto uuid = saved.substr(pos + 6);
+  if (!valid_uuid(uuid)) throw std::runtime_error("invalid io_uring pool UUID");
+  if (!cfg.pool_uuid.empty() && cfg.pool_uuid != uuid)
     throw std::runtime_error("pool UUID changed while opening");
+  cfg.pool_uuid = uuid;
+  if (saved != cfg.storage_identity())
+    throw std::runtime_error("incompatible KV geometry or pool layout");
 }
 
 void PoolFiles::create_layout(int root, Profile& cfg) const {

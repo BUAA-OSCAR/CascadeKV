@@ -38,10 +38,14 @@ def main():
         def run(pool, settings, phase=None, *, reject=False, mismatch=False):
             sock = root / (uuid.uuid4().hex + ".sock")
             config.write_text(json.dumps(dict(settings, storage_path=str(pool))))
-            proc = subprocess.Popen([args.meta, config, sock])
+            proc = subprocess.Popen([args.meta, config, sock],
+                                    stderr=subprocess.PIPE if reject else None)
             try:
                 if reject:
-                    assert proc.wait(timeout=10) != 0, "bad profile accepted"
+                    _, error = proc.communicate(timeout=10)
+                    assert proc.returncode != 0, "bad profile accepted"
+                    if isinstance(reject, bytes):
+                        assert reject in error, error
                     return
                 for _ in range(6000):
                     if sock.exists() or proc.poll() is not None:
@@ -75,6 +79,12 @@ def main():
         run(source, options, "write")
         marker = (source / "layout").read_text()
         assert uuid.UUID(marker.split("/uuid:")[1]).version == 4 and local not in marker
+        # A path-based marker used to work here because the path still matches.
+        legacy = marker.rsplit("/uuid:", 1)[0] + "/" + str(source)
+        (source / "layout").write_text(legacy)
+        run(source, options, reject=b"path-based pools are unsupported")
+        assert (source / "layout").read_text() == legacy
+        (source / "layout").write_text(marker)
         # File permissions alone must not bypass structural checks.
         alias = root / "layout-link"
         os.link(source / "layout", alias)
@@ -102,7 +112,7 @@ def main():
         (copy / "layout").write_text(other_marker)
         run(copy, options, "recover", mismatch=True)
         (copy / "layout").write_text(marker[:-1] + "!")
-        run(copy, options, reject=True)
+        run(copy, options, reject=b"invalid io_uring pool UUID")
         (copy / "layout").write_text(marker)
         run(copy, options, "recover")
         print("PASS relocation, UUID isolation, marker validation and restart")
