@@ -11,7 +11,88 @@ from pathlib import Path
 
 from examples.profiles import SPDK_READ_QD
 
-from ..common import calibration_files
+from ..common import GIB, calibration_files
+
+DOCUMENTS = {"qwen": 16, "deepseek": 100}
+DOCUMENT_LENGTH = 32768
+TOKEN_BYTES = {"qwen": 196608, "deepseek": 31104}
+DEFAULT_POOL_GIB = 512
+
+
+def checkpoint_blocks(count, length):
+    return count * (length // 256 - 1)
+
+
+def needs_checkpoint(phase, devices):
+    return phase == "fill" or (phase == "full" and not devices)
+
+
+def block_bytes(path):
+    # Match KVLayout::resolve_kv for the benchmark's TP=1 BF16 service.
+    model = json.loads(path.read_text())
+    if isinstance(model, dict) and model.get("text_config") is not None:
+        model = model["text_config"]
+
+    def dimension(key):
+        value = model.get(key) if isinstance(model, dict) else None
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"invalid {key} in {path}")
+        return value
+
+    layers = dimension("num_hidden_layers")
+    if model.get("kv_lora_rank") is not None:
+        width = dimension("kv_lora_rank") + dimension("qk_rope_head_dim")
+    else:
+        heads = dimension("num_attention_heads")
+        kv = heads if model.get("num_key_value_heads") is None else dimension("num_key_value_heads")
+        if model.get("head_dim") is None:
+            dim, remainder = divmod(dimension("hidden_size"), heads)
+            if remainder:
+                raise ValueError(f"cannot infer head_dim in {path}")
+        else:
+            dim = dimension("head_dim")
+        if heads % kv:
+            raise ValueError(f"invalid KV head count in {path}")
+        width = 2 * kv * dim
+    size = 256 * 2 * layers * width
+    if size % 4096 or size > GIB:
+        raise ValueError(f"unsupported KV block size in {path}")
+    return size
+
+
+def capacity_plan(a):
+    profile = a.profile or {"capacity_gib": DEFAULT_POOL_GIB}
+    config = a.model_dir / "config.json"
+    estimate = a.dry_run and not config.is_file()
+    size = TOKEN_BYTES[a.model] * 256 if estimate else block_bytes(config)
+    key = "capacity" if "capacity" in profile else "capacity_gib"
+    value = profile[key]
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"{key} must be a positive integer")
+    count = value if key == "capacity" else value * GIB // size
+    if not 1 <= count <= 2**31 - 1:
+        raise ValueError("capacity must fit 1 to 2147483647 logical KV blocks")
+    # Slots::target is a recycling watermark. Do not depend on a transient
+    # overshoot being captured before the background recycler runs.
+    target = count - min(count // 8, max(64, count // 50))
+    required = 0
+    if needs_checkpoint(a.phase, a.devices):
+        required = checkpoint_blocks(DOCUMENTS[a.model], DOCUMENT_LENGTH)
+        if target < required:
+            raise ValueError(
+                f"{a.phase} needs a checkpoint of {required} blocks, "
+                f"pool holds {count} blocks with a recycling target of {target}. "
+                "Increase capacity or capacity_gib."
+            )
+    free_gib = 0
+    if a.backend == "io_uring" and a.phase != "query":
+        # Scale the original 550 GiB check for 512 GiB, with at least 4 GiB extra.
+        payload = (count * size + GIB - 1) // GIB
+        free_gib = payload + max(4, (payload * 38 + 511) // 512)
+    return dict(
+        estimated=estimate, block_bytes=size, capacity_blocks=count,
+        recycling_target=target, checkpoint_blocks=required, free_gib=free_gib,
+    )
 
 
 def documents(n, length):
@@ -86,7 +167,7 @@ def configure(a, parser):
 
 
 def service_profile(a, example, pool):
-    io = a.profile.copy() if a.profile else dict(example, capacity_gib=512)
+    io = a.profile.copy() if a.profile else dict(example, capacity_gib=DEFAULT_POOL_GIB)
     io.pop("chunk_sizing", None)
     io.pop("auto_calibrate", None)
     io["model_config"] = str(a.model_dir / "config.json")

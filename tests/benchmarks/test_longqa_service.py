@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise Long Doc QA success markers without a GPU or delegated cgroup."""
 
+import fcntl
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,16 +20,46 @@ def child(status):
 
 
 class ServiceExit(unittest.TestCase):
-    def run_case(self, status, *, early=False, client_status=0):
+    def run_case(self, status, *, early=False, client_status=0, fail_at=None):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
         (root / "config.json").touch()
         self.out = root / "results" / "model-ck"
+        group = root / "memory"
+        group.mkdir()
+        previous = 123456
+        limits = iter([str(previous), "987654"])
+        restored = False
+
+        def restore(value):
+            nonlocal restored
+            self.assertEqual(value, previous)
+            self.assertFalse((self.out / "result.json").exists())
+            self.assertFalse(self.out.with_suffix(".rc").exists())
+            if fail_at == "restore":
+                raise RuntimeError("restore failed")
+            restored = True
+
+        def validate(paths, *, require_status):
+            self.assertTrue(restored)
+            self.assertEqual(paths, [self.out])
+            self.assertFalse(require_status)
+            self.assertFalse(self.out.with_suffix(".rc").exists())
+            # A second open must be able to acquire the group lock now.
+            fd = os.open(group, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+            if fail_at == "validate":
+                raise RuntimeError("validate failed")
+            return {"ok": True}
+
         args = SimpleNamespace(
             model="model", model_dir=root, output=self.out.parent, ssd_dir=root,
             ckv_prefix=root, devices=[], pool_dir=None, backend="io_uring",
-            phase="full", profile=None, gpu=0, client_python="python",
+            phase="full", capacity_plan={"free_gib": 550}, gpu=0, client_python="python",
         )
         meta, engine = child(status), child(-15)
         launch = dict(meta=["meta"], cmd=["engine"], url="fake", files={}, env={})
@@ -45,17 +77,48 @@ class ServiceExit(unittest.TestCase):
             patch.object(runner, "plan", return_value=launch),
             patch.object(runner, "measure", return_value=0),
             patch.object(runner, "prepare_pool"),
-            patch.object(runner, "report", return_value={"ok": True}),
+            patch.object(runner, "cg", lambda key: "" if key == "cgroup.procs" else next(limits)),
+            patch.object(runner, "setlimit", restore),
+            patch.object(runner, "report", validate),
             patch.object(runner.shutil, "disk_usage", return_value=SimpleNamespace(free=1 << 42)),
             patch.object(runner.sp, "check_output", return_value=""),
             patch.object(runner.sp, "Popen", side_effect=client),
         ):
-            runner.run(args, "ck", self.out)
+            runner.run_case(args, "ck", self.out, group)
+
+    def test_custom_pool_disk_space_before_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config.json").touch()
+            args = SimpleNamespace(
+                model_dir=root, output=root / "output", pool_dir=root / "pool",
+                ssd_dir=root, ckv_prefix=root, backend="io_uring", phase="fill",
+                profile={"capacity": 2096}, capacity_plan={"free_gib": 107},
+            )
+            with (
+                patch.object(runner, "plan", return_value={"files": {}}),
+                patch.object(runner.shutil, "disk_usage",
+                             return_value=SimpleNamespace(free=(107 << 30) - 1)),
+                patch.object(runner, "measure") as measure,
+                self.assertRaisesRegex(RuntimeError, "need 107 GiB"),
+            ):
+                runner.run(args, "ck", args.output / "qwen-ck")
+            measure.assert_not_called()
+            self.assertFalse(args.pool_dir.exists())
+            self.assertFalse(args.output.exists())
 
     def test_clean_metadata_exit(self):
         self.run_case(0)
         self.assertTrue((self.out / "result.json").is_file())
         self.assertEqual(self.out.with_suffix(".rc").read_text(), "0")
+
+    def test_failed_finalization_never_publishes_success(self):
+        for step in ("restore", "validate"):
+            with self.subTest(step=step):
+                with self.assertRaisesRegex(RuntimeError, f"{step} failed"):
+                    self.run_case(0, fail_at=step)
+                self.assertFalse((self.out / "result.json").exists())
+                self.assertFalse(self.out.with_suffix(".rc").exists())
 
     def test_failed_shutdown_never_publishes_success(self):
         for status, early in [(1, False), (-9, False), (0, True)]:

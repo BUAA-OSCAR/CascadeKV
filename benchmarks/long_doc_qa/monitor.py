@@ -5,6 +5,8 @@ import os
 import urllib.request
 from pathlib import Path
 
+from .phases import DOCUMENT_LENGTH, DOCUMENTS
+
 
 def cg(k):
     return (Path(os.environ["LONGQA_CGROUP"]) / k).read_text().strip()
@@ -29,9 +31,9 @@ def urlget(url):
 
 
 def arguments(model, base):
-    num = 16 if model == "qwen" else 100
+    num = DOCUMENTS[model]
     return (
         f"--model {model} --base-url {base}/v1 --num-documents {num} "
-        "--document-length 32768 --repeat-count 2 --repeat-mode random --shuffle-seed 0 "
+        f"--document-length {DOCUMENT_LENGTH} --repeat-count 2 --repeat-mode random --shuffle-seed 0 "
         "--max-inflight-requests 4 --output-len 16 --completions --output answers.txt --json-output"
     ).split()

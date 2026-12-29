@@ -60,10 +60,14 @@ void PoolFiles::directory(int fd) const {
 struct stat PoolFiles::regular(int fd, const char* label) const {
   struct stat st{};
   check(fstat(fd, &st), label);
+  validate(st, label);
+  return st;
+}
+
+void PoolFiles::validate(const struct stat& st, const char* label) const {
   if (!S_ISREG(st.st_mode) || st.st_dev != device || st.st_nlink != 1)
     throw std::runtime_error(std::string("unsafe pool file: ") + label +
                              " (check file type, filesystem and link count)");
-  return st;
 }
 
 void PoolFiles::read_layout(int root, Profile& cfg, bool required) const {

@@ -7,6 +7,7 @@
 #include "ckv/io.h"
 #include <filesystem>
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <fstream>
 #include <cstdio>
 #include <cstring>
@@ -35,6 +36,87 @@ struct Scratch {
     fs::remove_all(path, err);
   }
 };
+void descriptor_limit() {
+  Scratch tmp;
+  TestModel model;
+  auto config = tmp.path / "io.json", path = tmp.path / "store";
+  // Sparse files exercise a large directory without reserving 40 GiB.
+  constexpr unsigned count = 40, blocks = 21;
+  std::ofstream(config)
+      << R"({"backend":"io_uring","storage_path":)" << path
+      << R"(,"model_config":)" << model.gqa(48, 8, 128)
+      << R"(,"capacity":)" << count * blocks
+      << R"(,"read_qd":32,"ranks":1,"read_priority":true,"cores":[0],"snapshot_core":1})";
+  auto cfg = Profile::load(config.c_str());
+  fs::create_directories(path / "data");
+  {
+    file::Fd root(open(path.c_str(), O_DIRECTORY), "root");
+    file::PoolFiles(root, cfg).create_layout(root, cfg);
+    for (unsigned i = 0; i < count; ++i) {
+      char name[64];
+      snprintf(name, sizeof(name), "data/blob_%06u.dat", i);
+      std::ofstream(path / name).close();
+      fs::resize_file(path / name, blocks * cfg.disk_bytes());
+    }
+  }
+  rlimit saved{};
+  REQUIRE(!getrlimit(RLIMIT_NOFILE, &saved));
+  rlimit limited{std::min<rlim_t>(saved.rlim_cur, 24), saved.rlim_max};
+  REQUIRE(!setrlimit(RLIMIT_NOFILE, &limited));
+  file::Pool pool(cfg, "limit", true);
+  ckv_io_t* c = nullptr;
+  REQUIRE(!ckv_open(config.c_str(), 0, 1, "limit", &c));
+  std::unique_ptr<ckv_io_t, decltype(&ckv_close)> owner(c, ckv_close);
+  auto open_blobs = [&] {
+    unsigned n = 0;
+    for (auto& entry : fs::directory_iterator("/proc/self/fd"))
+      if (fs::read_symlink(entry).parent_path() == path / "data") ++n;
+    return n;
+  };
+  REQUIRE(!open_blobs());
+  void* buf;
+  uint64_t ref, id;
+  REQUIRE(!ckv_alloc(c, cfg.block_bytes, &buf, &ref));
+  // More independent reads than available descriptors. Each uses a distinct
+  // slice of the buffer. Descriptor pressure must subside as CQEs arrive.
+  auto chunk = cfg.chunk_bytes();
+  REQUIRE(count * chunk <= cfg.block_bytes);
+  for (unsigned i = 0; i < count; ++i) {
+    REQUIRE(!ckv_read(c, cfg.tagged(1 + i * blocks), ref, i * chunk, i * chunk,
+                      chunk, &id));
+  }
+  REQUIRE(!open_blobs());
+  for (unsigned done = 0; done < count;) {
+    ckv_result results[4];
+    int n = ckv_poll(c, results, 4);
+    REQUIRE(n >= 0 && n <= 4);
+    for (int i = 0; i < n; ++i)
+      REQUIRE(!results[i].status && results[i].completed_bytes == chunk);
+    done += n;
+  }
+  auto stats = ckv_uring_counters(c);
+  REQUIRE(stats.reads == count && stats.peak < limited.rlim_cur);
+  REQUIRE(!open_blobs());
+  auto read_last = [&] {
+    REQUIRE(!ckv_read(c, cfg.tagged(cfg.capacity), ref, 0, 0, cfg.chunk_bytes(), &id));
+    REQUIRE(!open_blobs());
+    ckv_result result{};
+    int rc;
+    do {
+      rc = ckv_poll(c, &result, 1);
+    } while (!rc);
+    REQUIRE(rc == 1 && result.request_id == id && !open_blobs());
+    return result.status;
+  };
+  REQUIRE(!read_last());
+  auto last = path / "data/blob_000039.dat";
+  fs::rename(last, path / "original");
+  std::ofstream(last).close();
+  fs::resize_file(last, blocks * cfg.disk_bytes());
+  REQUIRE(read_last() == -EIO);
+  REQUIRE(!ckv_free(c, ref));
+  REQUIRE(!setrlimit(RLIMIT_NOFILE, &saved));
+}
 void run(uint64_t block, uint64_t expected_piece, uint64_t last,
          double control_us = 0, bool priority = true) {
   const auto capacity = last + 1;
@@ -670,6 +752,7 @@ int main(int argc, char** argv) try {
     return 0;
   }
   REQUIRE(argc == 1);
+  descriptor_limit();
   layouts();
   shared_pages();
   for (unsigned tp : {2u, 4u, 8u}) shared_mla(tp);

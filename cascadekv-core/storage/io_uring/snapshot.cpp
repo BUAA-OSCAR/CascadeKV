@@ -279,7 +279,7 @@ void Snapshot::save(const std::vector<IndexRow>& rows) {
     throw std::runtime_error("checkpoint unavailable");
   auto& d = static_cast<FileDevice&>(device);
   std::vector<char> bytes(padded(rows.size()));
-  std::vector<bool> sync(d.pool.files.size());
+  std::vector<bool> sync(d.pool.blobs.size());
   std::vector<uint64_t> next(d.count);
   for (size_t i = 0; i < rows.size(); ++i) {
     const auto& row = rows[i];
@@ -309,7 +309,10 @@ void Snapshot::save(const std::vector<IndexRow>& rows) {
   h.header_crc = seal(h);
   broken = true;
   for (size_t i = 0; i < sync.size(); ++i)
-    if (sync[i]) check(fdatasync(d.pool.files[i]), "sync data before snapshot");
+    if (sync[i]) {
+      auto fd = d.pool.open_blob(i);
+      check(fdatasync(fd), "sync data before snapshot");
+    }
   const auto target = (h.generation % 2) * page;
   Header zero{};
   device.transfer(true, target, &zero, page);

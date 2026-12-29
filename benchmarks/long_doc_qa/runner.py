@@ -15,7 +15,7 @@ from pathlib import Path
 from ..common import GIB, write
 from .launch import HERE, MODELS, SYSTEMS, plan
 from .monitor import arguments, cg
-from .phases import configure, inspect, prepare_pool
+from .phases import capacity_plan, configure, inspect, prepare_pool
 from .results import report
 from .service import measure, serve, setlimit, stop
 
@@ -92,6 +92,10 @@ def options():
     if min(a.gpu, a.numa_node, *a.cores) < 0 or len(set(a.cores)) != 2:
         parser.error("invalid placement")
     a.ckv_prefix = (a.ckv_prefix or Path("/opt/cascadekv")).resolve()
+    try:
+        a.capacity_plan = capacity_plan(a) if a.system == "cascadekv" else None
+    except (ValueError, OSError) as error:
+        parser.error(str(error))
     return a
 
 
@@ -120,10 +124,13 @@ def run(a, b, out):
                 )
             if not pool.parent.is_dir():
                 raise FileNotFoundError(pool.parent)
-            if (b != "ck" or not a.profile) and shutil.disk_usage(pool.parent).free < (
-                550 if b == "ck" else 140
-            ) * GIB:
-                raise RuntimeError("insufficient disk space")
+            required = a.capacity_plan["free_gib"] if b == "ck" else 140
+            free = shutil.disk_usage(pool.parent).free
+            if free < required * GIB:
+                raise RuntimeError(
+                    f"insufficient disk space at {pool.parent}: "
+                    f"need {required} GiB, have {free / GIB:.2f} GiB"
+                )
     if b == "ck" and len(os.fsencode(out / "meta.sock")) >= 108:
         raise ValueError("Choose a shorter path for the metadata socket")
     for dev in a.devices:
@@ -197,8 +204,29 @@ def run(a, b, out):
     if b == "ck" and (a.phase != "full" or a.backend == "spdk"):
         after = inspect(tool, io)
         write(out / "pool.json", {"committed_before": before, "committed_after": after})
+
+
+def run_case(a, b, out, group):
+    fd = os.open(group, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if cg("cgroup.procs") or any(p.is_dir() for p in group.iterdir()):
+            raise RuntimeError("Use an empty leaf cgroup")
+        previous = int(cg("memory.limit_in_bytes"))
+        try:
+            run(a, b, out)
+        finally:
+            if int(cg("memory.limit_in_bytes")) != previous:
+                setlimit(previous)
+    finally:
+        os.close(fd)
+
+    # The reporter trusts the sibling .rc. Publish it only after cleanup,
+    # limit restoration, lock release and validation have all succeeded.
     write(out / "result.json", report([out], require_status=False))
-    out.with_suffix(".rc").write_text("0")
+    marker = out / ".rc.tmp"
+    marker.write_text("0")
+    marker.replace(out.with_suffix(".rc"))
     print(out / "result.json")
 
 
@@ -211,6 +239,7 @@ def main():
             json.dumps(
                 {
                     "phase": a.phase,
+                    "capacity_plan": a.capacity_plan,
                     "backend": a.backend,
                     "baseline": plan(a, a.output / ("base-" + out.name), b, True, 8000),
                     "service": plan(a, out, b, False, 8001),
@@ -244,19 +273,7 @@ def main():
         NO_PROXY="127.0.0.1,localhost",
         no_proxy="127.0.0.1,localhost",
     )
-    fd = os.open(group, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if cg("cgroup.procs") or any(p.is_dir() for p in group.iterdir()):
-            raise RuntimeError("Use an empty leaf cgroup")
-        previous = int(cg("memory.limit_in_bytes"))
-        try:
-            run(a, b, out)
-        finally:
-            if int(cg("memory.limit_in_bytes")) != previous:
-                setlimit(previous)
-    finally:
-        os.close(fd)
+    run_case(a, b, out, group)
 
 
 if __name__ == "__main__":

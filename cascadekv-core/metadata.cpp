@@ -160,7 +160,7 @@ Metadata::Metadata(const std::string& socket_path, const std::string& profile,
     auto piece = cfg.chunk_bytes();
     auto join = call(Join, pack({engine, fingerprint, std::to_string(rank),
                                  std::to_string(piece), protocol}) +
-                               cfg.identity());
+                               cfg.identity(), 1);
     pool_ = "shared-" + std::to_string(join.at(0).generation);
     if (rank >= 0) {
       plan_ = {cfg, cfg.private_for(rank), cfg.mla_restore_high_priority,
@@ -192,26 +192,49 @@ Metadata::~Metadata() {
   if (completions_ >= 0) close(completions_);
   close(fd_);
 }
-std::vector<Ticket> Metadata::call(uint32_t op, const std::string& payload) {
+void Metadata::invalidate() {
+  // Replies have no request ID. After an ambiguous exchange neither channel
+  // can safely be reused. Leave close to the destructor (concurrent senders).
+  if (failed_.exchange(true)) return;
+  shutdown(fd_, SHUT_RDWR);
+  if (completions_ >= 0) shutdown(completions_, SHUT_RDWR);
+}
+std::vector<Ticket> Metadata::call(uint32_t op, const std::string& payload,
+                                   size_t expected) {
   std::lock_guard lock(mutex_);
+  if (failed_) throw std::runtime_error("metadata connection unusable");
   std::string packet(1, static_cast<char>(op));
   packet += payload;
   if (TEMP_FAILURE_RETRY(send(fd_, packet.data(), packet.size(),
-                              MSG_NOSIGNAL)) != ssize_t(packet.size()))
+                              MSG_NOSIGNAL)) != ssize_t(packet.size())) {
+    invalidate();
     throw std::runtime_error("metadata send failed");
+  }
   std::array<char, 1 + sizeof(Ticket) * max_keys> reply;
   // An io_uring task-work notification may interrupt a blocking RPC.
-  // Retry only the receive: replaying a successful Commit is not required.
+  // Retry only the receive, never replay a potentially successful operation.
   auto n = TEMP_FAILURE_RETRY(recv(fd_, reply.data(), reply.size(), MSG_TRUNC));
-  if (n <= 0 || n > ssize_t(reply.size()))
-    throw std::runtime_error("metadata service disconnected");
-  if (reply[0]) throw std::runtime_error(std::string(reply.data() + 1, n - 1));
-  return decode({reply.data() + 1, size_t(n - 1)});
+  if (n <= 0) {
+    bool timeout = n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+    invalidate();
+    throw std::runtime_error(timeout ? "metadata response timed out"
+                                     : "metadata service disconnected");
+  }
+  if (n <= ssize_t(reply.size()) && reply[0] == 1 && n > 1)
+    throw std::runtime_error(std::string(reply.data() + 1, n - 1));
+  size_t bytes = n - 1;
+  auto count = bytes / sizeof(Ticket);
+  if (n > ssize_t(reply.size()) || reply[0] || bytes % sizeof(Ticket) ||
+      (op == Lookup ? count > expected : count != expected)) {
+    invalidate();
+    throw std::runtime_error("invalid metadata response");
+  }
+  return decode({reply.data() + 1, bytes});
 }
 std::vector<Ticket> Metadata::request_keys(
     uint32_t op, const std::vector<std::string>& keys) {
   if (keys.empty()) return {};
-  if (keys.size() <= max_keys) return call(op, pack(keys));
+  if (keys.size() <= max_keys) return call(op, pack(keys), keys.size());
 
   // A reservation changes the directory. Reject malformed later batches
   // before taking any write slots. Lookup leases can instead be cancelled.
@@ -222,14 +245,21 @@ std::vector<Ticket> Metadata::request_keys(
   try {
     for (size_t i = 0; i < keys.size(); i += max_keys) {
       const size_t count = std::min(max_keys, keys.size() - i);
-      auto batch = call(op, pack(keys.data() + i, count));
+      auto batch = call(op, pack(keys.data() + i, count), count);
       result.insert(result.end(), batch.begin(), batch.end());
       // A short lookup ends the contiguous prefix, even if later keys hit.
       // Reserve always returns one ticket per key, including skipped writes.
       if (op == Lookup && batch.size() < count) break;
     }
   } catch (...) {
-    if (op == Lookup) cancel(result);
+    if (op == Lookup && !failed_) {
+      try {
+        cancel(result);
+      } catch (...) {
+        // Preserve the original failure if lease cleanup also fails.
+        invalidate();
+      }
+    }
     throw;
   }
   return result;
@@ -241,7 +271,7 @@ std::vector<Ticket> Metadata::reserve(const std::vector<std::string>& keys) {
   return request_keys(Reserve, keys);
 }
 uint64_t Metadata::evictions() {
-  return call(Evictions, {}).at(0).generation;
+  return call(Evictions, {}, 1).at(0).generation;
 }
 void Metadata::commit(Ticket t) {
   call(Commit, encode({t}));
@@ -262,21 +292,26 @@ void Metadata::notify(char op, const std::vector<Ticket>& tickets) {
     msg.msg_iov = data;
     msg.msg_iovlen = 2;
     auto sent = TEMP_FAILURE_RETRY(sendmsg(completions_, &msg, MSG_NOSIGNAL));
+    if (sent == ssize_t(1 + bytes)) continue;
+    int error = errno;
+    invalidate();
     if (sent < 0)
-      throw std::system_error(errno, std::generic_category(),
+      throw std::system_error(error, std::generic_category(),
                               "cannot send read completions");
-    if (sent != ssize_t(1 + bytes))
-      throw std::runtime_error("short read completion packet");
+    throw std::runtime_error("short read completion packet");
   }
 }
 void Metadata::flush() {
   // Multiple senders, but only a flush can consume a reply.
   std::lock_guard lock(mutex_);
+  if (failed_) throw std::runtime_error("metadata connection unusable");
   char op = Flush, reply;
   if (TEMP_FAILURE_RETRY(send(completions_, &op, 1, MSG_NOSIGNAL)) != 1 ||
       TEMP_FAILURE_RETRY(recv(completions_, &reply, 1, MSG_TRUNC)) != 1 ||
-      reply != op)
+      reply != op) {
+    invalidate();
     throw std::runtime_error("metadata completion fence failed");
+  }
 }
 void Metadata::acknowledge(uint32_t op, const std::vector<Ticket>& tickets) {
   for (size_t i = 0; i < tickets.size(); i += max_keys) {

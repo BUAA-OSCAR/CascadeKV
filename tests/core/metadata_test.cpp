@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "model_fixture.h"
 #include "index.h"
+#include "wire.h"
+#include <future>
 #include "ckv/flight.h"
 #include "ckv/profile.h"
 #include "storage/calibration.h"
@@ -51,6 +53,52 @@ struct Server {
     }
   }
 };
+// Exercise the actual RPC timeout and make sure no cleanup packet or later
+// request can consume a delayed response on the same connection.
+void rpc_failures(const std::string& path, const std::string& cfg) {
+  auto endpoint = path + "/rpc.sock";
+  auto addr = address(endpoint);
+  int listener = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+  REQUIRE(listener >= 0);
+  REQUIRE(!bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)));
+  REQUIRE(!listen(listener, 1));
+  for (bool stall : {false, true}) {
+    auto peer = std::async(std::launch::async, [=] {
+      int fd = accept(listener, nullptr, nullptr);
+      REQUIRE(fd >= 0);
+      auto respond = [&](char op, const std::string& reply) {
+        char method;
+        REQUIRE(recv(fd, &method, 1, 0) == 1 && method == op);
+        if (!reply.empty())
+          REQUIRE(send(fd, reply.data(), reply.size(), MSG_NOSIGNAL) ==
+                  ssize_t(reply.size()));
+      };
+      auto ok = std::string(1, 0);
+      respond(Join, ok + encode({Ticket{7}}));
+      respond(Evictions, "\1rejected");
+      respond(Evictions, ok + encode({Ticket{9}}));
+      respond(Lookup, ok + encode(std::vector<Ticket>(max_keys)));
+      // The second batch contains one key. Two tickets are a protocol error.
+      respond(Lookup, stall ? "" : ok + encode(std::vector<Ticket>(2)));
+      char next;
+      REQUIRE(recv(fd, &next, 1, 0) == 0);
+      close(fd);
+    });
+    Metadata client(endpoint, cfg, "engine", "model", -1, 2, 1);
+    reject([&] { client.evictions(); });
+    REQUIRE(client.evictions() == 9);
+    try {
+      client.acquire(std::vector<std::string>(max_keys + 1, "key"));
+      REQUIRE(false);
+    } catch (const std::runtime_error& e) {
+      REQUIRE(std::string(e.what()) == (stall ? "metadata response timed out"
+                                             : "invalid metadata response"));
+    }
+    reject([&] { client.evictions(); });
+    peer.get();
+  }
+  close(listener);
+}
 void exercise(const char* exe, const std::string& path, bool replicated,
               int capacity = 1) {
   TestModel model;
@@ -61,6 +109,7 @@ void exercise(const char* exe, const std::string& path, bool replicated,
       << capacity << R"(,"offset_mib":1,"shm_id":)" << getpid()
       << R"(,"read_priority":true,"model_config":)"
       << (replicated ? model.mla(27, 512, 64) : model.gqa(16, 8, 128)) << "}";
+  if (!replicated && capacity == 1) rpc_failures(path, cfg);
   Server server{fork()};
   if (!server.pid) {
     execl(exe, exe, cfg.c_str(), socket.c_str(), nullptr);

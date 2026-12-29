@@ -49,6 +49,12 @@ restart the service after `SIGKILL`, race two restarts and verify that
 live listeners, replaced paths, unrelated files and unsafe locks survive.
 They use an in-memory SPDK test device or a temporary io_uring pool.
 
+The `metadata` test uses a local peer to stall a second lookup batch
+through the five-second RPC timeout and to return an invalid ticket count.
+It checks that neither cleanup nor another RPC reuses the failed session.
+The `uring` test opens a 40-file sparse pool under a 24-descriptor limit,
+queues 40 concurrent reads and rejects an equal-sized file replacement.
+
 The `index` test covers 1,024 and 1,025 blocks, prefix gaps and lease
 cleanup across several messages. The `uring_shared_timeout` test pauses
 a reader for 30 seconds, then checks that a late completion is safe.

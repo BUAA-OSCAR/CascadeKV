@@ -14,7 +14,7 @@ from pathlib import Path
 from examples.profiles import SPDK_READ_QD
 
 from ..common import GIB, read
-from .phases import prompt_hashes
+from .phases import TOKEN_BYTES, prompt_hashes
 
 
 def stats(a):
@@ -152,9 +152,7 @@ def analyze(d, primary, phase):
         if files:
             r["native_read_bytes"] = sum(s for s, x, y in trace)
             r["native_reads"] = len(trace)
-            r["native_read_tokens_equiv"] = r["native_read_bytes"] / (
-                196608 if m == "qwen" else 31104
-            )
+            r["native_read_tokens_equiv"] = r["native_read_bytes"] / TOKEN_BYTES[m]
         if (
             bysrc
             and {"local_cache_hit", "external_kv_transfer", "local_compute"} <= bysrc.keys()

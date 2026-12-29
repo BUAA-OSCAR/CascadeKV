@@ -49,6 +49,51 @@ class PoolSelection(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return json.loads(proc.stdout)
 
+    def test_capacity_preflight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "io.json"
+            options = ["--io-config", config, "--model-dir", root]
+            profile = dict(backend="io_uring", ranks=1, capacity_gib=48)
+            write(config, profile)
+            self.preview(*options, success=False)
+            self.preview(*options, "--phase", "fill", "--devices", "sda", success=False)
+            for flags in (["--phase", "query"], ["--devices", "sda"]):
+                plan = self.preview(*options, *flags)["capacity_plan"]
+                self.assertTrue(plan["estimated"])
+                self.assertEqual(plan["capacity_blocks"], 1024)
+                self.assertEqual(plan["checkpoint_blocks"], 0)
+            self.assertEqual(self.preview()["capacity_plan"]["free_gib"], 550)
+            del profile["capacity_gib"]
+            write(root / "config.json", dict(text_config=dict(
+                num_hidden_layers=48, num_attention_heads=40, hidden_size=5120,
+                num_key_value_heads=8, head_dim=None,
+            )))
+            for invalid in (True, 0, 2032, 2095):
+                write(config, dict(profile, capacity=invalid))
+                self.preview(*options, success=False)
+            write(config, dict(profile, capacity=2096))
+            plan = self.preview(*options)["capacity_plan"]
+            self.assertFalse(plan["estimated"])
+            self.assertEqual(plan["block_bytes"], 48 << 20)
+            self.assertEqual(plan["free_gib"], 107)
+            self.assertEqual(plan["recycling_target"], 2032)
+            self.assertEqual(plan["checkpoint_blocks"], 2032)
+            write(root / "config.json", dict(
+                num_hidden_layers=27, kv_lora_rank=512, qk_rope_head_dim=64,
+            ))
+            options += ["--model", "deepseek"]
+            profile.update(backend="spdk", allow_raw_nvme=True, pool_name="qa",
+                           devices=["0000:00:00.0"])
+            write(config, dict(profile, capacity_gib=96))
+            self.preview(*options, success=False)
+            write(config, dict(profile, capacity_gib=97))
+            plan = self.preview(*options)["capacity_plan"]
+            self.assertEqual(plan["block_bytes"], 7776 << 10)
+            self.assertEqual(plan["checkpoint_blocks"], 12700)
+            self.assertEqual(plan["free_gib"], 0)
+            self.assertFalse((root / "pool").exists())
+
     def test_backends(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

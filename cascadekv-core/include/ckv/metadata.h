@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "ckv/layout.h"
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <memory>
@@ -76,7 +77,10 @@ class Metadata {
   void cancel(const std::vector<Ticket>& tickets);
 
  private:
-  std::vector<Ticket> call(uint32_t op, const std::string& payload);
+  std::atomic<bool> failed_{false};
+  void invalidate();
+  std::vector<Ticket> call(uint32_t op, const std::string& payload,
+                           size_t expected = 0);
   std::vector<Ticket> request_keys(uint32_t op, const std::vector<std::string>& keys);
   void acknowledge(uint32_t op, const std::vector<Ticket>& tickets);
   std::string pool_;

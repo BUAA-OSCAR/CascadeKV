@@ -45,12 +45,30 @@ void validate_direct(int fd, const std::string& path) {
   (void)path;
 #endif
 }
+std::string blob_name(size_t index) {
+  char file[64];
+  snprintf(file, sizeof(file), "blob_%06zu.dat", index);
+  return file;
+}
+constexpr int blob_flags = O_CLOEXEC | O_NOFOLLOW | O_DIRECT | O_NONBLOCK;
 }  // namespace
+
+Fd Pool::open_blob(size_t index) const {
+  const auto& expected = blobs.at(index);
+  auto name = blob_name(index);
+  auto flags = blob_flags | (read_only ? O_RDONLY : O_RDWR);
+  Fd fd(openat(data, name.c_str(), flags), name);
+  auto st = access.regular(fd, name.c_str());
+  if (st.st_ino != expected.inode || uint64_t(st.st_size) != expected.bytes)
+    throw std::runtime_error("changed data blob: " + name);
+  validate_direct(fd, name);
+  return fd;
+}
 
 Pool::Pool(Profile& cfg, const std::string& name, bool owner, PoolMode mode)
     : root(directory(cfg.storage_path, owner && mode != PoolMode::Inspect),
            cfg.storage_path),
-      access(root, cfg) {
+      access(root, cfg), read_only(mode == PoolMode::Inspect) {
   if (name.empty() || name.size() > 128 || name.find('/') != std::string::npos)
     throw std::invalid_argument("bad pool name");
   if (owner) {
@@ -82,16 +100,22 @@ Pool::Pool(Profile& cfg, const std::string& name, bool owner, PoolMode mode)
   for (uint64_t i = 0; remaining; ++i) {
     const auto blocks = std::min(remaining, per_file);
     const auto bytes = blocks * stride;
-    char file[64];
-    snprintf(file, sizeof(file), "blob_%06lu.dat", i);
-    auto flags = (mode == PoolMode::Inspect ? O_RDONLY : O_RDWR) | O_CLOEXEC |
-                 O_NOFOLLOW | O_DIRECT;
-    if (fresh) flags |= O_CREAT | O_EXCL;
-    files.emplace_back(openat(data, file, flags, 0600), file);
-    if (fresh) allocate(files.back(), bytes);
-    if (uint64_t(access.regular(files.back(), file).st_size) != bytes)
-      throw std::runtime_error(std::string("unexpected blob length: ") + file);
-    validate_direct(files.back(), file);
+    auto file = blob_name(i);
+    struct stat st{};
+    if (fresh) {
+      Fd fd(openat(data, file.c_str(), blob_flags | O_RDWR | O_CREAT | O_EXCL,
+                   0600), file);
+      allocate(fd, bytes);
+      st = access.regular(fd, file.c_str());
+      validate_direct(fd, file);
+    } else {
+      // Validate the directory without opening every blob at startup.
+      check(fstatat(data, file.c_str(), &st, AT_SYMLINK_NOFOLLOW), file);
+      access.validate(st, file.c_str());
+    }
+    if (uint64_t(st.st_size) != bytes)
+      throw std::runtime_error("unexpected blob length: " + file);
+    blobs.push_back({st.st_ino, bytes});
     remaining -= blocks;
   }
   if (fresh) check(fsync(data), "sync blob directory");
@@ -101,7 +125,8 @@ Pool::Pool(Profile& cfg, const std::string& name, bool owner, PoolMode mode)
   // use the same 4 KiB address and offset alignment.
   if (owner) {
     alignas(4096) char probe[4096];
-    auto n = TEMP_FAILURE_RETRY(pread(files.front(), probe, sizeof(probe), 0));
+    auto fd = open_blob(0);
+    auto n = TEMP_FAILURE_RETRY(pread(fd, probe, sizeof(probe), 0));
     if (n != ssize_t(sizeof(probe)))
       throw std::runtime_error("4 KiB O_DIRECT probe failed");
   }

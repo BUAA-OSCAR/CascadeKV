@@ -253,6 +253,16 @@ private socket path and update `metadata_socket` in `connector.json`.
 Wait for `CascadeKV metadata ready` before starting workers. A socket
 file can survive a crash.
 
+Metadata sockets have a five-second timeout per blocking send or receive.
+After a timeout, disconnect, malformed reply or failed completion fence,
+the client shuts down both its RPC and completion channels. It cannot
+match a late reply to a request, so it fails subsequent calls without
+replaying writes or sending cleanup requests on that session. An explicit
+service rejection with a valid reply leaves the RPC channel usable.
+Check `ckv-meta` logs and restart the affected engine with a fresh client.
+If outstanding leases or writes remain quarantined, stop all attached
+engines before restarting the metadata service.
+
 ## Connect vLLM to CascadeKV
 
 In `connector.json`, keep `"kv_role": "kv_both"` so the same vLLM

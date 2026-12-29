@@ -12,6 +12,7 @@ namespace ckv::file {
 struct PoolFiles {
   PoolFiles(int root, Profile&);
   void directory(int fd) const;
+  void validate(const struct stat&, const char* label) const;
   struct stat regular(int fd, const char* label) const;
   void read_layout(int root, Profile&, bool required) const;
   void create_layout(int root, Profile&) const;
@@ -29,6 +30,10 @@ struct Fd {
   Fd(int raw, const std::string& context) : fd(raw) { check(fd, context); }
   Fd(const Fd&) = delete;
   Fd(Fd&& o) noexcept : fd(o.fd) { o.fd = -1; }
+  Fd& operator=(Fd&& o) noexcept {
+    std::swap(fd, o.fd);
+    return *this;
+  }
   ~Fd() {
     if (fd >= 0) close(fd);
   }
@@ -59,7 +64,13 @@ inline uint64_t split_offset(const Profile& cfg, uint64_t index) {
 struct Pool {
   Fd root, data;
   PoolFiles access;
-  std::vector<Fd> files;
+  struct Blob {
+    ino_t inode;
+    uint64_t bytes;
+  };
+  std::vector<Blob> blobs;
+  bool read_only;
+  Fd open_blob(size_t index) const;
   std::string stage_name;
   Fd stage;
   bool fresh = false, created_stage = false;

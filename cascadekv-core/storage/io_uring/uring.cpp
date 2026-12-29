@@ -22,7 +22,8 @@ struct Completion {
 };
 struct Request {
   uint64_t id, offset, size, issued = 0;
-  int fd, error = 0;
+  uint64_t file;
+  int error = 0;
   char* data;
   bool write;
   unsigned pending = 0;
@@ -35,6 +36,7 @@ struct Request {
   uint64_t flight = 0;
   bool follower = false;
   uint64_t logical = 0;
+  ckv::file::Fd fd{};
   bool busy() const { return pending || ready(); }
   bool ready() const { return !error && issued < size; }
 };
@@ -153,7 +155,7 @@ struct ckv_io {
     }
     auto* q = free.back();
     free.pop_back();
-    *q = {++sequence, where.offset + pos, len,   0, pool.files[where.file],
+    *q = {++sequence, where.offset + pos, len,   0, where.file,
           0,          mem.base + off,     write, 0, Clock::now()};
     q->logical = logical;
     if (pooled) {
@@ -181,8 +183,26 @@ struct ckv_io {
   void issue(Request& q, unsigned limit) {
     while (q.ready() && stats.outstanding < cfg.read_qd &&
            (!q.write || writing < limit)) {
+      // Only requests with physical work in flight own a descriptor.
+      // Queued requests and shared-read followers consume none.
+      if (q.fd < 0) {
+        try {
+          q.fd = pool.open_blob(q.file);
+        } catch (const std::system_error& e) {
+          int code = e.code().value();
+          if ((code == EMFILE || code == ENFILE) && stats.outstanding) break;
+          q.error = -code;
+          break;
+        } catch (const std::exception&) {
+          q.error = -EIO;
+          break;
+        }
+      }
       auto* sqe = io_uring_get_sqe(&ring);
-      if (!sqe) break;
+      if (!sqe) {
+        if (!q.pending) q.fd = {};
+        break;
+      }
       auto* ptr = q.data + q.issued;
       auto& tag = q.size - q.issued < chunk ? q.tail : q.full;
       if (q.write) {
@@ -241,7 +261,7 @@ struct ckv_io {
       auto* q = tag->parent;
       if (cqe->res != int(tag->length) && !q->error)
         q->error = cqe->res < 0 ? cqe->res : -EIO;
-      --q->pending;
+      if (!--q->pending) q->fd = {};
       --stats.outstanding;
       ++stats.completed;
       if (q->write) --writing;

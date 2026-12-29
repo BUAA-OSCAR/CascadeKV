@@ -21,7 +21,7 @@ if not __package__:
 
 from benchmarks.common import write
 from benchmarks.long_doc_qa.monitor import arguments, cg, mem, urlget
-from benchmarks.long_doc_qa.phases import documents
+from benchmarks.long_doc_qa.phases import checkpoint_blocks, documents, needs_checkpoint
 
 m, b, base, mode = sys.argv[1:]
 devices = list(filter(None, os.environ["LONGQA_DEVICES"].split(",")))
@@ -125,7 +125,7 @@ sampler.start()
 async def wait_for_snapshot():
     # A raw SPDK device has no Linux diskstats. Require a published checkpoint
     # covering the document prefixes before stopping the writer or starting reads.
-    required = args.num_documents * (args.document_length // 256 - 1)
+    required = checkpoint_blocks(args.num_documents, args.document_length)
     period = io.get("snapshot_interval_ms", 5000) / 1000
     start = time.monotonic()
     while time.monotonic() - start < max(150, 3 * period):
@@ -177,7 +177,7 @@ async def measured(*a, **kw):
             if stable < 5:
                 raise TimeoutError("SSD did not become idle after warmup")
             drain["stable"] = stable
-        if b == "ck" and (not devices or mode == "fill"):
+        if b == "ck" and needs_checkpoint(mode, devices):
             drain["checkpoint_blocks"] = await wait_for_snapshot()
         drain["seconds"] = time.monotonic() - start
         print("DRAIN", drain, flush=True)

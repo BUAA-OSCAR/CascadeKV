@@ -49,6 +49,38 @@ Query mode checks the saved index before starting the model. It skips the
 fill phase but retains normal connector behavior on a cache miss, including
 writeback. Check `cached_pct` and `native_read_bytes` in the query result.
 
+### Size a checkpoint
+
+`fill` always waits for a published snapshot. `full` waits for one when
+`--devices` is absent, including on SPDK. With `--devices`, `full` checks
+disk idleness only. `query` requires an existing nonempty index and does
+not require the fill threshold.
+
+Each document contributes `32768 // 256 - 1 = 127` blocks to the minimum
+checkpoint. A 48 GiB Qwen pool holds only 1,024 blocks, so even a full
+pool cannot reach 2,032. Previously the client could wait until the
+checkpoint deadline (at least 150 seconds) before failing.
+
+| Model | Required checkpoint | Minimum configured blocks | Minimum whole GiB |
+| --- | ---: | ---: | ---: |
+| Qwen2.5-14B | 2,032 | 2,096 | 99 |
+| DeepSeek-V2-Lite | 12,700 | 12,959 | 97 |
+
+The runner checks the background recycler's target before launching the
+baseline. For capacity `C` blocks the target is
+`C - min(C // 8, max(64, C // 50))`. A snapshot can transiently exceed
+this target. The benchmark requires the target itself to cover the
+checkpoint so results do not depend on when recycling runs. These minima
+cover the checkpoint test only and do not guarantee a full cache hit rate.
+
+Inspect `capacity_plan` in `--dry-run` output. The runner uses the model's
+`config.json` to compute BF16 block size. Without that file a preview uses
+the table's reference geometry and marks it as estimated. A real run
+requires the file. New io_uring pools also need free disk space for the
+payload rounded up to whole GiB plus 38 GiB per 512 GiB, scaled up to
+the next whole GiB with a minimum of 4 GiB extra. `free_gib` gives the
+required total. A preview does not check the host's available space.
+
 ### io_uring
 
 Choose an unused directory under an existing writable parent. Set the
@@ -150,6 +182,12 @@ CascadeKV cases require `ckv-meta` to stay alive until engine shutdown
 and then exit with status zero. An early exit, a failed snapshot or a
 forced kill fails the case. Inspect `meta.log` for details. The runner
 writes neither `result.json` nor a successful sibling `.rc` in these cases.
+
+For every system, the runner stops the services, restores the original
+cgroup memory limit and releases the group lock before validating the
+results. After it writes `result.json`, it atomically publishes the
+sibling `.rc` containing `0`. Treat a missing marker as an incomplete
+run even if logs or a result file exist.
 
 Each successful case writes `result.json`, logs, per-request usage, prompt
 hashes and resource counters for the phases it ran. Full runs also write

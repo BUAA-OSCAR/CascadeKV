@@ -188,6 +188,20 @@ metadata and the filesystem. The benchmark checks for another 4 GiB of
 free space. To change the block count of a persistent pool, create a new
 pool and keep the original one intact.
 
+At 1 TiB the two examples use 1,041 and 1,023 data files respectively.
+Creation allocates and closes one file at a time. Reopening a pool checks
+file metadata by name. The live owner also probes the first file for direct
+I/O support. No process keeps an open descriptor for every data file.
+
+A worker opens a data file when it issues physical I/O and closes it
+when the last outstanding completion for that request arrives. Queued
+requests and shared-read followers use no data descriptors. Each worker
+needs at most `read_qd` simultaneous data descriptors, plus its sockets,
+directories, staging, ring and other runtime files. Each open rechecks
+the file type, filesystem, link count, inode and size. Snapshot sync and
+offline transfers open one data file at a time. No file registration or
+descriptor cache is required.
+
 ### Staging memory
 
 The two-GPU DeepSeek profile uses about 36 GiB of its 40 GiB budget
@@ -228,6 +242,13 @@ With an idle GPU you can also test real transfers. The second command
 requires local Qwen2.5-14B weights and the CPU IDs in the sample
 [one-GPU template](../examples/qwen2.5-14b/benchmark.json). It checks that a
 repeated prompt restores 512 tokens from storage and generates the same token.
+
+The smoke test writes a two-block prefix, fills every host staging slot
+with other blocks and clears vLLM's prefix cache. The SSD pool must retain
+all of those blocks while the background recycler runs. The test allows
+for up to one eighth of the pool to be reserved for recycling. With the
+1 GiB staging budget and Qwen2.5-14B, it uses 10 staging slots and 14 SSD
+blocks. The trace must show exactly two blocks (96 MiB) read from storage.
 
 ```bash
 python3 tests/storage/io_uring/uring_worker.py "$b/ckv-meta" "$b/uring_gpu_test" offline
