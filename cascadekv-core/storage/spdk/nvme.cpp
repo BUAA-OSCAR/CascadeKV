@@ -144,6 +144,9 @@ struct ckv_io final : ckv::BlobDisk {
   ckv::Claims claims;
   std::vector<Drive> drives;
   std::list<Cmd> active;
+  // One credit per worker read, including a waiter promoted by poll().
+  // NVMe stripes, passive waiters and metadata I/O do not consume credits.
+  uint32_t active_reads = 0;
   std::vector<spdk_pci_addr> allowed;
   bool failed = false;
   int index(const spdk_nvme_transport_id* id) const {
@@ -390,6 +393,10 @@ struct ckv_io final : ckv::BlobDisk {
     if (failed) return -EIO;
     if (seq >= CKV_MLA_WAITER - 1) return -EOVERFLOW;
     if (active.size() >= CKV_MAX_INFLIGHT) return -EAGAIN;
+    const bool peer = pooled && rank >= 0 &&
+        ckv::shared_read_owner(block, writer, cfg.ranks, rank) != uint32_t(rank);
+    if (!write && rank >= 0 && !peer && active_reads >= cfg.read_qd)
+      return -EAGAIN;
     // Only a confirmed empty pool permits primary scratch writes.
     if (cfg.primary_only() && write && rank > 0) return -EPERM;
     const auto start = addresses[block - 1].logical;
@@ -407,8 +414,6 @@ struct ckv_io final : ckv::BlobDisk {
       // mixing a whole-block writer and chunk writers in one window.
       const auto flag = page ? range.offset / 4096 : pos / piece;
       c.fence = &fences[slot * fence_stride + flag];
-      const bool peer = rank >= 0 &&
-          ckv::shared_read_owner(block, writer, cfg.ranks, rank) != uint32_t(rank);
       if (peer || !c.fence->claim(region)) {
         c.joined = true;
         *id = c.id |= CKV_MLA_WAITER;
@@ -416,6 +421,7 @@ struct ckv_io final : ckv::BlobDisk {
         return 0;
       }
     }
+    if (!write && rank >= 0) ++active_reads;
     issue(c);
     return 0;
   }
@@ -440,14 +446,16 @@ struct ckv_io final : ckv::BlobDisk {
         // A designated reader can arrive late or process blocks in a
         // different order. After 100 ms take over only an unclaimed piece.
         if (status == -ESTALE) {
-          if (elapsed < spdk_get_ticks_hz() / 10) {
+          if (elapsed < spdk_get_ticks_hz() / 10 || active_reads >= cfg.read_qd) {
             ++it;
             continue;
           }
-          if (it->fence->claim(it->flight))
+          if (it->fence->claim(it->flight)) {
             it->joined = false;
-          else
+            ++active_reads;
+          } else {
             status = it->fence->result(it->flight);
+          }
         }
         if (it->joined) {
           if (status == -EAGAIN && elapsed < 30 * spdk_get_ticks_hz()) {
@@ -465,6 +473,7 @@ struct ckv_io final : ckv::BlobDisk {
       }
       if (it->fence && !it->joined) it->fence->finish(it->flight, it->error);
       results[n++] = {it->id, it->error, it->error ? 0 : it->bytes, it->joined};
+      if (!it->joined && !it->write && rank >= 0) --active_reads;
       it = active.erase(it);
     }
     // A full qpair recovers as its outstanding commands complete. With

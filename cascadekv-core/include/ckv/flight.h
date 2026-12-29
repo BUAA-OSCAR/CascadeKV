@@ -25,7 +25,7 @@ inline uint32_t window_index(uint64_t id) {
   return id & 255;
 }
 
-// Lives in the SPDK memzone. The first submitter owns the physical I/O.
+// The designated reader or a timed-out peer claims each piece in shared memory.
 // Publish only after every stripe has completed. A later lease for the
 // same block must not accidentally consume an earlier completion.
 struct alignas(64) ReadFence {
