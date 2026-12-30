@@ -43,6 +43,8 @@ class ServiceExit(unittest.TestCase):
 
         def validate(paths, *, require_status):
             self.assertTrue(restored)
+            self.assertEqual(launch["accelerator"], "cuda")
+            self.assertEqual(launch["gpu_model"], "test GPU")
             self.assertEqual(paths, [self.out])
             self.assertFalse(require_status)
             self.assertFalse(self.out.with_suffix(".rc").exists())
@@ -59,7 +61,7 @@ class ServiceExit(unittest.TestCase):
         args = SimpleNamespace(
             model="model", model_dir=root, output=self.out.parent, ssd_dir=root,
             ckv_prefix=root, devices=[], pool_dir=None, backend="io_uring",
-            phase="full", capacity_plan={"free_gib": 550}, gpu=0, client_python="python",
+            phase="full", capacity_plan={"free_gib": 550}, gpu=0, rocm=False, client_python="python",
         )
         meta, engine = child(status), child(-15)
         launch = dict(meta=["meta"], cmd=["engine"], url="fake", files={}, env={})
@@ -81,7 +83,7 @@ class ServiceExit(unittest.TestCase):
             patch.object(runner, "setlimit", restore),
             patch.object(runner, "report", validate),
             patch.object(runner.shutil, "disk_usage", return_value=SimpleNamespace(free=1 << 42)),
-            patch.object(runner.sp, "check_output", return_value=""),
+            patch.object(runner, "check_devices", return_value=["test GPU"]),
             patch.object(runner.sp, "Popen", side_effect=client),
         ):
             runner.run_case(args, "ck", self.out, group)

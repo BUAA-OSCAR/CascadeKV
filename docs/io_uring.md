@@ -1,5 +1,8 @@
 # CascadeKV with io_uring
 
+For AMD MI210, use the [HIP installation and device selection guide](hip.md)
+with this backend. The quickstart below uses CUDA.
+
 Store the KV cache in a dedicated directory on a mounted filesystem.
 The quickstart uses a local SSD.
 

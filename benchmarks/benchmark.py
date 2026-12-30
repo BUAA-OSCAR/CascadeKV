@@ -16,6 +16,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from benchmarks.common import ROOT, bandwidth, baselines, calibration_files, read, write
+from benchmarks.common.accelerator import check_devices
 from benchmarks.common.config import (
     EXAMPLES,
     configure,
@@ -66,12 +67,15 @@ def main():
                         help="original ShareGPT JSON file")
     parser.add_argument("--history", type=Path, help="shared ShareGPT reply directory")
     parser.add_argument("--port", type=int, default=18019, help="local vLLM port for ShareGPT")
+    parser.add_argument("--rocm", action="store_true", help="Use ROCm PyTorch and HIP devices")
     args = parser.parse_args()
     if args.model not in EXAMPLES:
         if not args.config:
             parser.error("pass --config with a local model directory")
         args.model = str(Path(args.model).resolve())
     native = args.system == "cascadekv"
+    if args.rocm and not native:
+        parser.error("--rocm requires --system cascadekv")
     if not native and (args.spdk_profile or args.create_pool):
         parser.error("SPDK options apply only to CascadeKV")
     config = args.config or EXAMPLES[args.model] / "benchmark.json"
@@ -92,6 +96,8 @@ def main():
     backend = cfg["io"]["backend"] if native else (
         "disk" if args.system == "lmcache" else "mooncake_store"
     )
+    if args.rocm:
+        parent = parent / "hip"
     parent = parent / f"{args.system}-{backend}-tp{cfg['io']['ranks']}"
     scratch = None if raw else file_scratch(cfg)
     prefix = os.environ.get("CKV_PREFIX")
@@ -99,10 +105,11 @@ def main():
             else Path(shutil.which("ckv-meta") or "ckv-meta"))
     io, engine, resolved = configure(
         cfg, (args.output or parent).resolve(), None if raw else scratch / "<temporary-pool>",
-        Path("/tmp/<socket>/meta.sock"), args.model, args.system, args.workload,
+        Path("/tmp/<socket>/meta.sock"), args.model, args.system, args.workload, rocm=args.rocm,
     )
     run = dict(system=args.system, backend=backend, workload=args.workload,
-               model=args.model, ranks=io["ranks"], gpus=resolved["CUDA_VISIBLE_DEVICES"],
+               model=args.model, ranks=io["ranks"], accelerator="hip" if args.rocm else "cuda",
+               gpus=resolved["ROCR_VISIBLE_DEVICES" if args.rocm else "CUDA_VISIBLE_DEVICES"],
                numa_node=cfg["numa_node"], capacity_gib=io["capacity_gib"])
     if native:
         extra = engine["kv_transfer_config"]["kv_connector_extra_config"]
@@ -139,11 +146,7 @@ def main():
     if not shutil.which("numactl"):
         raise RuntimeError("numactl is required")
     binding = cpu_binding(cfg)
-    busy = subprocess.check_output([
-        "nvidia-smi", "-i", run["gpus"], "--query-compute-apps=pid", "--format=csv,noheader",
-    ])
-    if busy.strip():
-        raise RuntimeError("selected GPU is already in use")
+    run["gpu_models"] = check_devices(resolved, run["gpus"], args.rocm)
     if args.workload == "sharegpt":
         sharegpt.validate(args.sharegpt, args.port)
     if args.output:
@@ -161,7 +164,7 @@ def main():
             tempfile.TemporaryDirectory(dir=scratch, prefix="ckv-benchmark-")))
         tmp = stack.enter_context(tempfile.TemporaryDirectory(dir="/tmp", prefix="ckv-"))
         socket = Path(tmp) / "meta.sock"
-        io, engine, env = configure(cfg, out, pool, socket, args.model, args.system, args.workload)
+        io, engine, env = configure(cfg, out, pool, socket, args.model, args.system, args.workload, rocm=args.rocm)
         env.update(HOME=str(out), TMPDIR=tmp, XDG_CACHE_HOME=str(out / "cache"))
         write(out / "engine.json", engine)
         if native:

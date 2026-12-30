@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from ..common import GIB, write
+from ..common.accelerator import check_devices, select_devices
 from .launch import HERE, MODELS, SYSTEMS, plan
 from .monitor import arguments, cg
 from .phases import capacity_plan, configure, inspect, prepare_pool
@@ -68,7 +69,10 @@ def options():
         action="store_true",
         help="Preview without starting services or writing files",
     )
+    parser.add_argument("--rocm", action="store_true", help="Use HIP vLLM and an AMD GPU")
     a = parser.parse_args()
+    if a.rocm and a.system != "cascadekv":
+        parser.error("--rocm requires --system cascadekv")
     configure(a, parser)
     a.override_cores = a.cores is not None
     a.cores = a.cores or [48, 49]
@@ -146,17 +150,13 @@ def run(a, b, out):
         raise FileNotFoundError(
             f"Missing {tool}. Check --ckv-prefix or reinstall CascadeKV for {a.backend}."
         )
-    if sp.check_output(
-        [
-            "nvidia-smi",
-            "-i",
-            str(a.gpu),
-            "--query-compute-apps=pid",
-            "--format=csv,noheader",
-        ],
-        text=True,
-    ).strip():
-        raise RuntimeError("GPU occupied")
+    env = os.environ.copy()
+    if a.rocm:
+        env["PYTHONPATH"] = str(a.ckv_prefix) + os.pathsep + env.get("PYTHONPATH", "")
+        env["LD_LIBRARY_PATH"] = (
+            str(a.ckv_prefix / "cascadekv") + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+        )
+    a.gpu_model, = check_devices(env, str(a.gpu), a.rocm)
     if a.phase == "query":
         before = prepare_pool(tool, io, a.phase)
     a.output.mkdir(parents=True, exist_ok=True)
@@ -245,6 +245,7 @@ def main():
                     "service": plan(a, out, b, False, 8001),
                     "client": arguments(a.model, "http://127.0.0.1:8001"),
                     "devices": a.devices,
+                    "accelerator": "hip" if a.rocm else "cuda",
                     "gpu": a.gpu,
                     "numa_node": a.numa_node,
                 },
@@ -266,13 +267,12 @@ def main():
     os.environ.update(
         LONGQA_CGROUP=str(group),
         LONGQA_DEVICES=",".join(a.devices),
-        CUDA_DEVICE_ORDER="PCI_BUS_ID",
-        CUDA_VISIBLE_DEVICES=str(a.gpu),
         PYTHONHASHSEED="0",
         OPENAI_API_KEY="local",
         NO_PROXY="127.0.0.1,localhost",
         no_proxy="127.0.0.1,localhost",
     )
+    select_devices(os.environ, str(a.gpu), a.rocm)
     run_case(a, b, out, group)
 
 

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// Exercise real CUDA kernels, metadata, shared staging, O_DIRECT and io_uring.
+// Exercise real device kernels, metadata, shared staging, O_DIRECT and io_uring.
 // Default: sequential ranks on one GPU. CKV_TEST_MULTI_GPU=1 launches a
-// process per rank, round-robin over CUDA_VISIBLE_DEVICES.
+// process per rank, round-robin over visible devices.
 #include "worker.h"
 #include "ckv/profile.h"
-#include <cuda_runtime_api.h>
+#include "api.h"
 #include <cstdio>
 #include <stdexcept>
 #include <unistd.h>
@@ -91,25 +91,25 @@ int main(int argc, char** argv) try {
     }
     // Rank 1 must never supply bytes for an MLA save.
     if (cfg.primary_only() && !read && rank == 1) host[bytes - 1] ^= 1;
-    int device = 0;
+    int ordinal = 0;
     if (parallel) {
       int count = 0;
-      CHECK(cudaGetDeviceCount(&count) == cudaSuccess && count > 0);
-      device = rank % count;
+      CHECK(device::count(&count) == 0 && count > 0);
+      ordinal = rank % count;
     }
-    CHECK(cudaSetDevice(device) == cudaSuccess);
+    CHECK(device::select(ordinal) == 0);
     void* gpu = nullptr;
-    CHECK(cudaMalloc(&gpu, total) == cudaSuccess);
+    CHECK(device::allocate(&gpu, total) == 0);
     std::vector<uint64_t> pools;
     for (int l = 0; l < (mla ? layers : 1); ++l)
       pools.push_back(uintptr_t(gpu) + l * width * 256 * group.size());
     {
-      Worker w({rank, tp, device, 16, layers, width, int(16 * group.size()), 4,
+      Worker w({rank, tp, ordinal, 16, layers, width, int(16 * group.size()), 4,
                 bytes, argv[1], engine, pools, async, argv[2], "portable-test",
                 0, mla});
       if (read) {
-        CHECK(cudaMemset(gpu, 0, total) == cudaSuccess);
-        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(device::to_device(gpu, result.data(), total, nullptr) == 0);
+        CHECK(device::drain(nullptr) == 0);
         if (async) {
           w.submit(group, {{key, group.size()}});
           std::vector<std::string> done;
@@ -125,22 +125,24 @@ int main(int argc, char** argv) try {
         physical += w.read_bytes();
         if (mla && tp == 2)
           std::fprintf(stderr, "MLA rank=%d physical=%lu%c", rank, physical, 10);
-        CHECK(cudaMemcpy(result.data(), gpu, total, cudaMemcpyDeviceToHost) == cudaSuccess);
+        CHECK(device::to_host(result.data(), gpu, total, nullptr) == 0);
+        CHECK(device::drain(nullptr) == 0);
         CHECK(host == result);
       } else {
-        CHECK(cudaMemcpy(gpu, host.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+        CHECK(device::to_device(gpu, host.data(), bytes, nullptr) == 0);
+        CHECK(device::drain(nullptr) == 0);
         w.save({op}, 0);
         w.flush();
         if (!parallel && step + 1 < tp && !cfg.primary_only())
           CHECK(index.acquire({key}).empty());
       }
     }
-    CHECK(cudaFree(gpu) == cudaSuccess);
+    CHECK(device::release(gpu) == 0);
     return physical;
   };
   uint64_t physical = 0;
   if (parallel) {
-    // Fork before the parent touches CUDA. One process and one context per
+    // Fork before the parent initializes the device runtime. One process and one context per
     // rank, sharing only the same metadata service and file-backed staging.
     int fds[2];
     CHECK(pipe(fds) == 0);

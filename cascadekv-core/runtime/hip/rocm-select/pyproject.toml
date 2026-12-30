@@ -1,0 +1,11 @@
+[build-system]
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"
+[project]
+name = "cascadekv-rocm-select"
+version = "0.1.0"
+description = "Select vLLM's ROCm platform on the mixed NVIDIA and AMD hosts"
+[tool.setuptools]
+py-modules = []
+[project.entry-points."vllm.platform_plugins"]
+ckv_rocm = "vllm.platforms:rocm_platform_plugin"

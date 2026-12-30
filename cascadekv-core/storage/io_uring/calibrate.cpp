@@ -2,7 +2,7 @@
 // Offline probe. Only a private scratch file is written, never a device.
 #include "ckv/profile.h"
 #include "../calibration.h"
-#include "../cuda_probe.h"
+#include "probe.h"
 #include <liburing.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -111,7 +111,7 @@ ckv::ChunkSizingInputs probe(Scratch& scratch, size_t block, unsigned qd,
   std::fprintf(stderr, "ckv-calibrate: aggregate O_DIRECT file reads from %zu KiB\n",
                first / 1024);
   Plan plan(first, 1, block, qd, options);
-  ckv::CudaProbe g;
+  ckv::DeviceProbe g;
   g.init(options.gpu, plan.staging(), plan.reference);
   require(uintptr_t(g.host) % 4096 == 0, "unaligned pinned memory");
   auto* buf = static_cast<char*>(g.host);

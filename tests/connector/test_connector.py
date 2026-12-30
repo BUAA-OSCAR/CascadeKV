@@ -105,6 +105,23 @@ class ConnectorTest(unittest.TestCase):
         self.addCleanup(connector.shutdown)
         return connector
 
+    @unittest.skipUnless(native.BACKEND in ("cuda", "hip"), "GPU builds")
+    def test_worker_checks_torch_backend(self):
+        for backend, hip, cuda in (
+            ("hip", "7.2", None),
+            ("cuda", None, "13.0"),
+            ("cpu", None, None),
+        ):
+            with self.subTest(backend=backend), patch(
+                "torch.version", NS(hip=hip, cuda=cuda)
+            ):
+                if backend == native.BACKEND:
+                    self.connector(worker=True)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "CascadeKV was built for"):
+                        self.connector(worker=True)
+                    self.connector(worker=False)
+
     def test_profile_and_connector_defaults(self):
         worker = self.connector(worker=True)
         self.assertEqual(worker._capacity, 2)

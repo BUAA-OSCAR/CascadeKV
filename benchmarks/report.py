@@ -95,7 +95,9 @@ def compare(roots):
         if reference is not None and observed != reference_conditions:
             raise ValueError(f"CPU affinity or initial cache state differs in {root}")
         reference_conditions = observed
-        key = (run["model"], run["workload"], run["gpus"], run["numa_node"],
+        accelerator = run.get("accelerator", "cuda")
+        models = run.get("gpu_models", [])
+        key = (accelerator, models, run["model"], run["workload"], run["gpus"], run["numa_node"],
                cfg["io"]["cores"], cfg["io"]["snapshot_core"], engine, summary["inputs"])
         if reference is not None and key != reference:
             raise ValueError(f"model, placement, engine or input tokens differ in {root}")
@@ -108,6 +110,7 @@ def compare(roots):
                 raise ValueError(f"mismatched bandwidth results in {root}")
             phase = b["phase"]
             records.append(dict(model=run["model"], workload=run["workload"],
+                                accelerator=accelerator, gpu_models="|".join(models),
                                 system=system, backend=run["backend"], phase=phase,
                                 async_restore=async_restore, read_qd=run.get("read_qd"),
                                 capacity_gib=gib, cpu_affinity=run.get("cpu_affinity"),

@@ -28,12 +28,13 @@ or a service restart.
   copy time on ShareGPT and **98.6%** on the offline vLLM benchmark.
 - **Fast Crash Recovery.** In a test with nearly **1 TiB** of cached data,
   the first lookup succeeded **352 ms** after launching the metadata service.
-- **Flexible Deployment.** Supports SPDK, io_uring, NVIDIA GPUs and Ascend NPUs.
+- **Flexible Deployment.** Supports SPDK, io_uring, NVIDIA GPUs, [AMD MI210 with io_uring or SPDK](docs/hip.md) and Ascend NPUs.
 
 ## Quickstart
 
 Run **Qwen2.5-14B** with vLLM 0.18.0. For one Ascend NPU, follow the
-[vLLM-Ascend guide](docs/ascend.md). For one NVIDIA GPU, choose a storage
+[vLLM-Ascend guide](docs/ascend.md). For one AMD MI210, follow the
+[HIP guide](docs/hip.md) for io_uring or SPDK. For one NVIDIA GPU, choose a storage
 backend below to verify cache reuse after a restart.
 
 | Your storage | Start here |
@@ -51,6 +52,8 @@ or [ShareGPT replay](benchmarks/README.md#run-sharegpt) with
 [Qwen2.5-14B](examples/qwen2.5-14b/README.md) or
 [DeepSeek-V2-Lite](examples/deepseek-v2-lite/README.md).
 Compare CascadeKV, LMCache Disk and Mooncake SSD using the same requests.
+For CascadeKV on AMD, use [`--rocm`](benchmarks/README.md#run-on-amd-gpus)
+for either workload or the [Long Doc QA runner](benchmarks/long_doc_qa/README.md#mi210).
 
 To populate a pool once and run queries against it later, see
 [Long Doc QA](benchmarks/long_doc_qa/README.md#fill-once-and-reuse-the-pool).

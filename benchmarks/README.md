@@ -119,6 +119,21 @@ in a separate checkout for the components you use.
   `mooncake_http_metadata_server` and `mooncake_master` on `PATH`.
   Leave local ports 8005, 50051 and 9003 free. The runner manages both services.
 
+## Run on AMD GPUs
+
+Use a [HIP installation](../docs/hip.md) and add `--rocm` to the CascadeKV
+commands for offline vLLM or ShareGPT. Both storage backends are supported.
+Use a separate configuration directory for each accelerator's offline measurements.
+The launcher selects GPU ordinals through `ROCR_VISIBLE_DEVICES` and checks
+the ROCm build in a subprocess. The report compares runs on matching
+accelerators and GPU models. Set `engine.attention_backend` in a custom
+configuration to override the example defaults.
+
+```bash
+bash examples/qwen2.5-14b/run-vllm.sh --rocm --dry-run
+bash examples/deepseek-v2-lite/run-vllm.sh --rocm --workload sharegpt --dry-run
+```
+
 ## Run the offline benchmark
 
 ```bash

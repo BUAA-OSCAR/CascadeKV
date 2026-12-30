@@ -22,7 +22,7 @@ def run(*args, failure=None, timeout=60):
     return p.stdout
 
 
-def worker(build, root, profile, phase):
+def worker(build, root, profile, phase, binary):
     sock = root / "meta.sock"
     with sp.Popen([build / "ckv-meta", profile, sock]) as meta:
         try:
@@ -34,7 +34,7 @@ def worker(build, root, profile, phase):
                 time.sleep(0.05)
             else:
                 raise TimeoutError("ckv-meta not ready")
-            print(run(build / "uring_worker_test", profile, sock, phase).strip())
+            print(run(binary, profile, sock, phase).strip())
         finally:
             if meta.poll() is None:
                 meta.terminate()
@@ -50,7 +50,7 @@ def digest(file):
     return h.digest()
 
 
-def test(root, build, model, mla):
+def test(root, build, model, mla, binary):
     def profile(name, tp, capacity, backend="io_uring"):
         path = root / (name + ".json")
         cores = sorted(os.sched_getaffinity(0))
@@ -82,7 +82,7 @@ def test(root, build, model, mla):
     if mla:
         run(build / "pool_fixture", "write", src)
     else:
-        worker(build, root, src, "write")
+        worker(build, root, src, "write", binary)
     files = [p for p in (root / "original").rglob("*") if p.is_file()]
     before = {p: digest(p) for p in files}
     # Offline opens must also reject a path-based marker at its original path.
@@ -190,7 +190,7 @@ def test(root, build, model, mla):
     if mla:
         run(build / "pool_fixture", "read", dst)
     else:
-        worker(build, root, dst, "recover")
+        worker(build, root, dst, "recover", binary)
     with (root / "restored/data/blob_000000.dat").open("r+b") as f:
         old = f.read(1)
         f.seek(0)
@@ -203,6 +203,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("uring", type=Path)
     parser.add_argument("spdk", type=Path)
+    parser.add_argument("--worker", type=Path, help="Worker executable (default: host mock)")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="ckv-transfer-") as tmp:
         root = Path(tmp).resolve()
@@ -226,7 +227,7 @@ def main():
             sub.mkdir()
             model = sub / "config.json"
             model.write_text(json.dumps(dims))
-            test(sub, build, model, name == "mla")
+            test(sub, build, model, name == "mla", args.worker or build / "uring_worker_test")
 
 
 if __name__ == "__main__":

@@ -16,8 +16,31 @@ RUN = ROOT / "benchmarks" / "long_doc_qa" / "run.py"
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux cgroup runner")
 class LongDocQA(unittest.TestCase):
+    def test_rocm_rejects_other_systems(self):
+        run = subprocess.run(
+            [sys.executable, "-B", RUN, "--dry-run", "--rocm", "--model", "qwen",
+             "--system", "fast_file"], capture_output=True, text=True,
+        )
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("--rocm requires --system cascadekv", run.stderr)
+
+    def test_rocm(self):
+        for model, backend in (("deepseek", "TRITON_MLA"), ("qwen", "TRITON_ATTN")):
+            preview = json.loads(subprocess.check_output([
+                sys.executable, "-B", RUN, "--dry-run", "--model", model,
+                "--system", "cascadekv", "--rocm",
+            ]))
+            self.assertEqual(preview["accelerator"], "hip")
+            service = preview["service"]
+            io = service["files"]["io.json"]
+            self.assertNotIn("auto_calibrate", io)
+            self.assertNotIn("mla_batch_dma", io)
+            self.assertNotIn("hip_mla_scatter_streams", io)
+            self.assertIn(backend, service["cmd"])
+            self.assertIn("--enable-prefix-caching", service["cmd"])
+
     def test_mla_restore_log(self):
-        for mode, streams, depth in (("scatter", 2, 4), ("batch_dma", 1, 8)):
+        for mode, streams, depth in (("scatter", 2, 4), ("scatter", 1, 8), ("batch_dma", 1, 8)):
             log = (f"CascadeKV rank 0 MLA restore={mode} priority=-5 "
                    f"scratch_bytes=0 streams={streams} depth={depth}")
             self.assertEqual(mla_restore(log), f"{mode}, streams={streams}, depth={depth}")

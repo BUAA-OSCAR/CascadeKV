@@ -27,6 +27,18 @@ qa=benchmarks/long_doc_qa
 python3 "$qa/run.py" --model deepseek --system cascadekv --dry-run
 ```
 
+## MI210
+
+Select the [HIP build](../../docs/hip.md) with `--ckv-prefix` and add
+`--rocm --system cascadekv` to the run command. The baseline and the
+measured server both use TRITON_ATTN for Qwen and TRITON_MLA for DeepSeek.
+The same options apply to full, fill and query phases on io_uring and SPDK.
+The launcher records the accelerator and GPU model in `launch.json`.
+
+```bash
+python3 benchmarks/long_doc_qa/run.py --model deepseek --system cascadekv --rocm --dry-run
+```
+
 ## Fill once and reuse the pool
 
 For CascadeKV, choose a phase with `--phase`. LMCache and FastFile keep the
@@ -142,7 +154,7 @@ experiment used OpenAI Python 2.8.0 and pandas 3.1.2.
 
 | `--system` | Server environment | Storage and host pool |
 | --- | --- | --- |
-| `cascadekv` | vLLM 0.18.0 and a matching CascadeKV build under `CKV_PREFIX` | Asynchronous restore. The default file profile uses 512 GiB, QD 32 and 20 GiB staging. SPDK uses a named pool and QD 4. DeepSeek defaults to high-priority CUDA scatter. The report records the restore mode used by the worker. |
+| `cascadekv` | vLLM 0.18.0 and a matching CascadeKV build under `CKV_PREFIX` | Asynchronous restore. The default file profile uses 512 GiB, QD 32 and 20 GiB staging. SPDK uses a named pool and QD 4. DeepSeek defaults to high-priority scatter. The report records the restore mode used by the worker. |
 | `lmcache` | vLLM 0.18.0 with LMCache 0.4.3 | LocalDisk, direct I/O requested, 48 GiB CPU pool |
 | `fast_file` | SGLang with HiCache FastFile (tested with 1.0.1) | 32 read workers, write_through, wait_complete, 39 GiB host pool. The wrapper preserves the fractional decimal GB setting and allows for the allocator's 10 GiB reserve. |
 

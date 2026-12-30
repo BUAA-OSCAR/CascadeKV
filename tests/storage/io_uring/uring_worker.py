@@ -55,7 +55,7 @@ def run(meta, worker, mode="fallback"):
             # Startup never needs a visible GPU, even on a brand new pool.
             saved = calibration.read_bytes() if calibration.exists() else None
             before = config.read_bytes()
-            proc = subprocess.Popen([meta, config, sock], env=dict(os.environ, CUDA_VISIBLE_DEVICES=""))
+            proc = subprocess.Popen([meta, config, sock], env=dict(os.environ, CUDA_VISIBLE_DEVICES="", ROCR_VISIBLE_DEVICES=""))
             try:
                 for _ in range(500):
                     if sock.exists() or proc.poll() is not None:
@@ -67,7 +67,10 @@ def run(meta, worker, mode="fallback"):
                 assert not list((root / "files").glob("calibration*.json"))
                 assert (calibration.read_bytes() if calibration.exists() else None) == saved
                 if phase != "init":
-                    subprocess.run([worker, config, sock, phase], check=True, timeout=22)
+                    cmd = [worker, config, sock, phase]
+                    if mode == "offline":
+                        cmd.append("--fork")
+                    subprocess.run(cmd, check=True, timeout=22)
                 if phase == "recover":
                     # Simulate losing only the scratch metadata owner. There
                     # are no live workers, and the next phase uses a new socket.

@@ -11,6 +11,10 @@ Start with the [io_uring quickstart](io_uring.md#quickstart) or the
 
 ## Choose the GPU architecture
 
+For AMD, follow the [HIP guide](hip.md) and set `CASCADEKV_HIP=ON`
+with `CMAKE_HIP_ARCHITECTURES=gfx90a` for MI210. The commands below
+select NVIDIA architectures.
+
 Run this on the machine that will serve requests.
 
 ```bash
@@ -131,6 +135,9 @@ a shorter prefix and compute the rest.
 ### Control MLA transfers
 
 Both storage backends use the same CUDA settings for MLA.
+For HIP, see [MLA restore modes](hip.md#mla-restore-on-hip). MI210 defaults
+to single-stream scatter. The HIP-only `hip_mla_scatter_streams` setting
+selects one or two scatter streams.
 Keep the defaults unless you are comparing transfer methods.
 
 | Setting | Default | Effect |
@@ -305,13 +312,16 @@ for the supported layouts.
 
 ## Offline calibration
 
+On ROCm use `ROCR_VISIBLE_DEVICES` in place of `CUDA_VISIBLE_DEVICES`
+in these examples. Keep CUDA and HIP profiles in separate directories.
+
 SPDK and io_uring look for one optional `calibration.json` in the directory
 of the I/O profile, regardless of the profile's name. Without it, transfers
 use **1 MiB or one KV block, whichever is smaller**. Neither backend runs a
 performance probe, writes measurements or compares hardware, paths, TP or
 queue depth against past runs at startup. The metadata service needs no GPU for sizing.
 
-To tune transfer sizes, stop the workers and `ckv-meta`. Run the CUDA
+To tune transfer sizes, stop the workers and `ckv-meta`. Run the CUDA or HIP
 calibrator for your backend once with an idle GPU and SSD. Use the same
 `conf` as in the quickstart. Replace the measurements only on success.
 

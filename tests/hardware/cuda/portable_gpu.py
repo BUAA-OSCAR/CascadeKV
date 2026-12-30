@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Run on one idle CUDA GPU with TMPDIR on a private O_DIRECT filesystem."""
+"""Run on one idle CUDA or HIP GPU with TMPDIR on a private O_DIRECT filesystem."""
 import json
 import os
 from pathlib import Path

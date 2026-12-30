@@ -71,6 +71,7 @@ def serve(a, out, b, baseline, limit):
         sk.bind(("127.0.0.1", 0))
         port = sk.getsockname()[1]
     launch = plan(a, out, b, baseline, port)
+    launch.update(accelerator="hip" if a.rocm else "cuda", gpu_model=a.gpu_model)
     url = launch["url"]
     out.mkdir()
     write(out / "launch.json", launch)

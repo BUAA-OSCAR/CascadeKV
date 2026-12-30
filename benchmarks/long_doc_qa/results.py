@@ -220,6 +220,9 @@ def verify(d, require_status):
         )
     ] == [4, "random", 2, 0, 32768, 16]
     pool = read(d / "pool.json") if (d / "pool.json").exists() else {}
+    if (d / "launch.json").exists():
+        launch = read(d / "launch.json")
+        pool.update({k: launch[k] for k in ("accelerator", "gpu_model") if k in launch})
     if b == "ck":
         io = read(d / "io.json")
         pool["storage_backend"] = io["backend"]

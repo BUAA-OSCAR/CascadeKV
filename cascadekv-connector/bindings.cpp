@@ -46,6 +46,8 @@ PYBIND11_MODULE(_cascadekv, m) {
     return py::make_tuple(cfg.ranks, cfg.block_bytes, cfg.capacity,
                           cfg.staging.writes, cfg.shards());
   });
+  // PyTorch uses the same device type for CUDA and HIP tensors.
+  m.attr("BACKEND") = CKV_BACKEND;
 #ifdef CKV_ASCEND
   m.attr("DEVICE") = "npu";
 #else

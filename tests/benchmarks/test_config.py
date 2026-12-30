@@ -21,6 +21,37 @@ def templates(name):
 
 
 class Capacity(unittest.TestCase):
+    def test_rocm_attention_override(self):
+        cfg = read(ROOT / "examples/deepseek-v2-lite/benchmark.json")
+        cfg["engine"]["attention_backend"] = "CUSTOM"
+        _, engine, _ = configure(cfg, ROOT, ROOT, ROOT / "sock", "deepseek", rocm=True)
+        self.assertEqual(engine["attention_backend"], "CUSTOM")
+
+    def test_rocm_workloads(self):
+        from benchmarks.sharegpt.runner import server
+        root = ROOT
+        for example, attention in (("deepseek-v2-lite", "TRITON_MLA"),
+                                   ("qwen2.5-14b", "TRITON_ATTN")):
+            for workload in ("vllm_benchmark", "sharegpt"):
+                for backend in ("io_uring", "spdk"):
+                    cmd = ["bash", root / "examples" / example / "run-vllm.sh",
+                           "--dry-run", "--rocm", "--workload", workload]
+                    if backend == "spdk":
+                        cmd.extend(["--spdk-profile", root / "benchmarks/spdk.json"])
+                    run = json.loads(subprocess.check_output(cmd))
+                    self.assertEqual(run["accelerator"], "hip")
+                    self.assertEqual(run["backend"], backend)
+                    self.assertEqual(run["engine"]["attention_backend"], attention)
+                    flags = server(run["engine"], 18019)
+                    self.assertEqual(flags[flags.index("--attention-backend") + 1], attention)
+        cfg = json.loads((root / "examples/deepseek-v2-lite/benchmark-tp2.json").read_text())
+        cfg["gpus"] = [3, 1]
+        with patch.dict(os.environ, CUDA_VISIBLE_DEVICES="7", HIP_VISIBLE_DEVICES="4"):
+            _, _, env = configure(cfg, Path("/tmp"), "pool", "sock", "deepseek", rocm=True)
+        self.assertEqual(env["ROCR_VISIBLE_DEVICES"], "3,1")
+        self.assertNotIn("CUDA_VISIBLE_DEVICES", env)
+        self.assertNotIn("HIP_VISIBLE_DEVICES", env)
+
     def test_templates(self):
         root = ROOT / "examples"
         for name, model in (
@@ -102,7 +133,7 @@ class Capacity(unittest.TestCase):
 
     def test_identical_workload(self):
         root = ROOT
-        spdk = read(root / "examples/spdk.json")
+        spdk = read(root / "benchmarks/spdk.json")
         for name, model in (("qwen2.5-14b", "qwen2.5"), ("deepseek-v2-lite", "deepseek")):
             for filename in templates(name):
                 cfg = read(root / "examples" / name / filename)
@@ -136,7 +167,7 @@ class Capacity(unittest.TestCase):
     def test_named_pools(self):
         root = ROOT
         cfg = read(root / "examples/qwen2.5-14b/benchmark.json")
-        spdk = read(root / "examples/spdk.json")
+        spdk = read(root / "benchmarks/spdk.json")
         custom = dict(spdk, pool_name="existing", store_gib=2048)
         io = select_storage(cfg, custom)["io"]
         self.assertEqual((io["pool_name"], io["store_gib"], io["read_qd"]), ("existing", 2048, 4))

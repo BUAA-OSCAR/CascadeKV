@@ -12,7 +12,7 @@ drivers can find their helpers. Python suites use unittest discovery.
 | [connector](connector/) | vLLM connector and profile integration |
 | [benchmarks](benchmarks/) | Configuration, bandwidth, [vLLM Benchmark](benchmarks/test_vllm_benchmark.py), [ShareGPT](benchmarks/test_sharegpt.py), reports and Long Doc QA |
 | [docs](docs/) | Local links, script paths and example syntax |
-| [hardware](hardware/) | Manual CUDA, Ascend and raw NVMe checks |
+| [hardware](hardware/) | Manual CUDA, HIP, Ascend and raw NVMe checks |
 
 ## Native tests
 
@@ -70,7 +70,7 @@ These tests use temporary files or memory and require no raw devices.
 Both backends test [offline calibration](../docs/configuration.md#offline-calibration),
 the 1 MiB fallback, invalid files and reuse after configuration changes.
 The [io_uring GPU test](../docs/io_uring.md#verify) in `offline` mode runs
-the real calibrator, then starts the service with CUDA devices hidden.
+the real calibrator, then starts the service with GPU devices hidden.
 
 ## Python tests
 
@@ -101,7 +101,15 @@ CKV_TEST_META="$s/ckv-meta-test" PYTHONPATH="$s/install${PYTHONPATH:+:$PYTHONPAT
 
 ## Hardware checks
 
-CTest runs host checks. For real transfers, follow the [io_uring GPU check](../docs/io_uring.md#verify),
+By default CTest runs host checks. The worker mocks use CUDA symbols
+and are only built with CUDA. For [HIP](../docs/hip.md), select an idle GPU
+and add `-DCKV_TEST_REAL_GPU=ON` when configuring the build to run DMA,
+portable transfer and offline calibration checks. With a matching SPDK
+test build, the HIP pool round trip uses the real io_uring worker.
+Manual HIP tests live in [hardware/hip](hardware/hip/).
+The [SPDK malloc test](storage/spdk/spdk_malloc.py) takes a separate
+`CASCADEKV_TEST_STORAGE=MALLOC` build directory and uses no physical NVMe.
+For real transfers, follow the [io_uring GPU check](../docs/io_uring.md#verify),
 [SPDK GPU check](../docs/spdk.md#verify) or [Ascend guide](../docs/ascend.md).
 The io_uring worker driver uses `uring_worker_test` for the mock and
 `uring_gpu_test` for a physical GPU.

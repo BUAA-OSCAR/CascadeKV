@@ -123,6 +123,18 @@ class PoolSelection(unittest.TestCase):
                 self.assertNotIn("capacity_gib", io)
                 self.assertNotIn("--create-blobstore", raw["service"]["meta"])
                 files = self.preview("--phase", phase, "--pool-dir", root / "pool")
+                for options, expected in (
+                    (("--io-config", config), raw),
+                    (("--pool-dir", root / "pool"), files),
+                ):
+                    with self.subTest(phase=phase, backend=expected["backend"]):
+                        hip = self.preview("--rocm", "--phase", phase, *options)
+                        self.assertEqual(hip["accelerator"], "hip")
+                        self.assertEqual(hip["phase"], phase)
+                        self.assertEqual(hip["devices"], expected["devices"])
+                        self.assertEqual(hip["service"]["files"], expected["service"]["files"])
+                        for key in ("baseline", "service"):
+                            self.assertIn("TRITON_ATTN", hip[key]["cmd"])
                 self.assertEqual(
                     files["service"]["files"]["io.json"]["storage_path"],
                     str(root / "pool"),

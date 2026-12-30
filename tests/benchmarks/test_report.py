@@ -31,6 +31,13 @@ class Report(unittest.TestCase):
                 write(p / "bandwidth.json", [dict(case=p.name, backend=p.name, phase="all",
                              read_bytes=123, ssd_gib_s=2, e2e_gib_s=1)])
             self.assertIsNone(compare(paths)[0]["total_time_s"])
+            manifest = paths[0] / "run.json"
+            original = read(manifest)
+            for accelerator, model in (("hip", "MI210"), ("cuda", "A100")):
+                write(manifest, dict(original, accelerator=accelerator, gpu_models=[model]))
+                with self.assertRaisesRegex(ValueError, "placement"):
+                    compare(paths)
+            write(manifest, original)
             write(paths[0] / "timing.json", {"all": [1, 4_000_000_001]})
             timed, legacy = compare(paths)
             self.assertEqual(timed["total_time_s"], 4)

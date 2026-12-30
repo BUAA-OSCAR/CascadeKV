@@ -9,6 +9,9 @@ using Stream = cudaStream_t;
 using Event = cudaEvent_t;
 constexpr int pending = cudaErrorNotReady;
 constexpr bool can_wait_unrecorded = true;
+inline int count(int* n) {
+  return cudaGetDeviceCount(n);
+}
 inline int select(int id) {
   return cudaSetDevice(id);
 }
@@ -58,6 +61,21 @@ inline int allocate(void** p, size_t bytes) {
 }
 inline int release(void* p) {
   return cudaFree(p);
+}
+inline const char* error_string(int rc) {
+  return cudaGetErrorString(static_cast<cudaError_t>(rc));
+}
+inline int allocate_host(void** p, size_t size) {
+  return cudaMallocHost(p, size);
+}
+inline int release_host(void* p) {
+  return cudaFreeHost(p);
+}
+inline int to_device(void* dst, const void* src, size_t n, Stream s) {
+  return cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, s);
+}
+inline int reset() {
+  return cudaDeviceReset();
 }
 inline int to_host(void* dst, const void* src, size_t n, Stream s) {
   return cudaMemcpyAsync(dst, src, n, cudaMemcpyDeviceToHost, s);

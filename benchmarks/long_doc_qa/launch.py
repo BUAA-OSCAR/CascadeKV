@@ -103,6 +103,8 @@ def plan(a, out, b, baseline, port):
             "--enable-prompt-tokens-details",
             "--disable-uvicorn-access-log",
         ] + common
+        if a.rocm:
+            cmd += ["--attention-backend", "TRITON_MLA" if m == "deepseek" else "TRITON_ATTN"]
         if not baseline:
             if b == "ck":
                 example = EXAMPLES / MODELS[m]

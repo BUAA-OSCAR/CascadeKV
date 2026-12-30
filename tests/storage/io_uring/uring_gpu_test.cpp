@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // One process runs the scheduler and TP=1 worker. Use a separate ckv-meta.
 #include "worker.h"
-#include <cuda_runtime_api.h>
+#include "api.h"
+#include "ckv/profile.h"
+#include <sys/wait.h>
 #include <cstdio>
 #include <chrono>
 #include <thread>
@@ -19,7 +21,22 @@ using namespace cascadekv;
     if (!(x)) throw std::runtime_error(#x); \
   } while (0)
 int main(int argc, char** argv) try {
-  REQUIRE(argc == 4);
+  REQUIRE(argc == 4 || (argc == 5 && std::string(argv[4]) == "--fork"));
+  if (argc == 5) {
+    // Loading offline measurements in the scheduler must not initialize a
+    // device runtime. The child must be able to allocate without exec().
+    auto profile = ckv::Profile::load(argv[1]);
+    REQUIRE(profile.sizing.ssd_count);
+    auto child = fork();
+    REQUIRE(child >= 0);
+    if (child) {
+      int status = 0;
+      REQUIRE(waitpid(child, &status, 0) == child);
+      REQUIRE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+      std::printf("PASS offline profile before fork phase=%s\n", argv[3]);
+      return 0;
+    }
+  }
   const std::string phase = argv[3];
   const bool recover = phase == "recover" || phase == "verify";
   const bool replaced = phase == "evict" || phase == "verify";
@@ -34,7 +51,8 @@ int main(int argc, char** argv) try {
   void* gpu = output.data();
 #else
   void* gpu = nullptr;
-  REQUIRE(cudaMalloc(&gpu, size) == cudaSuccess);
+  REQUIRE(device::select(0) == 0);
+  REQUIRE(device::allocate(&gpu, size) == 0);
 #endif
   {
     ckv::Metadata client(argv[2], argv[1], engine, "uring-test", -1, 1, 4);
@@ -75,7 +93,8 @@ int main(int argc, char** argv) try {
 #ifdef CKV_MOCK_GPU
         std::memset(gpu, 0, size);
 #else
-        REQUIRE(cudaMemset(gpu, 0, size) == cudaSuccess);
+        REQUIRE(device::to_device(gpu, output.data(), size, nullptr) == 0);
+        REQUIRE(device::drain(nullptr) == 0);
 #endif
         w.save(fill, 0);
         w.flush();
@@ -99,8 +118,8 @@ int main(int argc, char** argv) try {
 #ifdef CKV_MOCK_GPU
       std::memcpy(gpu, input.data(), size);
 #else
-      REQUIRE(cudaMemcpy(gpu, input.data(), size, cudaMemcpyHostToDevice) ==
-              cudaSuccess);
+      REQUIRE(device::to_device(gpu, input.data(), size, nullptr) == 0);
+      REQUIRE(device::drain(nullptr) == 0);
 #endif
       w.save(writes, 0);
       w.flush();
@@ -108,8 +127,8 @@ int main(int argc, char** argv) try {
 #ifdef CKV_MOCK_GPU
     std::memset(gpu, 0, size);
 #else
-    REQUIRE(cudaMemset(gpu, 0, size) == cudaSuccess);
-    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+    REQUIRE(device::to_device(gpu, output.data(), size, nullptr) == 0);
+    REQUIRE(device::drain(nullptr) == 0);
 #endif
     if (replaced) REQUIRE(client.acquire({"block-a"}).empty());
     auto reads = plan(client.acquire(keys));
@@ -120,15 +139,15 @@ int main(int argc, char** argv) try {
     auto submitted = w.read_bytes() - before;
     REQUIRE(submitted == (recover ? size : size / 2));
 #ifndef CKV_MOCK_GPU
-    REQUIRE(cudaMemcpy(output.data(), gpu, size, cudaMemcpyDeviceToHost) ==
-            cudaSuccess);
+    REQUIRE(device::to_host(output.data(), gpu, size, nullptr) == 0);
+    REQUIRE(device::drain(nullptr) == 0);
 #endif
     REQUIRE(input == output);
     std::printf("PASS phase=%s SSD bytes=%lu verified=%zu\n", argv[3],
                 submitted, size);
   }
 #ifndef CKV_MOCK_GPU
-  REQUIRE(cudaFree(gpu) == cudaSuccess);
+  REQUIRE(device::release(gpu) == 0);
 #endif
 } catch (const std::exception& e) {
   std::fprintf(stderr, "worker integration: %s\n", e.what());

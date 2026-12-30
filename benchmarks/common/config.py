@@ -7,7 +7,8 @@ from pathlib import Path
 
 from examples.profiles import SPDK_READ_QD, validate_tp
 
-from . import GIB, ROOT
+from . import GIB, ROOT, read
+from .accelerator import select_devices
 
 EXAMPLES = {
     "qwen2.5": ROOT / "examples/qwen2.5-14b",
@@ -90,7 +91,7 @@ def file_scratch(cfg, io=None):
     return scratch
 
 
-def configure(cfg, out, pool, socket, model="qwen2.5", system="cascadekv", workload="vllm_benchmark"):
+def configure(cfg, out, pool, socket, model="qwen2.5", system="cascadekv", workload="vllm_benchmark", *, rocm=False):
     io = cfg["io"].copy()
     if io["backend"] == "io_uring":
         io["storage_path"] = str(pool)
@@ -114,13 +115,8 @@ def configure(cfg, out, pool, socket, model="qwen2.5", system="cascadekv", workl
     weights = Path(io["model_config"]).parent if model in EXAMPLES else Path(model)
     if model in EXAMPLES and Path(io["model_config"]).name != "config.json":
         raise ValueError("io.model_config must point to the model config.json")
-    env = dict(
-        os.environ,
-        AE_BANDWIDTH_DIR=str(out),
-        CUDA_DEVICE_ORDER="PCI_BUS_ID",
-        CUDA_VISIBLE_DEVICES=",".join(devices),
-        VLLM_ALLOW_LONG_MAX_MODEL_LEN="1",
-    )
+    env = dict(os.environ, AE_BANDWIDTH_DIR=str(out))
+    select_devices(env, ",".join(devices), rocm)
     for key in ("CASCADEKV_IO_TRACE", "LMCACHE_CONFIG_FILE", "LMCACHE_MAX_LOCAL_DISK_SIZE",
                 "MOONCAKE_CONFIG_PATH", "MOONCAKE_URING_READ_METRICS",
                 "MOONCAKE_OFFLOAD_LOCAL_STAGING", "MOONCAKE_OFFLOAD_LOCAL_HOST_COPY"):
@@ -158,6 +154,13 @@ def configure(cfg, out, pool, socket, model="qwen2.5", system="cascadekv", workl
         kv_transfer_config=connector,
     )
     engine.update(cfg["engine"])
+    if rocm and not engine.get("attention_backend") and not (engine.get("attention_config") or {}).get("backend"):
+        if model in EXAMPLES:
+            engine["attention_backend"] = "TRITON_MLA" if model == "deepseek" else "TRITON_ATTN"
+        elif (weights / "config.json").is_file():
+            engine["attention_backend"] = (
+                "TRITON_MLA" if read(weights / "config.json").get("kv_lora_rank") else "TRITON_ATTN"
+            )
     engine["model"] = str(weights.resolve())
     if engine["async_scheduling"] is not False or engine["enable_prefix_caching"] is not True:
         raise ValueError("use synchronous scheduling and enable prefix caching for comparisons")

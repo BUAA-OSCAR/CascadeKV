@@ -3,7 +3,7 @@
 #include "blob.h"
 #include "snapshot_format.h"
 #include "../calibration.h"
-#include "../cuda_probe.h"
+#include "probe.h"
 #include <array>
 
 namespace ckv {
@@ -21,11 +21,11 @@ static void calibrate(Profile& p, ckv_io_t* io, BlobPool& blobs,
   for (auto id : ids) blocks.push_back(checked_extent(p.extent_count(), id));
   std::pair<double, double> h2d;
   {
-    CudaProbe gpu;
-    gpu.init(plan.opt.gpu, CudaProbe::bytes, plan.reference);
-    h2d = gpu.measure(plan.reference);
+    DeviceProbe probe;
+    probe.init(plan.opt.gpu, DeviceProbe::bytes, plan.reference);
+    h2d = probe.measure(plan.reference);
   }
-  CudaProbe::check(cudaDeviceReset());
+  DeviceProbe::check(cascadekv::device::reset());
 
   void* host;
   uint64_t region;

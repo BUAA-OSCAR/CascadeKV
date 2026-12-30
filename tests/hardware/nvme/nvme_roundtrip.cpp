@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Opt-in test. Writes real data to the scratch SSDs named in the profile.
-// Fork before CUDA or EAL startup. Each worker owns its own GPU page pool.
+// Fork before accelerator or EAL startup. Each worker owns its own GPU page pool.
 #include "worker.h"
 #include "ckv/profile.h"
-#include <cuda_runtime_api.h>
+#include "api.h"
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -27,8 +27,8 @@ using Clock = std::chrono::steady_clock;
 void ok(bool condition, const char* what) {
   if (!condition) throw std::runtime_error(what);
 }
-void gpu(cudaError_t rc) {
-  if (rc != cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
+void gpu(int rc) {
+  if (rc) throw std::runtime_error(device::error_string(rc));
 }
 struct Message {
   char kind;
@@ -48,23 +48,23 @@ void worker(int fd, int rank, const std::string& name, const std::string& cfg,
   const bool mla = spec.single_mla();
   const int layers = spec.layers;
   const int width = spec.row_bytes();
-  ok(spec.ranks == 2 && spec.capacity >= uint32_t(blocks),
-     "use a TP2 profile with room for the test blocks");
+  ok((spec.ranks == 1 || spec.ranks == 2) && spec.capacity >= uint32_t(blocks),
+     "use a TP1 or TP2 profile with room for the test blocks");
   size_t size = spec.block_bytes * blocks;
-  gpu(cudaSetDevice(rank));
+  gpu(device::select(rank));
   void* pool;
-  gpu(cudaMalloc(&pool, size));
+  gpu(device::allocate(&pool, size));
   std::vector<uint64_t> ptrs;
   for (int i = 0; i < (mla ? layers : 1); ++i)
     ptrs.push_back(uintptr_t(pool) + i * (size / layers));
-  std::vector<uint64_t> expected(size / 8);
+  std::vector<uint64_t> expected(size / 8), result(size / 8);
   uint64_t state = 1 + (spec.primary_only() ? 0 : rank);
   for (auto& x : expected) {
     state = state * 6364136223846793005ull + 1;
     x = state;
   }
   {
-    Worker w({rank, 2, rank, 16, layers, width, pages, int(spec.capacity),
+    Worker w({rank, int(spec.ranks), rank, 16, layers, width, pages, int(spec.capacity),
               std::max<uint64_t>(256ull << 20, size), cfg, name, ptrs,
               async_restore, socket, "roundtrip", 0, mla});
     send_msg(fd, {'I', {}});
@@ -74,14 +74,16 @@ void worker(int fd, int rank, const std::string& name, const std::string& cfg,
       if (m.kind == 'X') break;
       std::vector<Op> ops(m.ops, m.ops + blocks);
       if (m.kind == 'W') {
-        gpu(cudaMemcpy(pool, expected.data(), size, cudaMemcpyHostToDevice));
+        gpu(device::to_device(pool, expected.data(), size, nullptr));
+        gpu(device::drain(nullptr));
         w.save(ops, 0);
         if (!staged) w.flush();
       } else if (m.kind == 'F') {
         w.flush();
       } else if (m.kind == 'Z') {
-        gpu(cudaMemset(pool, 0, size));
-        gpu(cudaDeviceSynchronize());
+        std::fill(result.begin(), result.end(), 0);
+        gpu(device::to_device(pool, result.data(), size, nullptr));
+        gpu(device::drain(nullptr));
       } else if (m.kind == 'R') {
         const auto before = w.read_bytes();
         if (async_restore) {
@@ -91,8 +93,8 @@ void worker(int fd, int rank, const std::string& name, const std::string& cfg,
           w.restore(ops);
         m.submitted = w.read_bytes() - before;
       } else if (m.kind == 'V') {
-        std::vector<uint64_t> result(expected.size());
-        gpu(cudaMemcpy(result.data(), pool, size, cudaMemcpyDeviceToHost));
+        gpu(device::to_host(result.data(), pool, size, nullptr));
+        gpu(device::drain(nullptr));
         if (mla && ops.front().skip) {
           // The destination was cleared. A partially cached prefix must
           // stay untouched on all layers, even at a split vector.
@@ -114,7 +116,7 @@ void worker(int fd, int rank, const std::string& name, const std::string& cfg,
       send_msg(fd, m);
     }
   }
-  gpu(cudaFree(pool));
+  gpu(device::release(pool));
 }
 struct Rank {
   int fd = -1;
@@ -156,11 +158,12 @@ struct Rank {
 };
 struct Engine {
   ckv::Metadata index;
-  Rank ranks[2];
-  Engine(std::string id, const char* cfg, const std::string& socket)
-      : index(socket, cfg, id, "roundtrip", -1, 2,
-              ckv::Profile::load(cfg).capacity) {
-    for (int i = 0; i < 2; ++i) ranks[i].start(i, id, cfg, socket);
+  std::vector<Rank> ranks;
+  Engine(std::string id, const char* cfg, const std::string& socket,
+         const ckv::Profile& spec)
+      : index(socket, cfg, id, "roundtrip", -1, spec.ranks, spec.capacity),
+        ranks(spec.ranks) {
+    for (unsigned i = 0; i < ranks.size(); ++i) ranks[i].start(i, id, cfg, socket);
   }
   uint64_t run(char kind, const std::vector<Op>& plan = {}) {
     Message m{kind, {}};
@@ -176,7 +179,10 @@ struct Engine {
     }
     return total;
   }
-  void stop() { ok(ranks[1].stop() && ranks[0].stop(), "worker shutdown"); }
+  void stop() {
+    for (auto i = ranks.rbegin(); i != ranks.rend(); ++i)
+      ok(i->stop(), "worker shutdown");
+  }
 };
 }  // namespace
 int main(int argc, char** argv) try {
@@ -206,9 +212,13 @@ int main(int argc, char** argv) try {
   std::string socket = argv[2];
   auto spec = ckv::Profile::load(argv[1]);
   std::string id = "/tmp/ckv-roundtrip-" + std::to_string(getpid());
-  Engine writer(id + "-a", argv[1], socket);
+  Engine writer(id + "-a", argv[1], socket, spec);
   std::unique_ptr<Engine> reader;
-  if (argc == 4) reader = std::make_unique<Engine>(id + "-b", argv[3], socket);
+  if (argc == 4) {
+    auto other = ckv::Profile::load(argv[3]);
+    ok(other.ranks == spec.ranks, "roundtrip requires matching TP sizes");
+    reader = std::make_unique<Engine>(id + "-b", argv[3], socket, other);
+  }
   Engine& target = reader ? *reader : writer;
   std::vector<uint32_t> table(pages);
   for (int i = 0; i < pages; ++i) table[i] = (i * 17 + 1) % pages;
@@ -258,8 +268,8 @@ int main(int argc, char** argv) try {
     writer.run('V');
     reader->stop();
     writer.stop();
-    printf("PASS STAGING consumers=4 read_bytes=0 logical_bytes=%lu\n",
-           4 * bytes);
+    printf("PASS STAGING consumers=%u read_bytes=0 logical_bytes=%lu\n",
+           2 * spec.ranks, 2 * spec.ranks * bytes);
     return 0;
   }
   std::vector<double> samples, independent;
@@ -275,7 +285,7 @@ int main(int argc, char** argv) try {
     auto elapsed = std::chrono::duration<double>(Clock::now() - start).count();
     if (baseline) target.index.cancel(tickets);
     target.run('F');  // Keep one trial's completions out of the next one.
-    ok(actual == bytes * ((spec.primary_only() && !baseline) ? 1 : 2),
+    ok(actual == bytes * ((spec.primary_only() && !baseline) ? 1 : spec.ranks),
        "unexpected SSD read volume");
     if (i)
       (baseline ? independent : samples).push_back(elapsed);
@@ -334,7 +344,7 @@ int main(int argc, char** argv) try {
       "mean_ms=%.3f logical_gib_s=%.3f\n",
       reader ? "multi-engine" : "single-engine", async_restore,
       spec.primary_only(), blocks, spec.block_bytes * blocks, samples.size(),
-      1000 * sec, 2. * blocks * spec.block_bytes / sec / (1ull << 30));
+      1000 * sec, double(spec.ranks) * blocks * spec.block_bytes / sec / (1ull << 30));
 } catch (const std::exception& e) {
   fprintf(stderr, "roundtrip: %s\n", e.what());
   return 1;

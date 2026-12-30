@@ -1,5 +1,8 @@
 # CascadeKV with SPDK
 
+For AMD MI210, use the [HIP installation and device selection guide](hip.md)
+with this backend. The quickstart below uses CUDA.
+
 Use this backend when you can give CascadeKV exclusive access to an
 NVMe SSD. If your SSD holds a mounted filesystem, use the
 [io_uring quickstart](io_uring.md#quickstart) to keep it mounted.

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from os import getenv, getuid
 
+import torch
 from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -14,10 +15,31 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 
 from . import _cascadekv as native
 
-if native.DEVICE == "npu":
+if native.BACKEND == "ascend":
     from .ascend import DeviceAdapter
-else:
+elif native.BACKEND == "hip":
+    from .hip import DeviceAdapter
+elif native.BACKEND == "cuda":
     from .cuda import DeviceAdapter
+else:
+    raise RuntimeError(f"Unknown CascadeKV backend: {native.BACKEND}")
+
+
+def _check_worker_backend():
+    if native.BACKEND not in ("cuda", "hip"):
+        return
+    # ROCm also exposes torch.cuda and uses the "cuda" device type.
+    if torch.version.hip:
+        backend = "hip"
+    elif torch.version.cuda:
+        backend = "cuda"
+    else:
+        backend = "neither CUDA nor HIP"
+    if backend != native.BACKEND:
+        raise RuntimeError(
+            f"CascadeKV was built for {native.BACKEND}, but PyTorch uses {backend}. "
+            "Install matching CascadeKV and PyTorch builds."
+        )
 
 
 @dataclass
@@ -32,6 +54,8 @@ class CascadeKVConnector(DeviceAdapter, KVConnectorBase_V1):
 
     def __init__(self, vllm_config, role, kv_cache_config=None):
         super().__init__(vllm_config, role, kv_cache_config)
+        if role == KVConnectorRole.WORKER:
+            _check_worker_backend()
         parallel = vllm_config.parallel_config
         if parallel.pipeline_parallel_size != 1 or parallel.data_parallel_size != 1:
             raise ValueError("CascadeKV supports one tensor-parallel group")
