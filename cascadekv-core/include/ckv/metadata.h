@@ -61,6 +61,8 @@ class Metadata {
   ~Metadata();
   const WorkerPlan& plan() const { return plan_; }
   const std::string& pool() const { return pool_; }
+  // Non-owning prefix match. Call acquire only after assigning device pages.
+  size_t probe(const std::vector<std::string>& keys);
   std::vector<Ticket> acquire(const std::vector<std::string>& keys);
   std::vector<Ticket> reserve(const std::vector<std::string>& keys);
   void publish(uint32_t stage, uint64_t version);

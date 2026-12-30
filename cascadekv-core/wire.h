@@ -18,6 +18,7 @@ enum Method : uint32_t {
   Evictions,
   ReadDone,
   Flush,
+  Probe,
 };
 constexpr char protocol[] = "extent-map-v5";
 constexpr size_t max_keys = 1024;

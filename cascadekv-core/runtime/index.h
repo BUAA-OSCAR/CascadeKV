@@ -1,23 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include "ckv/metadata.h"
-#include <array>
+#include "block_plan.h"
 #include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace cascadekv {
-constexpr int kBlock = ckv::KVLayout::tokens;
-constexpr int kReaders = 6;
-struct Op {
-  uint64_t version;
-  uint32_t slot, skip;
-  std::array<uint32_t, 16> pages;
-  uint64_t lease = 0, flight = 0, stage = 0;
-};
-using ReadGroup =
-    std::pair<std::string, size_t>;  // Request id and block count.
 struct Plan {
   std::vector<Op> reads, writes;
   std::vector<ReadGroup> groups;

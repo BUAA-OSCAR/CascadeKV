@@ -5,6 +5,8 @@
 #include <cstring>
 #include <type_traits>
 
+#include "index.h"
+#include "page_session.h"
 #include "worker.h"
 #include "ckv/profile.h"
 
@@ -53,6 +55,40 @@ PYBIND11_MODULE(_cascadekv, m) {
 #else
   m.attr("DEVICE") = "cuda";
 #endif
+  m.attr("TICKET_BYTES") = sizeof(ckv::Ticket);
+  py::enum_<DeviceLayout>(m, "DeviceLayout")
+      .value("PACKED", DeviceLayout::Packed)
+      .value("SEPARATE_KV", DeviceLayout::SeparateKV);
+  using Release = py::call_guard<py::gil_scoped_release>;
+  py::class_<PageSession>(m, "PageSession")
+      .def(py::init([](std::string engine, std::string profile, int rank,
+                       int ranks, int device, int layers, int width, int blocks,
+                       int capacity, std::vector<uint64_t> pools,
+                       std::string socket, std::string fingerprint, bool mla,
+                       int heads, DeviceLayout layout) {
+        py::gil_scoped_release release;
+        return std::make_unique<PageSession>(
+            Geometry{rank, ranks, device, kBlock, layers, width, blocks,
+                     capacity, 0, profile, engine, pools, true, socket,
+                     fingerprint, 0, mla, heads, layout});
+      }))
+      .def("probe", &PageSession::probe, Release())
+      .def("prefetch", &PageSession::prefetch, Release())
+      .def("reserve",
+           [](PageSession& s, const std::vector<std::string>& keys) {
+             std::string tickets;
+             {
+               py::gil_scoped_release release;
+               tickets = s.reserve(keys);
+             }
+             return py::bytes(tickets);
+           })
+      .def("offload", &PageSession::offload, Release())
+      .def("wait_finished", &PageSession::wait_finished, Release())
+      .def("num_completed_offloads", &PageSession::num_completed_offloads)
+      .def("pop_completed_offload", &PageSession::pop_completed_offload)
+      .def("reset", &PageSession::reset, Release())
+      .def_property_readonly("read_bytes", &PageSession::read_bytes);
   py::class_<Index>(m, "Index")
       .def(py::init<std::string, int, int, int, bool, std::string, std::string,
                     std::string>(),

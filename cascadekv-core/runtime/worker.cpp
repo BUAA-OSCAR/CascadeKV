@@ -13,9 +13,11 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 
 namespace cascadekv {
 namespace {
+constexpr int kReaders = 6;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 constexpr uint64_t MiB = 1ull << 20;
@@ -32,6 +34,7 @@ long long stamp(Clock::time_point t) {
 struct Write {
   Op op;
   int stage;
+  Worker::WriteFence* fence;
   Clock::time_point staged{}, submitted{};
 };
 }  // namespace
@@ -408,6 +411,7 @@ struct Worker::State {
             cascadekv_lane_slot(lane, w.stage);
             --occupied;
           }
+          if (w.fence) --w.fence->pending;
           --writing;
           space.notify_all();
         }
@@ -585,6 +589,42 @@ Worker::~Worker() = default;
 uint64_t Worker::read_bytes() const {
   return ckv_read_bytes(s->client);
 }
+size_t Worker::probe(const std::vector<std::string>& keys) {
+  return s->shared->probe(keys);
+}
+std::vector<ckv::Ticket> Worker::acquire(const std::vector<std::string>& keys) {
+  return s->shared->acquire(keys);
+}
+std::vector<ckv::Ticket> Worker::reserve(const std::vector<std::string>& keys) {
+  return s->shared->reserve(keys);
+}
+void Worker::release(const std::vector<ckv::Ticket>& tickets) {
+  s->shared->release(tickets);
+}
+
+void Worker::wait_on_device(uint64_t event) {
+  if (!event) return;
+  for (auto stream : s->streams)
+    if (stream)
+      check(device::wait_on(stream, reinterpret_cast<device::Event>(event)),
+            "wait for device pages");
+}
+
+std::string Worker::wait_finished() {
+  std::unique_lock lock(s->mutex);
+  s->space.wait(lock, [&] { return s->error || !s->completed.empty(); });
+  s->healthy();
+  auto id = std::move(s->completed.back());
+  s->completed.pop_back();
+  return id;
+}
+
+bool Worker::ready(const WriteFence& fence) {
+  std::lock_guard lock(s->mutex);
+  s->healthy();
+  return !fence.pending;
+}
+
 void Worker::flush() {
   std::unique_lock lock(s->mutex);
   s->space.wait(lock, [&] {
@@ -600,8 +640,10 @@ void Worker::flush() {
   s->space.wait(lock, [&] { return s->error || !s->fence; });
   s->healthy();
 }
-void Worker::save(const std::vector<Op>& writes, uint64_t stream_id) {
+void Worker::save(const std::vector<Op>& writes, uint64_t stream_id,
+                  WriteFence* fence) {
   if (writes.empty() || !s->shared->plan().kv.writes(s->g.rank)) return;
+  if (fence) fence->pending = writes.size();
   auto stream = reinterpret_cast<device::Stream>(stream_id);
   for (size_t i = 0; i < writes.size();) {
     size_t count = std::min(writes.size() - i, s->slots.size());
@@ -625,7 +667,7 @@ void Worker::save(const std::vector<Op>& writes, uint64_t stream_id) {
           slot = cascadekv_lane_slot(s->lane, -1);
           if (slot < 0) throw std::runtime_error("no staging space for save");
         }
-        group.push_back({op, slot});
+        group.push_back({op, slot, fence});
         s->copy_out(op, slot, stream);
       }
       check(device::create_event(&done), "create save fence");

@@ -39,12 +39,9 @@ int Index::lookup(const std::string& rid, const std::vector<std::string>& keys,
 
 Op Index::make(ckv::Ticket ticket, const Request& req, int block,
                int skip) const {
-  Op op{ticket.generation, ticket.slot,   uint32_t(skip), {},
-        ticket.lease,      ticket.flight, ticket.stage};
   if ((block + 1) * per_ > int(req.pages.size()))
     throw std::runtime_error("short vLLM block table");
-  std::copy_n(req.pages.begin() + block * per_, per_, op.pages.begin());
-  return op;
+  return bind_pages(ticket, req.pages.data() + block * per_, per_, skip);
 }
 void Index::allocate(const std::string& rid, std::vector<uint32_t> pages,
                      int external) {

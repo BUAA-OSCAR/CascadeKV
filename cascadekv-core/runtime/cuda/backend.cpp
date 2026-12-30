@@ -4,6 +4,7 @@
 #include "cuda/cross_layer.h"
 #include "cuda/mla.h"
 #include "cuda/page_layout.h"
+#include "cuda/plane_dma.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,9 +13,13 @@
 namespace cascadekv {
 namespace device {
 void Layout::init(const Geometry& g) {
-  mla = g.mla || g.pools.size() > 1;
-  if (g.pools.empty() || (mla && int(g.pools.size()) != g.layers))
-    throw std::invalid_argument("bad KV pools");
+  mla = g.mla;
+  // Tensor count alone cannot distinguish MLA from separate K/V planes.
+  const bool separate = g.layout == DeviceLayout::SeparateKV;
+  const size_t expected = mla ? g.layers : (separate ? 2 * g.layers : 1);
+  if ((mla && separate) || g.pools.size() != expected ||
+      std::find(g.pools.begin(), g.pools.end(), 0) != g.pools.end())
+    throw std::invalid_argument("invalid CUDA KVCache layout");
 
   bytes = uint64_t(g.layers) * g.width * kBlock * (mla ? 1 : 2);
   scratch = mla;
@@ -111,7 +116,10 @@ Queue* Layout::open(const Geometry& g, const uint64_t* stream_ids,
     op.page_tp = shards;
     op.rank = shard;
     op.batched = true;
-    op.pool = reinterpret_cast<void*>(g.pools[0]);
+    if (g.layout == DeviceLayout::SeparateKV)
+      op.planes = g.pools.data();
+    else
+      op.pool = reinterpret_cast<void*>(g.pools[0]);
     op.page_tokens = g.page;
     op.layers = g.layers;
     op.width = g.width;
@@ -124,8 +132,14 @@ Queue* Layout::open(const Geometry& g, const uint64_t* stream_ids,
       kBatch, stream_ids, scratch_ids, bytes, kDualStreamDepth);
 }
 
-int Layout::save(const Geometry& g, const Op& op, const int64_t*, void* output,
-                 Stream stream) const {
+int Layout::save(const Geometry& g, const Op& op, const int64_t* slots,
+                 void* output, Stream stream) const {
+  if (g.layout == DeviceLayout::SeparateKV) {
+    uint64_t copies;
+    return transfer_planes<true>(g.pools.data(), g.layers, g.page, g.width,
+                                 slots, output, 0, bytes, 0, shards, shards,
+                                 shard, stream, copies);
+  }
   return GatherSnapshot(g.pools.data(), mla, g.layers, g.width, g.page,
                         op.pages.data(), output, stream);
 }
@@ -156,6 +170,19 @@ int Transfer::submit(TransferBlock* b, const TransferRange* ranges, int count,
                         b[i].tokens, width, capacity, page_tokens, b[i].skip, 1,
                         device, stream, &b[i].copies);
       if (status) return status;
+    }
+    return 0;
+  }
+
+  if (planes) {
+    for (int i = 0; i < count; ++i) {
+      auto& block = b[i];
+      int rc = transfer_planes<false>(
+          planes, layers, page_tokens, width, block.slots,
+          const_cast<void*>(block.host), ranges[i].offset, ranges[i].bytes,
+          block.skip, block.writer_tp ? block.writer_tp : page_tp, page_tp,
+          rank, stream, block.copies);
+      if (rc) return rc;
     }
     return 0;
   }

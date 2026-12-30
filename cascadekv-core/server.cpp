@@ -128,6 +128,11 @@ class Directory {
     else
       detach_stage(e);
   }
+  // A probe and a lease must agree on availability. Neither waits for D2H.
+  bool visible(const Entry& e) const {
+    return e.stage ? publication->staged(e.stage, e.version)
+                   : e.complete == writers;
+  }
   Ticket pin(Peer& peer, uint32_t id) {
     auto& e = slots[id];
     if (e.stage) {
@@ -139,8 +144,11 @@ class Directory {
     }
     pool.touch(id);
     Ticket t{e.version, ++serial, id, e.stage, e.flight};
-    leases.emplace(serial, Lease{peer.engine, t, e.stage ? 0 : mask,
-                                 e.stage || e.flight ? mask : 0});
+    // Central schedulers acquire for all ranks. A worker that already owns
+    // its destination pages pins only its own read.
+    const auto readers = peer.rank < 0 ? mask : uint64_t{1} << peer.rank;
+    leases.emplace(serial, Lease{peer.engine, t, e.stage ? 0 : readers,
+                                 e.stage || e.flight ? readers : 0});
     return t;
   }
   void acknowledge(const Peer& peer, Ticket t, uint64_t bits, bool disk_only) {
@@ -411,7 +419,8 @@ class Directory {
     // all changes to mappings or committed generations take exclusive access.
     std::unique_lock write(pool.mutex, std::defer_lock);
     std::shared_lock read(pool.mutex, std::defer_lock);
-    if (op == Lookup || op == Release || op == Cancel || op == Evictions)
+    if (op == Lookup || op == Probe || op == Release || op == Cancel ||
+        op == Evictions)
       read.lock();
     else
       write.lock();
@@ -435,7 +444,7 @@ class Directory {
         if (window_piece.empty()) window_piece = fields[3];
         require(window_piece == fields[3], "inconsistent shared read boundaries");
       }
-      // Each vLLM engine ID is unique. Never let a second process
+      // Each engine ID is unique. Never let a second process
       // acknowledge a crashed rank's outstanding reads or writes.
       require(joined.insert(fields[0] + "/" + std::to_string(rank)).second,
               "duplicate engine rank");
@@ -447,8 +456,17 @@ class Directory {
     }
     require(peer.rank != -2, "registration required");
     if (op == Evictions) return {{pool.evictions.load()}};
+    if (op == Probe) {
+      uint32_t hits = 0;
+      for (const auto& key : unpack(body)) {
+        auto it = keys.find(key);
+        if (it == keys.end() || !visible(slots[it->second])) break;
+        ++hits;
+      }
+      return {{0, 0, hits}};
+    }
     if (op == Reserve || op == Lookup) {
-      require(peer.rank == -1, "scheduler only");
+      require(op != Reserve || peer.rank <= 0, "only the coordinator reserves");
       auto blocks = unpack(body);
       for (auto& key : blocks) {
         if (op == Reserve) {
@@ -458,16 +476,10 @@ class Directory {
         auto it = keys.find(key);
         if (it == keys.end()) break;
         auto& e = slots[it->second];
-        // A lookup never waits for D2H. All shards must be visible in
-        // the same generation, or the prefix ends here.
-        if (e.stage) {
-          if (!publication->staged(e.stage, e.version)) break;
-        } else {
-          if (e.complete != writers) break;
-          if (!windows.acquire(e.flight, serial + 1, e.disk_readers != 0,
-                               e.sharing))
-            break;
-        }
+        if (!visible(e)) break;
+        if (!e.stage && !windows.acquire(e.flight, serial + 1,
+                                         e.disk_readers != 0, e.sharing))
+          break;
         response.push_back(pin(peer, it->second));
       }
       return response;

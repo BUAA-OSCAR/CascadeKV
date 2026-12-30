@@ -20,6 +20,7 @@
 
 #include "cuda/mla.h"
 #include "cuda/backend.h"
+#include "cuda/plane_dma.h"
 #include "fake_cuda.h"
 #include "ckv/io.h"
 
@@ -527,7 +528,8 @@ void staged_hit(bool async) {
   reads = 0;
   hold_write = true;
   hold_dma = true;
-  worker.save({a}, 0);
+  Worker::WriteFence fence;
+  worker.save({a}, 0, &fence);
   std::fill(gpu.begin(), gpu.end(), 0);
   std::this_thread::sleep_for(3ms);
   CHECK(!ready(scheduler, "key", true));
@@ -546,8 +548,10 @@ void staged_hit(bool async) {
   };
   load(0);
   load(16);
+  CHECK(!worker.ready(fence));
   hold_write = false;
   worker.flush();
+  CHECK(worker.ready(fence));
   CHECK(reads == 0 && ready(scheduler, "key", true));
   CHECK(std::all_of(gpu.begin(), gpu.end(), [](auto v) { return v == 7; }));
   std::fill(gpu.begin(), gpu.begin() + block, 0);
@@ -766,6 +770,37 @@ void bandwidth_trace(const char* directory = nullptr, size_t size = 5 << 20,
   chunk_bytes = block / 2;
 }
 
+// Check the packed bytes independently of the reverse copy. A symmetric
+// layer or K/V permutation would otherwise pass a round trip unnoticed.
+void separate_planes() {
+  constexpr size_t width = 16, plane = width * kBlock, size = 4 * plane;
+  std::vector<unsigned char> packed(size), gpu(2 * size);
+  uint64_t ptrs[4], copies;
+  int64_t slots[kBlock];
+  std::iota(slots, slots + kBlock, kBlock);
+  for (size_t i = 0; i < 4; ++i) {
+    auto* base = gpu.data() + 2 * plane * i;
+    ptrs[i] = uintptr_t(base);
+    std::fill_n(base + plane, plane, i + 1);
+  }
+  CHECK(!device::transfer_planes<true>(ptrs, 2, kBlock, width, slots,
+                                       packed.data(), 0, size, 0, 1, 1, 0,
+                                       nullptr, copies));
+  CHECK(copies == 4);
+  for (size_t i = 0; i < size; ++i) CHECK(packed[i] == 1 + i / plane);
+
+  std::fill(gpu.begin(), gpu.end(), 0);
+  // Boundaries cut across both a row and a layer.
+  constexpr size_t chunk = plane + 7;
+  for (size_t i = 0; i < size; i += chunk)
+    CHECK(!device::transfer_planes<false>(
+        ptrs, 2, kBlock, width, slots, packed.data(), i,
+        std::min(chunk, size - i), 1, 1, 1, 0, nullptr, copies));
+  for (size_t i = 0; i < gpu.size(); ++i)
+    CHECK(gpu[i] ==
+          (i % (2 * plane) < plane + width ? 0 : 1 + i / (2 * plane)));
+}
+
 void mla_options() {
   TestPool pool(2, 1, true);
   Geometry g{};
@@ -888,6 +923,7 @@ int main(int argc, char** argv) {
   io_depth();
   failed_save();
   completions();
+  separate_planes();
   mla_options();
   protect_overlapping_snapshot(false);
   protect_overlapping_snapshot(true);

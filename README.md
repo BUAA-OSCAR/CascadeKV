@@ -42,6 +42,8 @@ backend below to verify cache reuse after a restart.
 | A writable directory on a mounted SSD | [io_uring quickstart](docs/io_uring.md#quickstart) |
 | A dedicated NVMe SSD whose contents you can erase | [SPDK quickstart](docs/spdk.md#quickstart) |
 
+For SGLang on CUDA, see the [external linker guide](docs/sglang.md).
+
 To share one SPDK device set across models or copy a cache between
 io_uring and SPDK, see [Offline pool management](docs/pool.md).
 

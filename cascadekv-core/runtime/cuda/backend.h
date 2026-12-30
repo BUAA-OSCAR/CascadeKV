@@ -36,12 +36,15 @@ struct Layout {
 struct Transfer {
   uint64_t ptrs[64]{};
   void* pool = nullptr;
+  const uint64_t* planes = nullptr;  // borrowed from the worker's Geometry
   int64_t layers, width, capacity, page_tokens, scratch_bytes;
   int device;
   bool batched;
   bool mla_batch_dma = false;
   int page_tp = 0, rank = 0;
-  uint64_t token_bytes() const { return layers * width * (pool ? 2 : 1); }
+  uint64_t token_bytes() const {
+    return layers * width * (pool || planes ? 2 : 1);
+  }
   int submit(TransferBlock*, const TransferRange*, int, Stream, void*) const;
 };
 }  // namespace cascadekv::device

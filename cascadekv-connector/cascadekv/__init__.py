@@ -1,1 +1,1 @@
-"""CascadeKV native KVCache connector for vLLM."""
+"""CascadeKV native KVCache connectors for vLLM and SGLang."""

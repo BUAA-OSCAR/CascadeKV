@@ -57,9 +57,11 @@ static void long_prefix() {
   }
   worker.release(tickets);
   index.drop("hit");
+  CHECK(worker.probe(keys) == keys.size());
 
   // A later hit must never bridge a miss in the first packet.
   keys[limit - 1] = "missing";
+  CHECK(worker.probe(keys) == limit - 1);
   CHECK(index.lookup("gap", keys, tokens, 0) == (limit - 1) * kBlock);
   index.drop("gap");
   keys[limit - 1] = std::to_string(limit - 1);
@@ -96,11 +98,38 @@ static void batch_cleanup() {
   CHECK(scheduler.reserve({"replacement"}).at(0).generation);
 }
 
+// Page-oriented readers only lease after device allocation. A failed
+// allocation on rank one cannot leave an outstanding pin on rank zero.
+static void worker_leases() {
+  TestPool pool(1, 2);
+  auto a = pool.client("pages", 0);
+  auto b = pool.client("pages", 1);
+  auto t = a.reserve({"a"}).at(0);
+  a.commit(t);
+  CHECK(b.probe({"a"}) == 0);
+  b.commit(t);
+  CHECK(b.probe({"a", "missing"}) == 1);
+  auto a_read = a.acquire({"a"});
+  CHECK(a_read.size() == 1 && !a.reserve({"b"})[0].generation);
+  a.release(a_read);
+  auto next = a.reserve({"b"}).at(0);
+  CHECK(next.generation && b.acquire({"a"}).empty());
+  a.commit(next);
+  b.commit(next);
+  auto left = a.acquire({"b"}), right = b.acquire({"b"});
+  CHECK(left.size() == 1 && right.size() == 1);
+  a.release(left);
+  CHECK(!a.reserve({"c"})[0].generation);
+  b.release(right);
+  CHECK(a.reserve({"c"})[0].generation);
+}
+
 int main(int argc, char** argv) {
   CHECK(argc == 2);
   TestPool::executable = argv[1];
   long_prefix();
   batch_cleanup();
+  worker_leases();
   using namespace cascadekv;
   std::string path = "test-index-" + std::to_string(getpid());
   TestPool t(2, 2);

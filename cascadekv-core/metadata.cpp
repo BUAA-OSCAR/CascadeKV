@@ -264,7 +264,10 @@ std::vector<Ticket> Metadata::request_keys(
   } catch (...) {
     if (op == Lookup && !failed_) {
       try {
-        cancel(result);
+        if (rank_ < 0)
+          cancel(result);
+        else
+          release(result);
       } catch (...) {
         // Preserve the original failure if lease cleanup also fails.
         invalidate();
@@ -273,6 +276,17 @@ std::vector<Ticket> Metadata::request_keys(
     throw;
   }
   return result;
+}
+size_t Metadata::probe(const std::vector<std::string>& keys) {
+  size_t hits = 0;
+  while (hits < keys.size()) {
+    size_t n = std::min(max_keys, keys.size() - hits);
+    auto count = call(Probe, pack(keys.data() + hits, n), 1).front().slot;
+    if (count > n) throw std::runtime_error("invalid prefix length");
+    hits += count;
+    if (count != n) break;
+  }
+  return hits;
 }
 std::vector<Ticket> Metadata::acquire(const std::vector<std::string>& keys) {
   return request_keys(Lookup, keys);
