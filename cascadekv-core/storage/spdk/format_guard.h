@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "directory.h"
 #include "snapshot_format.h"
+#include <array>
+#include <cstdio>
 #include <stdexcept>
 
 namespace ckv {
-// SPDK's packed little-endian on-disk superblock. An earlier store may
-// cover a completely zero target. Its aggregate size is a conservative
-// bound per member even when the original stripe width is unknown.
+// Read the aggregate store size from SPDK's little-endian superblock.
 inline uint64_t stored_bytes(const void* page) {
   auto* p = static_cast<const unsigned char*>(page);
   uint64_t bytes;
@@ -18,16 +19,45 @@ inline uint64_t stored_bytes(const void* page) {
     throw std::runtime_error("unverifiable SPDK Blobstore header");
   return bytes;
 }
-inline void check_prior_header(const void* page, uint64_t pos, uint64_t start) {
-  auto* p = static_cast<const unsigned char*>(page);
-  if (!pos && ((p[510] == 0x55 && p[511] == 0xaa) ||
-               !std::memcmp(p + 512, "EFI PART", 8)))
+inline std::array<char, 16> store_type(const Profile& cfg) {
+  const auto id = catalog::identity(cfg);
+  std::array<char, 16> type{};
+  std::snprintf(type.data(), type.size(), "CKV2-%08x",
+                spdk_crc32c_update(id.data(), id.size(), UINT32_MAX));
+  return type;
+}
+
+// Check common signatures in the first stripe of a namespace or target.
+// Registered ranges are checked separately. --protect adds exclusions.
+inline void check_signatures(const unsigned char* p) {
+  if ((p[510] == 0x55 && p[511] == 0xaa) ||
+      !std::memcmp(p + 512, "EFI PART", 8) ||
+      !std::memcmp(p + 4096, "EFI PART", 8))
     throw std::runtime_error("partitioned device: refusing mkfs");
-  if (std::memcmp(p, "SPDKBLOB", 8)) return;
-  const auto bytes = stored_bytes(page);
-  if (pos >= start || bytes > start - pos)
-    throw std::runtime_error(
-        "range overlaps an earlier SPDK Blobstore at byte " +
-        std::to_string(pos) + " aggregate bytes=" + std::to_string(bytes));
+  if (!std::memcmp(p, "\xfc\x4e\x2b\xa9", 4) ||
+      !std::memcmp(p + 4096, "\xfc\x4e\x2b\xa9", 4) ||
+      !std::memcmp(p + 512, "LABELONE", 8))
+    throw std::runtime_error("RAID or LVM signature: refusing mkfs");
+  if (!std::memcmp(p, "XFSB", 4) || !std::memcmp(p + 1024 + 56, "\x53\xef", 2) ||
+      !std::memcmp(p + 65536 + 64, "_BHRfS_M", 8) ||
+      !std::memcmp(p, "LUKS\xba\xbe", 6))
+    throw std::runtime_error("filesystem or LUKS signature: refusing mkfs");
+}
+
+inline void check_target(const Profile& cfg, const void* buffer) {
+  auto* p = static_cast<const unsigned char*>(buffer);
+  check_signatures(p);
+  if (std::memcmp(p, "SPDKBLOB", 8)) {
+    if (cfg.force_format)
+      throw std::runtime_error("missing or damaged SPDK Blobstore header");
+    return;
+  }
+  if (!cfg.force_format)
+    throw std::runtime_error("existing SPDK Blobstore: use --force to replace");
+  // SPDK superblock bstype at byte 56 covers the ordered BDFs, offset and size.
+  const auto type = store_type(cfg);
+  if (stored_bytes(p) != BlobPool::size(cfg) ||
+      std::memcmp(p + 56, type.data(), type.size()))
+    throw std::runtime_error("existing store identity or range mismatch");
 }
 }  // namespace ckv

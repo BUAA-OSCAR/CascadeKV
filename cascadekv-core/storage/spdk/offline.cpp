@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "offline.h"
+#include "member_guard.h"
 #include "snapshot_format.h"
 #include "ckv/config.h"
 #include "blob.h"
@@ -18,6 +19,18 @@ Profile store_profile(Config cfg) {
   p.snapshot_core = cfg.number("snapshot_core", 1023, 0);
   p.priority = cfg.has("read_priority") && cfg.flag("read_priority");
   return p;
+}
+
+void OfflineMedia::check_blank(size_t i, uint64_t begin, uint64_t end, void* dma) {
+  static const unsigned char zero[stripe]{};
+  while (begin < end) {
+    auto n = std::min<uint64_t>(stripe, end - begin);
+    member_io(false, i, begin, dma, n);
+    if (std::memcmp(dma, zero, n))
+      throw std::runtime_error("unregistered nonzero data on member " +
+                               std::to_string(i) + " at byte " + std::to_string(begin));
+    begin += n;
+  }
 }
 
 bool pristine(SnapshotDevice& device) {
@@ -40,7 +53,7 @@ class OfflinePool final : public PoolDevice, private BlobDisk {
   };
   using Page = std::array<char, Snapshot::page>;
   const uint64_t stride;
-  const bool readonly;
+  bool readonly;
   std::unique_ptr<OfflineMedia> media;
   std::unique_ptr<void, decltype(&spdk_dma_free)> buffer{nullptr,
                                                          spdk_dma_free};
@@ -87,26 +100,47 @@ class OfflinePool final : public PoolDevice, private BlobDisk {
         readonly(mode == PoolMode::Inspect),
         media(open_media(cfg)),
         addresses(cfg.extent_count()) {
-    if (cfg.action == Profile::Action::Probe || cfg.formatting()) {
+    if (cfg.action == Profile::Action::Probe || cfg.formatting() ||
+        cfg.action == Profile::Action::Members) {
       buffer.reset(spdk_dma_malloc(window, 4096, nullptr));
       if (!buffer) throw std::bad_alloc();
-      media->check_prefix(buffer.get());
-      const auto bytes = BlobPool::size(cfg);
-      std::printf("store_gib=%lu devices=%zu offset_mib=%lu\n",
-                  cfg.store_gib, cfg.devices.size(), cfg.offset_bytes >> 20);
-      // Hold the same exclusive claim through the scan and initialization.
-      for (uint64_t pos = 0; pos < bytes;) {
-        size_t n = std::min<uint64_t>(window, bytes - pos);
-        media->transfer(false, pos, buffer.get(), n);
-        auto* data = static_cast<const unsigned char*>(buffer.get());
-        if (std::any_of(data, data + n, [](unsigned char b) { return b != 0; }))
-          throw std::runtime_error(
-              "refusing nonzero target range at logical window " +
-              std::to_string(pos));
-        pos += n;
+      auto verify = [&](const std::string& uuid) {
+        // SPDK load/unload writes go to a private overlay under this claim.
+        auto audit = cfg;
+        audit.action = Profile::Action::Audit;
+        audit.confirm_store = uuid;
+        audit.force_format = audit.discard = false;
+        audit.init_device = audit.check_zero = false;
+        readonly = true;
+        BlobPool::open(audit, *this, addresses.data()).reset();
+        overlay.clear();
+        readonly = mode == PoolMode::Inspect;
+      };
+      if (cfg.action == Profile::Action::Members) {
+        if (readonly && !cfg.confirm_store.empty())
+          throw std::logic_error("cannot repair in inspect mode");
+        member::recover(cfg, *media, buffer.get(), verify);
+        return;
       }
-      std::printf("blank range checked bytes=%lu\n", bytes);
+      std::printf("store_gib=%lu devices=%zu offset_mib=%lu force=%d discard=%d "
+                  "init_device=%d check_zero=%d\n",
+                  cfg.store_gib, cfg.devices.size(), cfg.offset_bytes >> 20,
+                  cfg.force_format, cfg.discard, cfg.init_device, cfg.check_zero);
+      if (cfg.init_device)
+        std::fprintf(stderr, "ckv-mkfs: claiming dedicated devices. "
+                             "Unrecognized data may be lost.\n");
+      member::Registration registration(cfg, *media, buffer.get());
+      if (cfg.force_format) verify(cfg.confirm_store);
       if (cfg.action == Profile::Action::Probe) return;
+      if (readonly) throw std::logic_error("cannot format in inspect mode");
+      cfg.member_uuid = catalog::detail::Editor::uuid();
+      registration.publish(cfg.member_uuid, true);
+      if (cfg.discard) media->discard_range();
+      blobs = BlobPool::open(cfg, *this, addresses.data());
+      blobs.reset();  // unload and drain the new store before committing membership
+      verify(catalog::detail::hex(cfg.member_uuid));
+      registration.publish(cfg.member_uuid, false);
+      return;
     }
     blobs = BlobPool::open(cfg, *this, addresses.data());
     snapshot_tag = blobs->snapshot_tag;

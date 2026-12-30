@@ -35,7 +35,7 @@ def corrupt_ranges(root, tool, store):
             return f.read(n)
 
         base = next(
-            i << 30 for i in range(STORE_GIB) if read(i << 30, 8) == b"CCKVDIR3"
+            i for i in range(1 << 20, STORE_GIB << 30, 1 << 30) if read(i, 8) == b"CCKVDIR3"
         )
         offsets = [base, base + (1 << 20)]
         original = read(base, 8192)
@@ -43,6 +43,19 @@ def corrupt_ranges(root, tool, store):
         assert struct.unpack_from("<I", original, 32)[0] == 3
         assert struct.unpack_from("<I", original, 48)[0] == 1
         try:
+            # Both mirrors describe an empty catalog with a valid short-header
+            # CRC. Reject it before interpreting any metadata as a blob ID.
+            header = bytearray(4096)
+            header[:32] = original[:32]
+            header[:8] = b"CCKVDIR2"
+            struct.pack_into("<I", header, 44, 2)
+            struct.pack_into("<I", header, 40, checksum(header[:48]))
+            for pos in offsets:
+                f.seek(pos)
+                f.write(header)
+            for action in ("list", "check"):
+                run(tool, action, "--config", store, failure="both directory copies invalid")
+                assert all(read(pos, 8192) == header + original[4096:] for pos in offsets)
             for off, value, error in (
                 (224 + 16, 2 << 20, "overlapping metadata"),
                 (224 + 16, (1 << 64) - (1 << 17), "invalid metadata range"),
@@ -127,7 +140,7 @@ def test(root, uring, spdk):
             )
         }
 
-    run(tool, "mkfs", "--config", store, "--create-blobstore")
+    run(tool, "mkfs", "--config", store, "--init-device")
     report(1, FREE)
     # 15 data clusters. Even one pool needs more than an entire metadata blob.
     big = profile("big", 3728241)

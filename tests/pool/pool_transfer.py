@@ -128,22 +128,24 @@ def test(root, build, model, mla, binary):
     run(root.parent / "ckv-pool-spdk", "info", raw, failure="pool_name")
     assert not image.exists()
     raw.write_text(json.dumps(dict(json.loads(raw.read_text()), pool_name="test", store_gib=4)))
-    # Even with a blank header, mkfs must reject a nonzero final byte.
+    # A full zero scan is optional. Fast initialization leaves tail data alone.
     dirty = root / "nonzero.bin"
     os.environ["CKV_TEST_IMAGE"] = str(dirty)
     os.environ["CKV_TEST_NONZERO_TAIL"] = "1"
     try:
-        run(tool, "mkfs", "--config", raw, "--create-blobstore",
-            failure="nonzero target range")
+        run(tool, "mkfs", "--config", raw, "--init-device", "--check-zero",
+            failure="unregistered nonzero")
+        run(tool, "mkfs", "--config", raw, "--init-device")
     finally:
         del os.environ["CKV_TEST_NONZERO_TAIL"]
         os.environ["CKV_TEST_IMAGE"] = str(image)
     with dirty.open("rb") as media:
-        assert media.read(4096) == bytes(4096)
-        media.seek(-1, os.SEEK_END)
-        assert media.read() == b"X"
+        media.seek(1 << 20)
+        assert media.read(8) == b"SPDKBLOB"
+        media.seek(-(1 << 20) - 1, os.SEEK_END)
+        assert media.read(1) == b"X"
 
-    run(tool, "mkfs", "--config", raw, "--create-blobstore")
+    run(tool, "mkfs", "--config", raw, "--init-device")
     run(tool, "create", "--config", raw)
     run(tool, "copy", "--src", src, "--dst", raw, "--dry-run")
     # Fail a payload write after the import marker is durable.

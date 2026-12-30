@@ -217,10 +217,9 @@ class Pool final : public BlobPool {
     opts.num_md_pages = cfg.store_gib + 128;
     opts.max_md_ops = 128;
     opts.clear_method = BS_CLEAR_WITH_NONE;
-    auto identity = catalog::identity(cfg);
-    std::snprintf(
-        opts.bstype.bstype, sizeof(opts.bstype.bstype), "CKV2-%08x",
-        spdk_crc32c_update(identity.data(), identity.size(), UINT32_MAX));
+    const auto type = store_type(cfg);
+    static_assert(sizeof(opts.bstype.bstype) == type.size());
+    std::memcpy(opts.bstype.bstype, type.data(), type.size());
     opts.iter_cb_fn = visit;
     opts.iter_cb_arg = this;
     Completion c;

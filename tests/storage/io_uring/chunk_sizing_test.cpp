@@ -95,10 +95,15 @@ int main() try {
     auto mla = uncalibrated(true, qd, "");
     expect(mla.chunk_bytes() == MiB && mla.block_bytes % MiB == 608 * 1024);
   }
-  // Only the adjacent file supplies measurements. Old embedded data and
-  // automatic-probe switches cannot trigger a probe or change the fallback.
-  auto legacy = uncalibrated(false, 32, R"(,"auto_calibrate":true,"chunk_sizing":{})");
-  expect(legacy.chunk_bytes() == MiB && !std::filesystem::exists(file));
+  for (auto field : {R"(,"auto_calibrate":true)", R"(,"chunk_sizing":{})"}) {
+    bool rejected = false;
+    try {
+      uncalibrated(false, 32, field);
+    } catch (const std::invalid_argument& e) {
+      rejected = std::string(e.what()).find("calibration.json") != std::string::npos;
+    }
+    expect(rejected && !std::filesystem::exists(file));
+  }
   const std::string valid = R"({"ssd_gib_s":8,"h2d_gib_s":16,"dseq_kib":128,"control_us":1})";
   for (const auto& bad : std::vector<std::string>{
            "", "[]", "{", "{}", "null", "{\"control_us\":20}",

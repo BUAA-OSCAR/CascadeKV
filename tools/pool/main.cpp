@@ -13,8 +13,7 @@ void run_common(Profile& cfg, const std::string& op, int argc, char** argv) {
 }
 
 int main(int argc, char** argv) try {
-  require_command(argc == 3 || argc == 4 || argc == 5,
-                  "use the ckv-pool frontend");
+  require_command(argc >= 3, "use the ckv-pool frontend");
   std::string op(argv[1]);
   Json json(json_object_from_file(argv[2]), json_object_put);
   require_command(json && json_object_is_type(json.get(), json_type_object),

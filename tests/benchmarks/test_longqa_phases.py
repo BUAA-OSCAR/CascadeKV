@@ -111,6 +111,9 @@ class PoolSelection(unittest.TestCase):
                 "cores": [6],
                 "snapshot_core": 7,
             }
+            for key in ("chunk_sizing", "auto_calibrate"):
+                config.write_text(json.dumps({**profile, key: True}))
+                self.preview("--io-config", config, success=False)
             config.write_text(json.dumps(profile))
             for phase in ("full", "fill", "query"):
                 raw = self.preview("--phase", phase, "--io-config", config)
@@ -172,10 +175,10 @@ class PoolSelection(unittest.TestCase):
             log.write_text(
                 "CascadeKV staging_budget_bytes=21474836480 source=default\n"
             )
-            self.assertEqual(staging_budget(log.parent, {}), 20 << 30)
-            log.write_text("older binary\n")
-            self.assertEqual(staging_budget(log.parent, {"staging_gib": 2}), 2 << 30)
-            self.assertIsNone(staging_budget(log.parent, {}))
+            self.assertEqual(staging_budget(log.parent), 20 << 30)
+            log.write_text("")
+            with self.assertRaisesRegex(ValueError, "staging_budget_bytes"):
+                staging_budget(log.parent)
 
     def test_query_never_creates(self):
         for backend in ("io_uring", "spdk"):
@@ -256,7 +259,9 @@ class PhaseReplay(unittest.TestCase):
                     case = Path(tmp) / phase / (model + "-ck")
                     case.mkdir(parents=True)
                     paths.append(case)
-                    io = {"backend": "io_uring" if phase == "full" else "spdk"}
+                    io = {"backend": "io_uring" if phase == "full" else "spdk",
+                          "read_qd": 32 if phase == "full" else 4}
+                    write(case / "launch.json", {"accelerator": "cuda", "gpu_model": "A100"})
                     write(case / "io.json", io)
                     write(case / "pool.json", {"committed_after": n * 128})
                     write(
@@ -304,13 +309,22 @@ class PhaseReplay(unittest.TestCase):
                 full, fill, query = report(paths, require_status=False)["results"]
                 self.assertEqual([r["read_qd"] for r in (full, fill, query)], [32, 4, 4])
                 write(paths[-1] / "io.json", {"backend": "spdk", "read_qd": 32})
-                old = report([paths[-1]], require_status=False)["results"][0]
-                self.assertEqual(old["read_qd"], 32)
+                measured = report([paths[-1]], require_status=False)["results"][0]
+                self.assertEqual(measured["read_qd"], 32)
                 self.assertEqual(fill["success"], n)
                 self.assertEqual(query["success"], n * 2)
                 self.assertEqual(full["input_hash"], query["input_hash"])
                 self.assertEqual(query["native_read_bytes"], 4096)
                 self.assertNotIn("query_s", fill)
                 self.assertNotIn("warmup_s", query)
+                case = paths[-1]
+                for name, key in (("parameters", "devices"), ("parameters", "phase"),
+                                  ("launch", "gpu_model"), ("io", "read_qd")):
+                    path = case / f"{name}.json"
+                    saved = json.loads(path.read_text())
+                    write(path, {k: v for k, v in saved.items() if k != key})
+                    with self.assertRaisesRegex(ValueError, f"missing {key}"):
+                        report([case], require_status=False)
+                    write(path, saved)
 if __name__ == "__main__":
     unittest.main()

@@ -119,16 +119,11 @@ struct FileDevice final : FileBase {
 
   uint64_t persistent_id(uint64_t id) const override {
     if (!profile.physical(id) || profile.physical(id) > count ||
-        (profile.pages() && !Profile::page_tp(Profile::writer_tp(id))))
-      throw std::runtime_error("invalid file extent or writer TP");
+        (profile.pages() && !profile.valid_writer(Profile::writer_tp(id))))
+      throw std::runtime_error("invalid file extent or shard count");
     return id;
   }
   uint64_t runtime_id(uint64_t id) const override {
-    // Older page snapshots packed TP above a 32-bit ID. Their high byte
-    // is always zero, which is never a valid new page writer.
-    if (profile.pages() && !Profile::writer_tp(id) &&
-        Profile::page_tp(id >> 32))
-      id = Profile::pack_extent(id >> 32, uint32_t(id));
     return persistent_id(id);
   }
 
@@ -195,7 +190,6 @@ std::vector<IndexRow> Snapshot::load(std::string* inspect_prefix) {
   std::vector<IndexRow> best;
   bool virgin = false;
   unsigned valid_banks = 0;
-  bool upgrade = false;
   for (unsigned i = 0; i < 2; ++i) {
     Header h{};
     std::vector<char> payload;
@@ -220,7 +214,6 @@ std::vector<IndexRow> Snapshot::load(std::string* inspect_prefix) {
       continue;
     }
     if (checksum(payload.data(), payload.size()) != h.payload_crc) continue;
-    bool legacy = false;
     std::vector<IndexRow> rows;
     std::unordered_set<std::string> keys;
     std::unordered_set<uint64_t> refs;
@@ -236,9 +229,7 @@ std::vector<IndexRow> Snapshot::load(std::string* inspect_prefix) {
       taken[r.slot] = true;
       uint64_t id;
       std::memcpy(&id, src + sizeof(r), sizeof(id));
-      const auto decoded = device.runtime_id(id);
-      legacy |= decoded != id;
-      id = decoded;
+      id = device.runtime_id(id);
       if (!refs.emplace(static_cast<FileDevice&>(device).profile.physical(id))
                .second)
         throw std::runtime_error("duplicate extent");
@@ -248,7 +239,6 @@ std::vector<IndexRow> Snapshot::load(std::string* inspect_prefix) {
     if (h.generation > generation) {
       generation = h.generation;
       best.swap(rows);
-      upgrade = legacy;
     }
   }
   degraded = valid_banks < 2 && !(generation == 1 && virgin);
@@ -260,16 +250,7 @@ std::vector<IndexRow> Snapshot::load(std::string* inspect_prefix) {
             [](auto& a, auto& b) { return a.version < b.version; });
   // Before rebuilding the free list, supersede all stale references in the
   // other file. Until this succeeds no incoming worker may reuse any extent.
-  if (!inspect_prefix) {
-    save(best);
-    // A legacy winner still occupies the other bank. Replace it only after
-    // the new generation is durable. After interruption the usual save above
-    // finishes the upgrade from the surviving new bank. No KV data is copied.
-    if (upgrade) {
-      save(best);
-      std::fprintf(stderr, "CascadeKV upgraded io_uring page snapshot tags\n");
-    }
-  }
+  if (!inspect_prefix) save(best);
 
   return best;
 }

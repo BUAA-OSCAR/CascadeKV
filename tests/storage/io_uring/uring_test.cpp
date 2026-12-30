@@ -323,7 +323,13 @@ void run(uint64_t block, uint64_t expected_piece, uint64_t last,
     Snapshot s(*page_device, 2, page_key);
     for (uint64_t tp : {1, 2, 4, 8}) {
       auto ref = Profile::pack_extent(tp, 2);
-      REQUIRE(page_device->runtime_id((tp << 32) | 2) == ref);  // Old file.
+      bool rejected = false;
+      try {
+        page_device->runtime_id((tp << 32) | 2);
+      } catch (const std::runtime_error&) {
+        rejected = true;
+      }
+      REQUIRE(rejected);
       REQUIRE(page_device->runtime_id(page_device->persistent_id(ref)) == ref);
     }
     auto invalid = [&](const std::vector<IndexRow>& rows) {

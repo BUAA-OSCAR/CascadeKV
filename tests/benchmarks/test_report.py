@@ -19,7 +19,9 @@ class Report(unittest.TestCase):
             for p in paths:
                 p.mkdir()
                 write(p / "run.json", dict(system=p.name, backend=p.name, model="m",
-                             workload="vllm_benchmark", gpus="0,1", numa_node=0, ranks=2))
+                             workload="vllm_benchmark", gpus="0,1", numa_node=0, ranks=2,
+                             accelerator="cuda", gpu_models=["A100", "A100"],
+                             cpu_affinity="2,3", initial_cache_state="cold", capacity_gib=257))
                 write(p / "engine.json", dict(kv_transfer_config={}, async_scheduling=False,
                              enable_prefix_caching=True, tensor_parallel_size=2))
                 write(p / "benchmark.json", dict(io=io))
@@ -30,23 +32,30 @@ class Report(unittest.TestCase):
                 write(p / "requests.json", rows)
                 write(p / "bandwidth.json", [dict(case=p.name, backend=p.name, phase="all",
                              read_bytes=123, ssd_gib_s=2, e2e_gib_s=1)])
-            self.assertIsNone(compare(paths)[0]["total_time_s"])
+            with self.assertRaisesRegex(FileNotFoundError, "timing.json"):
+                compare(paths)
+            for p in paths:
+                write(p / "timing.json", {"all": [1, 4_000_000_001]})
             manifest = paths[0] / "run.json"
             original = read(manifest)
-            for accelerator, model in (("hip", "MI210"), ("cuda", "A100")):
-                write(manifest, dict(original, accelerator=accelerator, gpu_models=[model]))
+            for key in ("cpu_affinity", "initial_cache_state", "capacity_gib",
+                        "accelerator", "gpu_models"):
+                write(manifest, {k: v for k, v in original.items() if k != key})
+                with self.assertRaises(ValueError, msg=key):
+                    compare(paths)
+            for accelerator, model in (("hip", "MI210"), ("cuda", "H100")):
+                write(manifest, dict(original, accelerator=accelerator, gpu_models=[model] * 2))
                 with self.assertRaisesRegex(ValueError, "placement"):
                     compare(paths)
             write(manifest, original)
-            write(paths[0] / "timing.json", {"all": [1, 4_000_000_001]})
-            timed, legacy = compare(paths)
+            timed = compare(paths)[0]
             self.assertEqual(timed["total_time_s"], 4)
             self.assertEqual(timed["workload_time_s"], 4)
-            self.assertIsNone(legacy["workload_time_s"])
             ref = root / "cascadekv"
             ref.mkdir()
             write(ref / "run.json", dict(read(paths[0] / "run.json"),
-                         system="cascadekv", backend="io_uring"))
+                         system="cascadekv", backend="io_uring", initial_committed_blocks=0))
+            shutil.copy(paths[0] / "timing.json", ref)
             engine = read(paths[0] / "engine.json")
             engine["kv_transfer_config"]["kv_connector_extra_config"] = dict(
                 async_restore=True
@@ -57,10 +66,6 @@ class Report(unittest.TestCase):
             write(ref / "requests.json", [dict(r, prefill_ms=0.75) for r in rows])
             write(ref / "bandwidth.json", [dict(case="cascadekv", backend="io_uring",
                          phase="all", read_bytes=123, ssd_gib_s=2, e2e_gib_s=1)])
-            legacy_rows = compare([ref, *paths])
-            self.assertTrue(all(r["cascadekv_gain_pct"] is None for r in legacy_rows))
-            self.assertEqual([r["capacity_gib"] for r in legacy_rows], [257] * 3)
-            # The old baseline could silently use 1 TiB despite the template.
             lmcache, mooncake = paths
             for file, field, wrong in (
                 (lmcache / "lmcache.yaml", "max_local_disk_size", 512),
@@ -74,16 +79,8 @@ class Report(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "SSD capacity"):
                         compare([ref, *paths])
                     write(file, saved)
-            for p in [ref, *paths]:
-                run = read(p / "run.json")
-                run.update(cpu_affinity="2,3", initial_cache_state="cold", capacity_gib=257)
-                if p == ref:
-                    run.update(initial_committed_blocks=0)
-                write(p / "run.json", run)
-                if p == ref:
-                    with self.assertRaisesRegex(ValueError, "CPU affinity"):
-                        compare([ref, *paths])
             result = compare([ref, *paths])
+            self.assertEqual([r["capacity_gib"] for r in result], [257] * 3)
             self.assertEqual([r["async_restore"] for r in result], [True, False, False])
             self.assertEqual([r["cascadekv_gain_pct"] for r in result], [None, 25, 25])
             self.assertEqual(result[0]["cpu_affinity"], "2,3")

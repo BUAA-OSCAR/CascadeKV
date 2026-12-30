@@ -263,10 +263,8 @@ python3 tests/hardware/cuda/uring_vllm.py /path/to/Qwen2.5-14B "$b/ckv-meta" "$T
 ### What survives a restart?
 
 Keep the pool directory intact. The `layout` file must end in
-`/uuid:<UUID>` with a version 4 UUID. The service and offline tools reject
-older pools identified by an absolute path, even at their original location.
-Leave those pools untouched. Choose a new, empty `storage_path` and
-repopulate the cache. Editing `layout` cannot convert existing snapshots.
+`/uuid:<UUID>` with a version 4 UUID. The service and offline tools use
+this UUID to identify the pool independently of its absolute path.
 
 On restart, `ckv-meta` checks `metadata/snapshot_A.dat` and
 `metadata/snapshot_B.dat` and loads the newest valid
@@ -276,11 +274,9 @@ Keep the [model and connector settings](configuration.md#connect-vllm-to-cascade
 stable, including the prefill token limit for MLA. See the
 [restart check](#5-restart-and-check-the-cache-hit) to verify recovery.
 
-**Page-layout pools with a UUID.** The first model connection upgrades
-older writer-TP tags in both snapshots in place. KV data files stay unchanged.
-If interrupted, reopen the pool with the new release to finish the upgrade.
-Keep a separate copy before upgrading if you need to run an older release
-again. Offline inspection and verification leave snapshots untouched.
+Page-layout snapshots record the physical shard count in the high byte
+of each extent reference. Invalid references in a checksum-valid snapshot
+stop recovery. Offline inspection and verification leave snapshots untouched.
 
 ### Move a KV cache pool
 
@@ -323,9 +319,13 @@ restarting the metadata service and vLLM with the same pool.
 
 ### Shared reads
 
+With matching shard counts and one rank per shard, each rank reads its own
+shard. Replicas can share a read. Splitting a wider stored shard across
+multiple ranks requires a shared read.
+
 A shared host window holds one block, with a region for each physical shard.
 Only the first rank of each [replica group](configuration.md#choose-a-model)
-writes its shard and uses private write buffers.
+writes its shard. Writers can use shared staging or private write buffers.
 With DeepSeek-V2-Lite at TP=2, 4 or 8, all GPUs hold the same MLA data.
 Only rank 0 copies it back to the host and writes it to disk.
 

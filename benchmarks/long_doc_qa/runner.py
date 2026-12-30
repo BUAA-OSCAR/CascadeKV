@@ -21,14 +21,13 @@ from .results import report
 from .service import measure, serve, setlimit, stop
 
 
-def staging_budget(out, io):
-    # Use the service's resolved total, including shared buffers. Older
-    # binaries only expose explicit budgets through the input profile.
+def staging_budget(out):
+    # Use the service's resolved total, including shared buffers.
     log = (out / "meta.log").read_text(errors="replace")
     match = re.search(r"^CascadeKV staging_budget_bytes=(\d+) ", log, re.M)
-    if match:
-        return int(match[1])
-    return io["staging_gib"] * GIB if "staging_gib" in io else None
+    if not match:
+        raise ValueError(f"missing staging_budget_bytes in {out / 'meta.log'}")
+    return int(match[1])
 
 
 def options():
@@ -171,7 +170,7 @@ def run(a, b, out):
             {
                 "base": base,
                 "limit": base + 50 * GIB,
-                "backend_pool": staging_budget(out, io)
+                "backend_pool": staging_budget(out)
                 if io
                 else (39 if b == "sg" else 48) * GIB,
                 "allowance": 50 * GIB,

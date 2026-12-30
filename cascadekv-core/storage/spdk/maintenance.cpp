@@ -23,8 +23,7 @@ void Editor::describe(const Entry& e, size_t blobs) const {
   std::printf(
       "pool=%s uuid=%s layout=%s capacity=%lu block_bytes=%lu blobs=%zu",
       e.name, hex(e.uuid).c_str(), e.layout, e.capacity, e.stride, blobs);
-  if (shared())
-    std::printf(" metadata_offset=%lu metadata_bytes=%lu", e.meta, e.bytes);
+  std::printf(" metadata_offset=%lu metadata_bytes=%lu", e.meta, e.bytes);
   std::putchar('\n');
 }
 
@@ -42,20 +41,18 @@ bool Editor::manage(size_t selected) {
                 spdk_bs_free_cluster_count(bs), orphans);
   if (cfg.action == Action::List) {
     std::printf("store_gib=%lu\n", cfg.store_gib);
-    if (shared()) {
-      size_t count = 1;
-      for (auto id : extensions) count += id != SPDK_BLOBID_INVALID;
-      std::printf("directory_version=3 metadata_blobs=%zu (including super)\n",
-                  count);
-    } else {
-      std::printf("directory_version=2 dedicated metadata blobs\n");
-    }
+    size_t count = 1;
+    for (auto id : extensions) count += id != SPDK_BLOBID_INVALID;
+    std::printf("directory_version=%u metadata_blobs=%zu (including super)\n",
+                header.version, count);
     return true;
   }
   if (maintenance) {
     // All descriptors, blob references and locations were validated above.
     // Do not free any data until both directory copies are healthy.
     if (cfg.action == Action::Audit) {
+      if (!cfg.confirm_store.empty())
+        check(cfg.confirm_store == hex(header.store), "store UUID does not match");
       check(!degraded && !orphans, "directory needs attention");
     } else {
       check(cfg.confirm_store == hex(header.store),
@@ -89,9 +86,8 @@ bool Editor::manage(size_t selected) {
 }
 
 void Editor::erase_pool(size_t selected, const std::vector<Id>& ids) {
-  const auto meta = entries.at(selected).meta;
   entries.erase(entries.begin() + selected);
-  auto retired = shared() ? detach_unused() : std::vector<Id>{meta};
+  auto retired = detach_unused();
   publish();  // Both copies must forget these IDs before ANY reclamation.
   for (auto id : ids) release(id);
   for (auto id : retired) release(id);

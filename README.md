@@ -44,8 +44,11 @@ backend below to verify cache reuse after a restart.
 
 For SGLang on CUDA, see the [external linker guide](docs/sglang.md).
 
-To share one SPDK device set across models or copy a cache between
-io_uring and SPDK, see [Offline pool management](docs/pool.md).
+For SPDK, [check device ownership](docs/pool.md#device-ownership-and-member-records)
+before binding SSDs. Use `--init-device` only on first use of dedicated devices.
+To add a model to a formatted store, [create a named pool](docs/pool.md#create-a-pool-for-each-model).
+To move cached prefixes between io_uring and SPDK, see
+[Copy and verify](docs/pool.md#copy-and-verify).
 
 ## Benchmarking
 

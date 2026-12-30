@@ -34,11 +34,10 @@ void Directory::validate_space() {
 // Descriptors and snapshots can straddle nonadjacent physical blobs.
 void Directory::transfer(const Entry& e, bool write, uint64_t off, void* data,
                          size_t n) {
-  const auto limit = shared() ? e.bytes : cluster;
-  check(off <= limit && n <= limit - off, "outside pool metadata");
-  if (shared()) off += e.meta;
+  check(off <= e.bytes && n <= e.bytes - off, "outside pool metadata");
+  off += e.meta;
   while (n) {
-    const auto id = shared() ? metadata_blob(off / cluster) : e.meta;
+    const auto id = metadata_blob(off / cluster);
     const auto bytes = std::min<uint64_t>(n, cluster - off % cluster);
     io(write, addresses.at(id) + off % cluster, data, bytes);
     off += bytes;
@@ -48,7 +47,6 @@ void Directory::transfer(const Entry& e, bool write, uint64_t off, void* data,
 }
 
 Index Directory::index_for(const Entry& e) const {
-  if (!shared()) return {{e.meta}, snapshot_offset};
   const auto begin = e.meta + snapshot_offset;
   Index index;
   index.offset = begin % cluster;

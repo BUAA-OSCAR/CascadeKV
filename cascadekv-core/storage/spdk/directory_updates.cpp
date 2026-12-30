@@ -6,7 +6,7 @@
 extern "C" uint64_t ckv_blob_first_lba(struct spdk_blob*);
 
 namespace ckv::catalog::detail {
-static UUID uuid() {
+UUID Editor::uuid() {
   UUID v{};
   check(getrandom(v.data(), v.size(), 0) == ssize_t(v.size()),
         "getrandom failed");
@@ -56,9 +56,9 @@ void Editor::publish() {
 
 void Editor::format() {
   root = allocate();
-  header.magic = root_v3;
-  header.version = 3;
-  header.store = uuid();
+  header.magic = directory_magic;
+  header.version = directory_version;
+  header.store = cfg.member_uuid == UUID{} ? uuid() : cfg.member_uuid;
   publish();
   Completion c;
   spdk_bs_set_super(bs, root, Completion::done, &c);
@@ -72,14 +72,6 @@ void Editor::format() {
 void Editor::reserve(Entry& e, uint64_t data_count) {
   const auto free = spdk_bs_free_cluster_count(bs);
   check(data_count <= free, "not enough space for pool and metadata");
-  if (!shared()) {
-    check(metadata_size(e.capacity) <= cluster,
-          "pool index exceeds metadata blob");
-    check(data_count < free && size(entries.size() + 1, 0) <= bank - page,
-          "not enough space for pool and metadata");
-    e.meta = allocate();
-    return;
-  }
   e.bytes = metadata_size(e.capacity);
   const auto limit = cfg.store_gib * cluster;
   e.meta = first_fit(e.bytes, limit);

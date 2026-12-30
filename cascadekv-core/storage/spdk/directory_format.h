@@ -13,26 +13,22 @@ using UUID = std::array<unsigned char, 16>;
 using Id = uint64_t;
 using Bytes = std::vector<unsigned char>;
 constexpr size_t page = Snapshot::page, bank = snapshot_offset;
-constexpr uint64_t root_v2 = 0x32524944564b4343ull;
-constexpr uint64_t root_v3 = 0x33524944564b4343ull;
+constexpr uint64_t directory_magic = 0x33524944564b4343ull;
+constexpr uint32_t directory_version = 3;
 
 struct Header {
   uint64_t magic, epoch;
   UUID store;
   uint32_t count, payload_crc, header_crc, version;
-  uint32_t extensions, reserved;  // v3 only
+  uint32_t extensions, reserved;
 };
 struct Entry {
   UUID uuid;
-  uint64_t
-      meta;  // v2: dedicated Blob ID. v3: byte offset in the metadata space.
+  uint64_t meta;  // Byte offset in the shared metadata space.
   uint64_t stride, capacity;
   char name[96], layout[80];
-  uint64_t bytes;  // v3 only, includes descriptor and both snapshot banks
+  uint64_t bytes;  // Includes descriptor and both snapshot banks.
 };
-constexpr size_t old_header = offsetof(Header, extensions);
-constexpr size_t old_entry = offsetof(Entry, bytes);
-static_assert(old_header == 48 && old_entry == 216);
 static_assert(sizeof(Header) == 56 && sizeof(Entry) == 224);
 
 inline size_t aligned(size_t n) {
@@ -49,27 +45,21 @@ struct Image {
   std::vector<Entry> entries;
   std::vector<Id> extensions;
 
-  bool shared() const { return header.version == 3; }
-  size_t row_size() const { return shared() ? sizeof(Entry) : old_entry; }
   size_t size(size_t count, size_t extra) const {
-    return aligned(count * row_size() + extra * sizeof(Id));
+    return aligned(count * sizeof(Entry) + extra * sizeof(Id));
   }
   uint32_t checksum() const {
     Header h = header;
     h.header_crc = 0;
-    return spdk_snapshot::crc(&h, shared() ? sizeof(h) : old_header);
+    return spdk_snapshot::crc(&h, sizeof(h));
   }
   bool read(uint64_t off, const Transfer& io) {
     std::array<unsigned char, page> buf{};
     io(false, off, buf.data(), page);
     std::memcpy(&header, buf.data(), sizeof(header));
     auto& h = header;
-    if (shared()) {
-      if (h.magic != root_v3 || h.reserved) return false;
-    } else {
-      if (h.version != 2 || h.magic != root_v2) return false;
-      h.extensions = h.reserved = 0;
-    }
+    if (h.version != directory_version || h.magic != directory_magic || h.reserved)
+      return false;
     if (!h.epoch || h.store == UUID{} || h.header_crc != checksum() ||
         size(h.count, h.extensions) > bank - page)
       return false;
@@ -78,11 +68,11 @@ struct Image {
     if (spdk_snapshot::crc(data.data(), data.size()) != h.payload_crc)
       return false;
     entries.resize(h.count);
-    for (size_t i = 0; i < entries.size(); ++i)
-      std::memcpy(&entries[i], data.data() + i * row_size(), row_size());
+    const size_t entry_bytes = entries.size() * sizeof(Entry);
+    if (entry_bytes) std::memcpy(entries.data(), data.data(), entry_bytes);
     extensions.resize(h.extensions);
     if (h.extensions)
-      std::memcpy(extensions.data(), data.data() + entries.size() * row_size(),
+      std::memcpy(extensions.data(), data.data() + entry_bytes,
                   extensions.size() * sizeof(Id));
     return true;
   }
@@ -91,10 +81,10 @@ struct Image {
               size(entries.size(), extensions.size()) <= bank - page,
           "directory full");
     Bytes payload(size(entries.size(), extensions.size()));
-    for (size_t i = 0; i < entries.size(); ++i)
-      std::memcpy(payload.data() + i * row_size(), &entries[i], row_size());
+    const size_t entry_bytes = entries.size() * sizeof(Entry);
+    if (entry_bytes) std::memcpy(payload.data(), entries.data(), entry_bytes);
     if (!extensions.empty())
-      std::memcpy(payload.data() + entries.size() * row_size(),
+      std::memcpy(payload.data() + entry_bytes,
                   extensions.data(), extensions.size() * sizeof(Id));
     ++header.epoch;
     header.count = entries.size();

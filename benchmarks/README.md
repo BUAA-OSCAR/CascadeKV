@@ -17,8 +17,8 @@ on the same workload.
   preserves the histories used for replay.
 
 Both use the same [configuration](common/config.py), [latency metrics](common/metrics.py)
-and [bandwidth accounting](common/bandwidth.py). The [SPDK device template](../examples/spdk.json)
-is also available through the compatibility symlink `benchmarks/spdk.json`.
+and [bandwidth accounting](common/bandwidth.py). Use the
+[SPDK device template](../examples/spdk.json) for raw NVMe runs.
 
 ## vLLM Benchmark and ShareGPT
 
@@ -50,7 +50,14 @@ All mounted SSD runs require at least the configured total plus 4 GiB of
 free space. For SPDK, `store_gib` describes the entire store and leaves
 the per-pool budget unchanged.
 
-Host budgets differ by system. Model weights stay on the GPU. CascadeKV
+At TP=4, CascadeKV defaults to 80 GiB of staging and the two baselines
+each budget 200 GiB across ranks. To compare at 200 GiB, set
+`"staging_gib": 200` in the benchmark's `io` object. CascadeKV counts
+shared buffers once and divides the remainder by layout. See the
+[host budget](../docs/configuration.md#set-the-host-memory-budget) for
+why this does not guarantee 50 GiB of reusable cache per rank.
+
+Model weights stay on the GPU. CascadeKV
 restores KV data asynchronously on both backends. LMCache Disk and Mooncake SSD keep
 synchronous loading. All three disable asynchronous vLLM scheduling.
 The io_uring templates use `read_qd=32`. SPDK benchmarks use `read_qd=4`
@@ -206,6 +213,12 @@ Install [SPDK tools](../docs/spdk.md#1-build-and-install) with `ckv-meta` and
 `ckv-pool` in the same directory on `PATH`, or set `CKV_PREFIX` to their
 installation prefix. Stop other users of these devices first.
 
+`--spdk-profile` takes only the device settings in `examples/spdk.json`.
+Include `devices`, `offset_mib`, `shm_id`, `allow_raw_nvme` and `read_priority`.
+Only `store_gib` and `pool_name` are optional additions. Keep model, CPU
+and memory settings in the benchmark `--config` file. The
+[Long Doc QA runner](long_doc_qa/README.md#spdk) uses a full service profile.
+
 ```bash
 mkdir -p "$work/spdk"
 cp examples/spdk.json "$work/spdk/devices.json"
@@ -235,8 +248,7 @@ bash "$ex/run-vllm.sh" "${raw[@]}" --create-pool --output "$work/spdk-first"
 
 To reopen the same named pool, omit the flag. The runner records
 `create_pool` separately from the recovered block count. A reopened pool
-can still be empty. SPDK benchmarks require a named pool. Old single-pool
-stores cannot be reopened or imported with the current tools.
+can still be empty. SPDK benchmarks require a named pool.
 
 ```bash
 bash "$ex/run-vllm.sh" "${raw[@]}" --output "$work/spdk-repeat"
@@ -256,22 +268,21 @@ stores the raw monotonic clock readings in nanoseconds.
   10-second pause and any setup between phases. Use `workload_time_s`
   to compare the two phases combined without that gap.
 
-Older runs without `timing.json` have blank duration columns in the CSV.
+The report requires `timing.json` and the recorded accelerator and GPU models.
 `summary.json` also contains mean engine timings and an input hash.
 `requests.json` contains per-request measurements. `bandwidth.json`
 reports active transfer rates by phase. The CSV report checks the
 model path, engine settings, GPU and CPU placement, loading mode
 and exact prompt hashes before combining results. It labels each row
 with `async_restore` and reports `read_qd` and `pool_name` when recorded.
-Compare older synchronous CascadeKV runs separately from asynchronous ones.
+Compare synchronous and asynchronous CascadeKV runs separately.
 
 Successful runs record these checks in `run.json`, `summary.json` and the CSV.
 
 - `capacity_gib` is the configured SSD budget across all ranks. The report
   checks it against `benchmark.json` and the generated `io.json` for CascadeKV,
   `lmcache.yaml` for LMCache Disk or `offload.json` for Mooncake SSD.
-  Keep these files with older results, too. If `run.json` lacks the budget,
-  the report verifies it from the saved configurations.
+  Keep these files together with `run.json` for verification.
 - `cpu_affinity` lists the CPUs available to the offline worker at startup
   or the ShareGPT server after its health check. Both runners check the
   effective Linux affinity against the `numactl` mask before issuing requests.
@@ -284,9 +295,8 @@ Successful runs record these checks in `run.json`, `summary.json` and the CSV.
   A populated pool does not guarantee hits for the current prompts.
 
 The report rejects unequal SSD budgets, inconsistent backend limits,
-different CPU lists, different initial block counts and mixtures of
-verified and older CPU or cache records. Older runs can be listed together
-with blank placement, cache and gain fields. Check memory budgets separately.
+different CPU lists, different initial block counts and missing placement
+or cache records. Check host memory budgets separately.
 Even equal block counts cannot establish that two pools contain the same keys.
 
 With one CascadeKV run and verified conditions,

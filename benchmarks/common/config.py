@@ -19,8 +19,8 @@ EXAMPLES = {
 def select_storage(cfg, spdk=None, *, model="qwen2.5", workload="vllm_benchmark"):
     """Resolve storage without changing the workload or staging budget."""
     io = cfg["io"].copy()
-    io.pop("chunk_sizing", None)
-    io.pop("auto_calibrate", None)
+    if "chunk_sizing" in io or "auto_calibrate" in io:
+        raise ValueError("put offline measurements in calibration.json beside the profile")
     if spdk is not None:
         required = {"devices", "offset_mib", "shm_id", "allow_raw_nvme", "read_priority"}
         optional = {"pool_name", "store_gib"}

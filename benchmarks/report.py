@@ -16,9 +16,6 @@ from benchmarks.common.metrics import summarize
 
 
 def conditions(run, root):
-    fields = ("cpu_affinity", "initial_cache_state", "initial_committed_blocks")
-    if not any(name in run for name in fields):
-        return None  # Historical results have no verified placement or cache state.
     mask = run.get("cpu_affinity")
     if not isinstance(mask, str) or not all(cpu.isdecimal() for cpu in mask.split(",")):
         raise ValueError(f"missing or invalid CPU affinity in {root}")
@@ -36,8 +33,7 @@ def check_capacity(root, run, io, engine, profile):
     """Cross-check the requested budget against the generated backend settings."""
     gib = capacity_gib(io)
     ranks = io["ranks"]
-    # Older baseline runs can have a fixed disk limit despite a custom benchmark.json.
-    recorded = run.get("capacity_gib", gib)
+    recorded = run.get("capacity_gib")
     if (type(recorded) is not int or recorded != gib or run.get("ranks") != ranks
             or engine.get("tensor_parallel_size") != ranks):
         raise ValueError(f"inconsistent SSD capacity or rank count in {root}")
@@ -88,15 +84,18 @@ def compare(roots):
         reference_capacity = gib
         if engine["async_scheduling"] or not engine["enable_prefix_caching"]:
             raise ValueError(f"expected synchronous scheduling and prefix caching in {root}")
-        timing = root / "timing.json"
         summary = summarize(read(root / "requests.json"), run["workload"],
-                            read(timing) if timing.exists() else None)
+                            read(root / "timing.json"))
         observed = conditions(run, root)
         if reference is not None and observed != reference_conditions:
             raise ValueError(f"CPU affinity or initial cache state differs in {root}")
         reference_conditions = observed
-        accelerator = run.get("accelerator", "cuda")
-        models = run.get("gpu_models", [])
+        accelerator = run.get("accelerator")
+        models = run.get("gpu_models")
+        if (accelerator not in ("cuda", "hip") or not isinstance(models, list)
+                or len(models) != run["ranks"]
+                or not all(isinstance(m, str) and m.strip() for m in models)):
+            raise ValueError(f"missing or invalid accelerator placement in {root}")
         key = (accelerator, models, run["model"], run["workload"], run["gpus"], run["numa_node"],
                cfg["io"]["cores"], cfg["io"]["snapshot_core"], engine, summary["inputs"])
         if reference is not None and key != reference:
@@ -113,9 +112,9 @@ def compare(roots):
                                 accelerator=accelerator, gpu_models="|".join(models),
                                 system=system, backend=run["backend"], phase=phase,
                                 async_restore=async_restore, read_qd=run.get("read_qd"),
-                                capacity_gib=gib, cpu_affinity=run.get("cpu_affinity"),
+                                capacity_gib=gib, cpu_affinity=run["cpu_affinity"],
                                 pool_name=run.get("pool_name"), create_pool=run.get("create_pool"),
-                                initial_cache_state=run.get("initial_cache_state"),
+                                initial_cache_state=run["initial_cache_state"],
                                 initial_committed_blocks=run.get("initial_committed_blocks"),
                                 **summary["phases"][phase], read_bytes=b["read_bytes"],
                                 ssd_gib_s=b["ssd_gib_s"], e2e_gib_s=b["e2e_gib_s"],
@@ -126,10 +125,9 @@ def compare(roots):
     for row in records:
         refs = [r["prefill_ms"] for r in records if r["system"] == "cascadekv"
                 and r["phase"] == row["phase"]]
-        verified = row["cpu_affinity"] is not None
         row["cascadekv_gain_pct"] = (
             round(100 * (1 - refs[0] / row["prefill_ms"]), 3)
-            if verified and row["system"] != "cascadekv" and len(refs) == 1 else None
+            if row["system"] != "cascadekv" and len(refs) == 1 else None
         )
     return records
 

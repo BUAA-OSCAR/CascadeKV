@@ -121,7 +121,10 @@ it uses 1 MiB chunks capped at one KV block. No phase runs calibration.
 ### SPDK
 
 Use an [already formatted named store](../../docs/pool.md#prepare-a-named-spdk-store).
-Pass a TP=1 **pool** profile with capacity, PCI addresses, offset, CPU
+Pass a full TP=1 **pool** profile to `--io-config`. Set `"backend": "spdk"`
+and `"allow_raw_nvme": true` after verifying the dedicated devices.
+The device-only template for `--spdk-profile` lacks the required service
+settings. Include capacity, PCI addresses, offset, CPU
 placement, read priority and shared memory ID. Omit `store_gib` to use
 the recorded size. If specified, it must match. `--pool-name` overrides
 the profile's name. For all three phases the runner sets SPDK `read_qd`
@@ -216,6 +219,11 @@ python3 benchmarks/long_doc_qa/report.py \
   > /tmp/qa-s3/longqa-results.json
 ```
 
+Keep the complete run directory. The report reads the phase and device
+list from `parameters.json`, the accelerator and GPU model from `launch.json`
+and the effective CascadeKV queue depth from `io.json`. The runner records
+the staging budget reported by `ckv-meta` in `budget.json`.
+
 The report checks the workload version, request counts, concurrency, input
 order and backend settings. TTFT includes server queueing after a client
 slot opens. RPS uses the measured query round. P95 uses nearest rank.
@@ -240,5 +248,5 @@ See the [host tests](../../tests/README.md#python-tests) for offline coverage.
 `benchmarks/long_doc_qa/long_doc_qa.py`, [Apache 2.0](../../LICENSE)).
 The only functional edit escapes percent signs in help text. The original
 file SHA-256 was `a998c801937023d804d2293da314e39fc71e6b68ecedccde5e3b11adeb251d6c`.
-The wrapper records the current file digest in `parameters.json`. Verify
-historical and new runs separately because their script digests differ.
+The wrapper records the file digest in `parameters.json`. Compare only
+runs with the same script digest.

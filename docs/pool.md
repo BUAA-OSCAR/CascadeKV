@@ -10,7 +10,8 @@ but only one service can use the device set at a time.
 | Keep several models on the same SPDK devices | [Prepare a named store](#prepare-a-named-spdk-store) |
 | Copy a pool to another backend | [Copy and verify](#copy-and-verify) |
 | Add missing prefixes to a populated pool | [Merge into an existing pool](#merge-into-an-existing-pool) |
-| Check a store or recover from an interruption | [Recovery and checks](#recovery-and-checks) |
+| Check device membership or recover from an interrupted format | [Member checks](#check-and-repair-member-records) |
+| Check a pool or recover from an interrupted copy | [Recovery and checks](#recovery-and-checks) |
 
 Wait for the last checkpoint, then stop the workers and `ckv-meta` on both
 sides. Keep the source until verification passes and a request hits the
@@ -26,7 +27,8 @@ to exercise copies with a simulated SPDK device.
 Both [SPDK](spdk.md) and [io_uring](io_uring.md) include `ckv-pool`,
 `ckv-mkfs`, `ckv-fsck` and the helper for the selected backend. For work
 on a single backend, use the tools in its installation's `bin` directory.
-Only SPDK uses `ckv-mkfs` to format a named store.
+Only SPDK uses `ckv-mkfs`. It formats an entire Blobstore. Use
+`ckv-pool create` to add a named model pool to an existing store.
 
 For cross-backend copies, use helpers built from the same revision.
 If you already installed both backends, pass the other installation's
@@ -47,7 +49,7 @@ for the examples below.
 
 ## Prepare a named SPDK store
 
-For a new store, use a dedicated range on one SSD or a striped set. An example
+For a new store, use one dedicated SSD or a striped set of dedicated SSDs. An example
 `store.json` for the offline tools is shown below. Substitute your device
 addresses, interval, CPU and SPDK shared memory group.
 
@@ -63,11 +65,15 @@ addresses, interval, CPU and SPDK shared memory group.
 }
 ```
 
-By default, `ckv-mkfs` uses the space available from `offset_mib` on
-each drive. Use zero only for a dedicated, blank device. With multiple
+Reserve 1 MiB at each end of every namespace for membership. For
+`offset_mib: 0`, stripe data starts at 1 MiB. A positive offset retains
+its exact position. Keep the configured value unchanged on reopen even
+when two values map to the same byte position. With multiple
 drives, the smallest remaining space determines how many full 128 KiB
 stripes each drive can contribute. The total rounds down to whole GiB
 and is capped at 64 TiB. A store needs at least 4 GiB.
+Even a nonzero `offset_mib` leaves the member records at the physical ends
+of the namespace. It does not protect an existing partition table or RAID.
 
 To reserve a smaller range, set `store_gib` to the **total** across
 all drives, including metadata. For example, `"store_gib": 256` on two
@@ -80,33 +86,164 @@ checks the recorded size and never expands the store. If specified,
 `ckv-pool list`.
 
 > [!WARNING]
-> Formatting can destroy data. Verify the full range on every device.
-> Use only a dedicated, unused range. The tool reads the entire proposed
-> range and refuses nonzero data. It also checks for partition signatures
-> and earlier MiB-aligned SPDK headers. An earlier header uses the full
-> store size as a conservative bound and may exclude extra space on a stripe.
+> Formatting can destroy data. Use dedicated namespaces with both ends
+> free. Never use a member of an active or stopped RAID, an unmounted file
+> system, or a device with unknown allocation history. An all-zero region
+> can still belong to a different application.
 
-If you already have a named store, run
-`build/spdk/ckv-pool list --config store.json` and skip both `ckv-mkfs`
-commands below.
+#### Device ownership and member records
 
-For a new store, run a read-only preflight first. For striped stores, a secondary member may
-have no header. Pass every known overlapping-device store profile with
-`--protect existing.json` on **both** commands. This checks half-open ranges
-on each shared member. For protection, an omitted `store_gib` covers
-the rest of that drive. A clean scan cannot prove that a zero-filled area
-is unallocated. Creation repeats the scan while holding the device locks.
+Each device stores a 4 KiB member directory at byte 0 and a second copy in
+the final complete 4 KiB page of each namespace. Both copies
+contain a generation, CRC, SSD serial, namespace ID, PCI address and up
+to 71 ranges. Each range records the store UUID, stripe placement, member
+index and count, size and layout checksum. All members must agree. Keep
+the addresses in canonical lowercase PCI format and preserve their order.
+
+Fast formatting checks fixed locations under the device locks. It checks
+common partition, filesystem, RAID and Blobstore signatures, validates
+the member directories and excludes overlapping ranges. First use also
+checks that both reserved regions are blank. New stores require a blank
+4 KiB superblock location. Existing payload bytes elsewhere are not
+scanned by default and can be overwritten during later use.
+
+Specify a single `--config` and at most one `--confirm-store`. Repeat
+`--protect` to exclude several stores. The CLI rejects duplicate JSON
+keys in the target and protected profiles. Pass `--dry-run` on the command
+line. Putting `dry_run` or other mkfs switches in the target JSON is an
+error. Check the reported device count, offset and size before formatting.
+
+Use `--init-device` only to claim a set of dedicated, unregistered devices.
+This asserts ownership of the devices, including any space outside the
+first store. Blank records alone cannot establish ownership. The command
+refuses a mix of registered and unregistered members. Never use it to
+reopen or repair a store.
+
+For an additional check, append `--check-zero` to both preflight and
+creation. This reads all unregistered space up to the end of the proposed
+range on each drive, including gaps before the range, and rejects nonzero
+data. The scan can be slow. It cannot prove ownership and does not replace
+`--init-device`. Neither option can be used with `--force`.
+
+Two separate 4 KiB generation records live 512 KiB from each end (the
+end is rounded down to 4 KiB). They bind the generation, directory CRC and
+namespace capacity. Updating a member writes and reads back the tail
+directory, tail generation record, head directory and head generation
+record in that order. Each NVMe write uses FUA. Generation numbers are
+local to a namespace. The same store can share its members with different
+neighbors. The two copies on a member must agree in normal operation.
+A rollback of both directory pages is detected if a newer generation
+record survives. Rolling back all four records together cannot be detected
+from these records alone.
+
+#### Format a store
+
+Registered ranges are checked automatically. For extra exclusions, pass
+`--protect existing.json` for each known range on both preview and creation.
+The helper compares intervals on every shared device. For this comparison,
+an omitted `store_gib` extends to the end of the device. Set explicit sizes
+when reserving several ranges. A protected profile cannot authorize
+overwriting a registered range.
+
+**First use on dedicated devices.** Preview the proposed placement.
 
 ```bash
-build/spdk/ckv-mkfs --config store.json --dry-run
+build/spdk/ckv-mkfs --config store.json --init-device --dry-run
 ```
 
-Run once on the new range, then list the empty store.
+Check the device order in the profile and the reported count, offset and
+size. After a successful preview, initialize once and record the store UUID.
 
 ```bash
-build/spdk/ckv-mkfs --config store.json --create-blobstore
+build/spdk/ckv-mkfs --config store.json --init-device
 "${pool[@]}" list --config store.json
 ```
+
+**Additional store on already registered devices.** Specify the new offset
+and size in a separate profile. Omit `--init-device`. If the first store used
+automatic sizing, check that a disjoint range actually fits.
+
+```bash
+build/spdk/ckv-mkfs --config another.json --dry-run
+```
+
+After checking the preview, create the additional store.
+
+```bash
+build/spdk/ckv-mkfs --config another.json
+```
+
+A mkfs preview takes exclusive access and runs the preflight checks without
+writing, even with `--init-device`, `--force` or `--discard`. A benchmark
+preview only resolves settings and never opens the devices.
+
+#### Replace an existing store
+
+Replacing a store destroys **every pool** in it. Run
+`build/spdk/ckv-pool list --config store.json` and compare the `store=`
+value with your records. Set `STORE_UUID` to that 32-character hex value.
+The `uuid=` on a pool line identifies only that model pool.
+
+```bash
+build/spdk/ckv-mkfs --config store.json --force --confirm-store "$STORE_UUID" --dry-run
+```
+
+Proceed only after verifying the preview and backing up any data you need.
+
+```bash
+build/spdk/ckv-mkfs --config store.json --force --confirm-store "$STORE_UUID"
+```
+
+- `-f` / `--force` requires matching membership, a healthy catalog and
+  the current store UUID. A successful rebuild generates a new UUID.
+- Both creation and replacement first persist pending records, then
+  initialize and audit the store before marking all copies committed.
+  A pending range blocks formatting on that member. Other committed
+  ranges can still open if the directory and generation copies agree.
+- `--discard` requests NVMe deallocation of the selected stripes before
+  initialization. This is destructive and can take time. It is disabled by
+  default and does not guarantee secure erasure. A device error can leave
+  a partially discarded range.
+
+#### Check and repair member records
+
+Stop all users of the affected devices. Inspect the correct store profile
+and compare the current and previous UUIDs with your records. The check
+is read-only and returns a failure status when repair is required.
+
+```bash
+build/spdk/ckv-fsck --config store.json --check-members
+```
+
+If all members are healthy, skip repair. For a damaged copy or pending
+update, first identify the recoverable store as described below. Set
+`STORE_UUID` to its verified UUID before running the repair.
+
+```bash
+build/spdk/ckv-fsck --config store.json --repair-members --confirm-store "$STORE_UUID"
+build/spdk/ckv-fsck --config store.json --check-members
+build/spdk/ckv-fsck --config store.json --store-only
+```
+
+Repair requires at least one valid generation record per drive and a
+directory matching the newest valid generation and checksum. It validates
+identity, geometry and every member, then audits the actual Blobstore
+through a read-only overlay before writing. For a pending replacement,
+use the previous UUID if the old catalog is intact, or the new UUID if the
+new catalog is complete. A wrong UUID never authorizes repair. Repair
+restores missing replicas and finishes eligible pending records. It does
+not issue discard, create a store, or change pool data. The separate
+`--repair` operation repairs catalog mirrors.
+
+If an older generation record conflicts with a newer valid directory that
+might contain other stores, stop and preserve both copies. Repair rewrites
+the member directory for the entire device. An audit of one store alone
+cannot establish the ownership of every other range.
+
+If both directories are lost, both generation records are invalid, the
+membership is incomplete, or neither catalog passes audit, stop. Preserve
+the devices for recovery from a verified backup. An interrupted first
+creation without a complete catalog is one such case.
 
 ### Create a pool for each model
 
@@ -130,18 +267,12 @@ Creation preallocates enough 1 GiB data blobs to hold complete KV blocks.
 Allow extra space for Blobstore metadata, pool snapshots and the unused
 tail of each data blob. A pool's KV capacity stays fixed after creation.
 
-Check `directory_version` in the output of `ckv-pool list`.
+The first 2 MiB of the 1 GiB super blob hold two copies of the pool
+directory. Pools share the remaining space for descriptors and snapshots.
+Creation allocates more 1 GiB blobs as needed. One pool can span several
+blobs.
 
-- **Version 3** is the default for newly formatted stores. The first
-  2 MiB of the 1 GiB super blob holds two directory copies. Pools share
-  the remaining space for descriptors and snapshots. Creation allocates
-  more 1 GiB blobs as needed. One pool can span several blobs.
-- **Version 2** stores keep a dedicated metadata blob per pool, even
-  when you create another pool. Opening a store never converts it. To
-  move to version 3, [copy and verify](#copy-and-verify) each pool on a
-  separate, newly formatted store. Older tools cannot open version 3.
-
-For version 3, `metadata_blobs` includes the super blob. Each pool's
+In `ckv-pool list`, `metadata_blobs` includes the super blob. Each pool's
 `metadata_offset` and `metadata_bytes` describe its reserved range in
 the shared metadata space, in bytes. The reservation covers a 1 MiB
 descriptor area, two snapshot headers and two banks of 144 bytes per
@@ -163,8 +294,7 @@ still determine whether prefixes can be reused.
 ## Copy and verify
 
 Every io_uring source or destination must use a [UUID-based
-pool](io_uring.md#what-survives-a-restart). The offline tools cannot read
-or convert older path-based pools, even at the original path.
+pool](io_uring.md#what-survives-a-restart).
 
 Use model service profiles for both endpoints. Keep the same model, KV
 layout and data type. Point `dst` at a newly created, unused pool. If it
@@ -246,11 +376,11 @@ At startup, CascadeKV walks the data blobs in descriptor order to map each
 extent to its Blob ID and byte offset. Only entries in the committed
 snapshot are cache hits. Unused space in a partially filled blob stays free.
 
-Restart the metadata service and all workers together when changing
-versions. The shared 64-bit reference contains the physical shard count in the high
+The shared 64-bit reference contains the physical shard count in the high
 8 bits (zero for MLA) and a one-based extent ID in the low 32 bits. The intervening
-24 bits must be zero. SPDK Blob IDs retain their full 64 bits. The file
-backend also reads older snapshots with a 32-bit writer tag.
+24 bits must be zero. The file backend persists this reference directly.
+SPDK stores the shard count separately from the extent ID. SPDK Blob IDs
+retain their full 64 bits.
 
 File-to-file copies need disjoint directories. SPDK-to-SPDK copies need
 disjoint devices, different `shm_id` values and different snapshot cores.
@@ -289,15 +419,14 @@ build/spdk/ckv-fsck --config qwen-spdk.json
 - SPDK model profiles require a valid `pool_name` for service, calibration,
   inspection, copy and verification. Store-level operations such as
   `ckv-mkfs`, `ckv-pool list` and `ckv-fsck` can use a store-only profile.
-  The old single-pool format is unsupported as both source and destination.
-  Adding a name cannot convert it. Keep any old data on its original range
-  and provision named pools on separate unused space.
 
 ### Repair a named SPDK store
 
-Stop all workers and the service. Run `ckv-fsck --config store.json` and
-inspect the pool list. Confirm the store UUID from your records. If one
-directory copy is damaged or stale, rebuild it from the newest valid copy.
+Stop all workers and the service. Run `build/spdk/ckv-fsck --config store.json`
+and `build/spdk/ckv-pool list --config store.json`. Set `STORE_UUID` to the
+verified `store=` value. If one pool directory copy is damaged or stale,
+rebuild it from the newest valid copy. For device membership errors, use
+the [member checks](#check-and-repair-member-records) first.
 
 ```bash
 build/spdk/ckv-fsck --config store.json --repair --confirm-store "$STORE_UUID"
@@ -311,7 +440,8 @@ before freeing space. A missing pool may still have recoverable blobs.
 
 Reclamation permanently deletes all unreachable blobs. It requires two
 healthy directory copies, the store UUID and the exact positive count from
-the latest check. Skip this step if the count is zero.
+the latest check. Set `COUNT` to the reported `orphans=` value. Skip this
+step if the count is zero.
 
 ```bash
 build/spdk/ckv-fsck --config store.json --reclaim-orphans "$COUNT" --confirm-store "$STORE_UUID"

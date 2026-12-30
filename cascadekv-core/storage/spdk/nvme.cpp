@@ -9,6 +9,7 @@
 #include "claims.h"
 #include "ckv/snapshot.h"
 #include "blob.h"
+#include "member.h"
 #ifdef CKV_POOL_OFFLINE
 #include "offline.h"
 #include "format_guard.h"
@@ -167,10 +168,43 @@ struct ckv_io final : ckv::BlobDisk {
     int i = self.index(id);
     if (i >= 0) self.drives[i].ctrl = ctrl;
   }
+  uint64_t capacity(size_t i) const {
+    return spdk_nvme_ns_get_size(drives.at(i).ns);
+  }
+  std::string serial(size_t i) const {
+    auto* data = spdk_nvme_ctrlr_get_data(drives.at(i).ctrl);
+    return {reinterpret_cast<const char*>(data->sn), sizeof(data->sn)};
+  }
+  void member_io(bool write, size_t i, uint64_t pos, void* data, size_t bytes) {
+    auto& d = drives.at(i);
+    auto size = spdk_nvme_ns_get_size(d.ns);
+    if (pos > size || bytes > size - pos || pos % d.sector || bytes % d.sector)
+      throw std::runtime_error("invalid namespace access");
+    auto* q = write ? d.write : d.read;
+    auto fn = write ? spdk_nvme_ns_cmd_write : spdk_nvme_ns_cmd_read;
+    while (bytes) {
+      auto n = std::min<size_t>(d.limit, bytes);
+      Cmd cmd{};
+      cmd.pending = 1;
+      if (fn(d.ns, q, data, pos / d.sector, n / d.sector, complete, &cmd,
+             write ? SPDK_NVME_IO_FLAGS_FORCE_UNIT_ACCESS : 0))
+        throw std::runtime_error("member I/O submission failed");
+      while (cmd.pending) {
+        if (spdk_nvme_qpair_process_completions(q, 0) < 0) {
+          release_qpairs();
+          throw std::runtime_error("member queue failed");
+        }
+      }
+      if (cmd.error) throw std::runtime_error("member I/O failed");
+      pos += n;
+      bytes -= n;
+      data = static_cast<char*>(data) + n;
+    }
+  }
   template <bool media_only = false>
   void init(const ckv::Profile& profile, int worker, const char* pool,
             bool offline = false) {
-    // Raw creation must go through OfflinePool's exclusive blank-range scan.
+    // Raw creation must go through OfflinePool's exclusive signature checks.
     if (!media_only && profile.formatting())
       throw std::invalid_argument("Blobstore creation requires offline pool tools");
     cfg = profile;
@@ -222,19 +256,16 @@ struct ckv_io final : ckv::BlobDisk {
         throw std::runtime_error("no active namespace 1");
       smallest = std::min<uint64_t>(smallest, spdk_nvme_ns_get_size(d.ns));
     }
-    ckv::size_named_store(cfg, smallest);
-    const auto needed = ckv::BlobPool::size(cfg);
+
     for (auto& d : drives) {
       d.sector = spdk_nvme_ns_get_sector_size(d.ns);
       d.limit = std::min<uint32_t>(spdk_nvme_ns_get_max_io_xfer_size(d.ns),
                                    ckv::stripe);
-      auto per_disk =
-          ((needed - 1) / ckv::stripe / drives.size() + 1) * ckv::stripe;
       d.start = cfg.offset_bytes;
       auto size = spdk_nvme_ns_get_size(d.ns);
       if (!d.sector || 4096 % d.sector || d.limit < 4096 ||
           d.limit % d.sector || spdk_nvme_ns_get_md_size(d.ns) ||
-          d.start > size || per_disk > size - d.start)
+          d.start > size || size < ckv::member::prefix)
         throw std::runtime_error(
             "incompatible NVMe range, sector size or metadata");
       auto mode = spdk_nvme_ctrlr_get_regs_cc(d.ctrl).bits.ams;
@@ -253,6 +284,19 @@ struct ckv_io final : ckv::BlobDisk {
         d.write = d.read;
       if (!d.read || !d.write)
         throw std::runtime_error("cannot allocate NVMe queues");
+    }
+    std::unique_ptr<void, decltype(&spdk_dma_free)> buf(
+        spdk_dma_malloc(4096, 4096, nullptr), spdk_dma_free);
+    if (!buf) throw std::bad_alloc();
+    const auto origin = ckv::member::resolve(cfg, *this, buf.get());
+    if (cfg.member_uuid == ckv::catalog::UUID{})
+      ckv::member::size_store(cfg, smallest);
+    for (size_t i = 0; i < drives.size(); ++i) {
+      auto& d = drives[i];
+      d.start = origin;
+      const auto end = ckv::member::limit(capacity(i));
+      if (origin >= end || ckv::member::length(cfg, i) > end - origin)
+        throw std::runtime_error("store exceeds namespace");
     }
     // The offline tool supplies its own BlobDisk to isolate metadata writes.
     if constexpr (media_only) return;
@@ -523,16 +567,70 @@ std::unique_ptr<OfflineMedia> open_media(Profile& cfg) {
       auto name = "shared-transfer-" + std::to_string(getpid());
       io.init<true>(cfg, -1, name.c_str());
     }
-    void check_prefix(void* page) override {
-      // This helper owns all qpairs exclusively. Only issue reads here.
+    uint64_t capacity(size_t i) const override {
+      return spdk_nvme_ns_get_size(io.drives.at(i).ns);
+    }
+    std::string serial(size_t i) const override { return io.serial(i); }
+    void member_io(bool write, size_t i, uint64_t pos, void* data, size_t n) override {
+      io.member_io(write, i, pos, data, n);
+    }
+    void check_members(void* buffer) override {
+      auto* p = static_cast<unsigned char*>(buffer);
       for (size_t i = 0; i < io.drives.size(); ++i) {
         auto& d = io.drives[i];
-        const auto start = d.start;
-        for (uint64_t pos = 0; pos < start; pos += 1ull << 20) {
-          d.start = pos;
-          transfer(false, i * stripe, page, 4096);
-          d.start = start;
-          check_prior_header(page, pos, start);
+        if (io.cfg.discard &&
+            !(spdk_nvme_ns_get_flags(d.ns) & SPDK_NVME_NS_DEALLOCATE_SUPPORTED))
+          throw std::runtime_error("NVMe deallocate is unsupported");
+        member_io(false, i, 0, buffer, stripe);
+        if (std::memcmp(p, &member::signature, sizeof(member::signature)))
+          check_signatures(p);
+        if (!std::memcmp(p, "SPDKBLOB", 8))
+          throw std::runtime_error("unregistered SPDK Blobstore");
+        if (i) {
+          member_io(false, i, d.start, buffer, stripe);
+          check_signatures(p);
+          if (!std::memcmp(p, "SPDKBLOB", 8))
+            throw std::runtime_error("unexpected SPDK header on secondary member");
+        }
+        member_io(false, i, capacity(i) - stripe, buffer, stripe);
+        if (!std::memcmp(p + stripe - d.sector, "EFI PART", 8))
+          throw std::runtime_error("backup GPT: refusing mkfs");
+        // Linux MD 1.0 and 0.90 place their superblock near the end.
+        // The last page belongs to CascadeKV on an initialized namespace.
+        const auto tail = member::mirror(capacity(i)) - (capacity(i) - stripe);
+        for (size_t off = 0; off < stripe; off += 512) {
+          if (off >= tail && off < tail + sizeof(member::Page) &&
+              !std::memcmp(p + tail, &member::signature, sizeof(member::signature)))
+            continue;
+          if (!std::memcmp(p + off, "\xfc\x4e\x2b\xa9", 4))
+            throw std::runtime_error("RAID signature: refusing mkfs");
+        }
+      }
+    }
+    void discard_range() override {
+      for (size_t i = 0; i < io.drives.size(); ++i) {
+        auto& d = io.drives[i];
+        // The final stripe group need not be full. Never round up every drive.
+        uint64_t left = member::length(io.cfg, i) / d.sector;
+        spdk_nvme_dsm_range range{};
+        range.starting_lba = d.start / d.sector;
+        while (left) {
+          range.length = std::min<uint64_t>(left, (256u << 20) / d.sector);
+          nvme::Cmd cmd{};
+          cmd.pending = 1;
+          if (spdk_nvme_ns_cmd_dataset_management(
+                  d.ns, d.write, SPDK_NVME_DSM_ATTR_DEALLOCATE, &range, 1,
+                  complete, &cmd))
+            throw std::runtime_error("NVMe discard submission failed");
+          while (cmd.pending) {
+            if (spdk_nvme_qpair_process_completions(d.write, 0) < 0) {
+              io.release_qpairs();
+              throw std::runtime_error("NVMe discard queue failed");
+            }
+          }
+          if (cmd.error) throw std::runtime_error("NVMe discard failed");
+          range.starting_lba += range.length;
+          left -= range.length;
         }
       }
     }
@@ -555,6 +653,7 @@ std::unique_ptr<OfflineMedia> open_media(Profile& cfg) {
   };
   auto media = std::make_unique<NvmeMedia>(cfg);
   cfg.store_gib = media->io.cfg.store_gib;
+  cfg.member_uuid = media->io.cfg.member_uuid;
   return media;
 }
 #endif

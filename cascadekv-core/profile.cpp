@@ -95,6 +95,8 @@ Profile Profile::load(const char* path) {
 }
 
 Profile Profile::from_config(Config cfg, const char* path) {
+  if (cfg.has("chunk_sizing") || cfg.has("auto_calibrate"))
+    throw std::invalid_argument("put offline measurements in calibration.json beside the profile");
   Profile p{};
   p.resolve_kv(cfg);
   if (cfg.has("read_qd")) p.read_qd = cfg.number("read_qd", max_qd);
@@ -102,7 +104,7 @@ Profile Profile::from_config(Config cfg, const char* path) {
   if (cfg.has("index_path"))
     throw std::invalid_argument("index_path is unsupported");
   if (cfg.has("create_blobstore"))
-    throw std::invalid_argument("create_blobstore is a one-time CLI option");
+    throw std::invalid_argument("use ckv-mkfs offline to format a store");
   p.snapshot_core = cfg.number("snapshot_core", 1023, 0);
   if (cfg.has("snapshot_interval_ms"))
     p.snapshot_interval_ms = cfg.number("snapshot_interval_ms", INT32_MAX);

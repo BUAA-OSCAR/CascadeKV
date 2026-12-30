@@ -8,9 +8,13 @@ Profile store_profile(Config);
 // Both paths use the real Blobstore, blob map, snapshot codec and copier.
 struct OfflineMedia {
   virtual ~OfflineMedia() = default;
-  // Inspect prior MiB-aligned CKV headers on each physical namespace.
-  // Test images represent only the requested range, without a prefix.
-  virtual void check_prefix(void*) = 0;
+  virtual uint64_t capacity(size_t i) const = 0;
+  virtual std::string serial(size_t i) const = 0;
+  virtual void member_io(bool write, size_t i, uint64_t offset, void* dma,
+                         size_t bytes) = 0;
+  virtual void check_blank(size_t i, uint64_t begin, uint64_t end, void* dma);
+  virtual void check_members(void*) {}
+  virtual void discard_range() = 0;
   virtual void transfer(bool write, uint64_t logical, void* dma, size_t n) = 0;
 };
 std::unique_ptr<OfflineMedia> open_media(Profile&);

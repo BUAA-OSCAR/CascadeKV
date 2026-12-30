@@ -136,7 +136,7 @@ void lifecycle() {
   std::filesystem::remove_all(folder);
   check(!load.sizing.ssd_count && !load.formatting());
   auto fresh = load;
-  fresh.action = Profile::Action::Format;  // Simulate the offline tool after its scan.
+  fresh.action = Profile::Action::Format;
 
   std::array<char, 4096 * 5> media{};
   std::array<char, 4096> buf{};

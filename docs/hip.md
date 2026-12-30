@@ -8,7 +8,7 @@ cache on MI210, stopped vLLM and the metadata service, and reopened
 the pool in new processes. The tests covered prefixes of 512, 1,024,
 2,048 and 32,768 tokens. Multi-GPU HIP has not been validated.
 
-### Reopen an MI210 pool on A100
+## Reopen an MI210 pool on A100
 
 At TP=1 the A100 worker also restored all four prefixes written by MI210
 for both models on both backends. These checks used BF16, 16-token pages,
@@ -66,8 +66,8 @@ installer defaults to io_uring when the storage option is omitted.
 Use the same build for the metadata service and the worker. Only the
 worker and offline calibrator need a visible GPU. Follow the
 [SPDK setup](spdk.md#2-configure-the-cache) for huge pages, PCI binding
-and a dedicated namespace. Reopen the existing [named pool](pool.md#prepare-a-named-spdk-store)
-by name. Creating a Blobstore can overwrite data. For Qwen, replace
+and dedicated namespaces. Follow the [first-use or reopen steps](spdk.md#3-start-the-services-for-the-first-time)
+for your devices. Skip formatting when reusing a store. For Qwen, replace
 `CUDA_VISIBLE_DEVICES=0` with `ROCR_VISIBLE_DEVICES=0` and pass
 `--attention-backend TRITON_ATTN` to vLLM. For DeepSeek use `TRITON_MLA`.
 
@@ -79,7 +79,7 @@ The portable GPU executable only uses GPU and host memory.
 
 The portable test checks all 16 GQA writer/reader TP combinations with
 one physical GPU, plus MLA scatter and batch DMA. For an opt-in NVMe
-round trip, see [SPDK verification](spdk.md#verify).
+round trip, see the [manual NVMe check](../tests/README.md#manual-nvme-check).
 
 ## Device selection
 
@@ -212,8 +212,7 @@ take precedence. GQA keeps its two-stream path.
 | Pipelined scatter | false | 2 | 4 |
 
 Setting only `mla_batch_dma=false` selects single-stream scatter.
-An old profile with `false` and a stream count of `0` also selects this
-path. A positive stream count conflicts with an explicit batch request.
+A positive stream count conflicts with an explicit batch request.
 An unsupported batch DMA startup probe falls back to one scatter stream.
 Errors after submitting a live batch stop the transfer to avoid replaying
 partial writes.

@@ -12,13 +12,7 @@ uint64_t containers(uint64_t capacity, uint64_t stride) {
 }
 std::vector<Id> Directory::descriptor(const Entry& e) {
   auto n = containers(e.capacity, e.stride);
-  if (shared()) {
-    check(e.bytes == metadata_size(e.capacity), "wrong metadata reservation");
-  } else {
-    claim(e.meta);
-    check(metadata_size(e.capacity) <= cluster,
-          "pool index exceeds metadata blob");
-  }
+  check(e.bytes == metadata_size(e.capacity), "wrong metadata reservation");
   Bytes buf(page + aligned(n * sizeof(Id)));
   transfer(e, false, 0, buf.data(), buf.size());
   Descriptor d{};

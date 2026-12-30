@@ -22,9 +22,11 @@ root in Bash, using the same Python environment in each terminal.
 ### 1. Build and install
 
 > [!WARNING]
-> Creating an SPDK pool can destroy existing data. Use a dedicated test
-> SSD. Check its PCI address, confirm it is unmounted and make sure no
-> other application is using it before binding it to SPDK.
+> Formatting a Blobstore can destroy data. Use dedicated NVMe namespaces.
+> Verify every PCI address and stop all users before binding the devices.
+> An unmounted filesystem or a stopped RAID still owns its data.
+> Check [device ownership and member records](pool.md#device-ownership-and-member-records)
+> before formatting.
 
 Use Linux, Python 3.10+ with development headers, a C++17 compiler,
 CMake 3.22+, CUDA Toolkit 13, pkg-config and curl. Install the json-c
@@ -58,7 +60,7 @@ target GPU, see [CUDA architecture](configuration.md#choose-the-gpu-architecture
 
 ```bash
 python -m pip install '.[vllm]'
-command -v ckv-meta ckv-mkfs ckv-pool ckv-pool-spdk
+command -v ckv-meta ckv-mkfs ckv-fsck ckv-pool ckv-pool-spdk
 ```
 
 ### 2. Configure the cache
@@ -88,11 +90,11 @@ Edit the generated `io.json`.
 | --- | --- |
 | `devices` | Replace `YOUR_NVME_BDF` with the verified PCI address of your SSD, for example `0000:5e:00.0`. |
 | `cores`, `snapshot_core` | Choose two available CPU IDs. Use one for I/O and the other for snapshots. |
-| `offset_mib` | Start on each SSD. The template skips the first 1 GiB. Set to 0 only on a dedicated blank SSD. |
-| `store_gib` | Omit to use the available striped space, or limit the total store size in GiB. |
+| `offset_mib` | Start of striped data on each SSD. The template uses 1,024 MiB. Zero maps to 1 MiB. Member records still occupy space at **both ends** of each namespace. |
+| `store_gib` | Optional total across all members, including store metadata. Omit to size a new store automatically or reopen an existing store at its recorded size. |
 | `pool_name` | Required for a model pool. The generator uses the model example directory name. |
 | `capacity_gib` | The model pool reserves 1 TiB of KV data by default. Allow extra space for metadata and partially filled blobs. |
-| `allow_raw_nvme` | Set to `true` only after confirming that the selected range can be erased. |
+| `allow_raw_nvme` | Set to `true` only after verifying exclusive access to every device. First use also requires permission to write the first and last MiB of each namespace. |
 
 The one-GPU profile uses **20 GiB of staging memory**. Reserve enough
 2 MiB huge pages for the budget and SPDK overhead. For a smaller test
@@ -101,28 +103,44 @@ before creating it.
 
 ### 3. Start the services for the first time
 
-**Terminal 1.** On new, dedicated SSDs only, check the proposed range
-and format it once. Both commands scan the entire range and reject nonzero
-data. If the [store](pool.md#prepare-a-named-spdk-store) already exists,
-skip both commands. For devices shared with another range, review the
-`--protect` instructions in the store guide first.
+**Terminal 1.** A store covers a range on one or more SSDs. Each model
+uses a named pool inside that store. Choose the step that matches your devices.
+
+| Starting point | Next step |
+| --- | --- |
+| New, dedicated devices with no registered stores | Follow the first-use commands below. |
+| Another disjoint range on registered devices | [Create an additional store](pool.md#format-a-store) without `--init-device`. |
+| Existing store | Skip formatting. List its pools below and create only a missing pool. |
+| Unknown ownership or damaged records | Stop. Check [device ownership](pool.md#device-ownership-and-member-records) or [member recovery](pool.md#check-and-repair-member-records). |
+
+**First use only.** This preview takes exclusive access and checks the
+devices without writing to them.
+The default checks inspect selected locations. For an additional scan of unregistered
+space, add `--check-zero` to **both** commands.
 
 ```bash
-ckv-mkfs --config "$conf/io.json" --dry-run
-ckv-mkfs --config "$conf/io.json" --create-blobstore
+ckv-mkfs --config "$conf/io.json" --init-device --dry-run
 ```
 
-CascadeKV supports **named SPDK pools only**. Both `ckv-meta` and
-`ckv-calibrate` require an existing named pool and reject
-`--create-blobstore`. Remove that flag from old launch scripts.
-Adding `pool_name` to an old single-pool profile cannot convert its data.
-Leave the old range untouched and [prepare a new store](pool.md#prepare-a-named-spdk-store)
-on a separate unused range if needed.
-
-Create the model pool once. Skip `create` if the pool already exists.
+Confirm the member count, offset and total size in the output. Only after a
+successful preview, initialize the devices once.
 
 ```bash
+ckv-mkfs --config "$conf/io.json" --init-device
+```
+
+Both `ckv-meta` and `ckv-calibrate` require an existing named pool.
+
+**New or existing store.** Check membership and list the pools.
+
+```bash
+ckv-fsck --config "$conf/io.json" --check-members
 ckv-pool list --config "$conf/io.json"
+```
+
+Run this command once only if the chosen `pool_name` is absent.
+
+```bash
 ckv-pool create --config "$conf/io.json"
 ```
 
@@ -200,7 +218,7 @@ To tune the default 1 MiB transfer size, [calibrate offline](configuration.md#of
 
 ### Storage layout
 
-The quickstart creates one [named store](pool.md#prepare-a-named-spdk-store).
+The quickstart uses one [Blobstore](pool.md#prepare-a-named-spdk-store).
 To add another model, reuse the store settings and create a different
 `pool_name` with `ckv-pool create`. Start one pool at a time.
 
@@ -209,9 +227,11 @@ The generated profile sets
 
 ### Staging memory
 
-SPDK uses 2 MiB huge pages. For replicated KV data, it reserves shared
-read slots and completion flags, then splits the remaining space
-between workers. Allow extra huge pages for SPDK itself.
+SPDK uses 2 MiB huge pages. The [staging budget](configuration.md#set-the-host-memory-budget)
+covers shared writes, shared read slots and completion flags as needed.
+Workers divide the remaining space evenly for private transfers, rounded
+down to whole blocks after alignment.
+Allow extra huge pages for SPDK itself.
 
 ## Benchmarks
 
@@ -246,6 +266,10 @@ and uses host memory for the source data.
 build/spdk-tests/spdk_portable_gpu_test
 ```
 
+For an end-to-end write and read on real storage, see the
+[manual NVMe check](../tests/README.md#manual-nvme-check). It requires a
+disposable pool and runs separately from CTest.
+
 ## Recovery and KV layouts
 
 To copy cached prefixes between io_uring and SPDK, follow the
@@ -265,9 +289,9 @@ Keep the original device order, offset, capacity and
 ### Supported KV layouts
 
 With [model detection](configuration.md#choose-a-model), SPDK stores
-all shards of each GQA block in a single Blobstore blob and records
+all shards of each GQA, MQA or MHA block in a single Blobstore blob and records
 the physical shard count in the snapshot. For MLA, it stores one copy of the
-compressed KV data.
+compressed KV and RoPE data.
 
 ### Shared reads
 
@@ -275,7 +299,8 @@ Each [replica group](configuration.md#choose-a-model) writes one copy of its sha
 For MLA, rank 0 writes the entire block.
 The first rank to claim each shared chunk reads it into shared huge pages.
 Different ranks can read different chunks of the same block.
-All workers can [copy each chunk to their GPUs](configuration.md#control-mla-transfers)
-as soon as it is ready.
+Workers sharing that shard can copy their part to their GPUs as soon as
+the chunk is ready. See [MLA transfer settings](configuration.md#control-mla-transfers)
+for the accelerator-specific copy paths.
 When shared slots are busy, replicas can read their shard independently.
 Splitting a wider stored shard always requires a shared slot.

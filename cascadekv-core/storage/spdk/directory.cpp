@@ -42,8 +42,7 @@ void Directory::load() {
   check(a || b, "both directory copies invalid");
   const auto& other = alt.header;
   if (a && b) {
-    check(header.store == other.store && header.version == other.version,
-          "directory UUID or version mismatch");
+    check(header.store == other.store, "directory UUID mismatch");
     if (header.epoch == other.epoch)
       check(!std::memcmp(&header, &other, sizeof(Header)),
             "divergent directory copies");
@@ -53,10 +52,12 @@ void Directory::load() {
     active = 1;
     static_cast<Image&>(*this) = std::move(alt);
   }
+  check(cfg.member_uuid == UUID{} || cfg.member_uuid == header.store,
+        "member and catalog UUID differ");
   if (degraded)
     std::fprintf(stderr, "ckv: degraded directory, using generation %lu\n",
                  header.epoch);
-  if (shared()) validate_space();
+  validate_space();
 }
 
 }  // namespace detail

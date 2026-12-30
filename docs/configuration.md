@@ -97,30 +97,42 @@ a matching `benchmark-tp<N>.json` with one I/O core per rank.
 
 | Attention | Layout on SSD | Supported TP |
 | --- | --- | --- |
-| GQA or MHA | One block with consecutive KV head shards | 1, 2, 4, 8 with even sharding or replication |
+| GQA, MQA or MHA | One block with consecutive KV head shards | 1, 2, 4, 8 with even sharding or replication |
 | MLA | One copy of the compressed KV and RoPE components | 1, 2, 4, 8 |
 
-For GQA, either the KV head count divides TP or TP divides the KV head
-count. Query heads must divide evenly across ranks and KV heads.
-With four KV heads and TP=8, ranks (0, 1), (2, 3), (4, 5) and (6, 7)
-each hold a copy of one head. Ranks 0, 2, 4 and 6 write one shard each.
-Within each pair, the first rank to claim a chunk reads it for both GPUs.
-MLA follows the same rule with one shard shared by all ranks.
+For page layouts, CascadeKV reads `num_key_value_heads` from the model
+configuration. A value of 1 describes MQA. If absent, it defaults to
+`num_attention_heads` (MHA). A `multi_query` flag alone is insufficient.
+Either the KV head count must divide TP or TP must divide the KV head count.
+Query heads must divide evenly across ranks and KV heads.
 
-For GQA, the head width comes from `head_dim` or `hidden_size / num_attention_heads`.
+Each block has `min(num_key_value_heads, TP)` physical shards for page
+layouts and one for MLA. Each group of consecutive ranks sharing a shard
+stores one copy on SSD. The first rank in each group writes it. During a
+shared read, any rank in the group can claim the next chunk.
+
+| Example at TP=4 | Physical shards | Ranks per shard | Writers |
+| --- | ---: | --- | --- |
+| GQA, 8 KV heads | 4 (2 heads each) | (0), (1), (2), (3) | 0, 1, 2, 3 |
+| GQA, 2 KV heads | 2 (1 head each) | (0, 1), (2, 3) | 0, 2 |
+| MQA, 1 KV head | 1 (K and V pages) | (0, 1, 2, 3) | 0 |
+| MLA | 1 (compressed KV and RoPE) | (0, 1, 2, 3) | 0 |
+
+For page layouts, the head width comes from `head_dim` or `hidden_size / num_attention_heads`.
 MLA uses `kv_lora_rank` and `qk_rope_head_dim`. CUDA requires 16-byte
 aligned rows and supports up to 64 MLA layers. See [Ascend](ascend.md)
 for its tensor layout. Hybrid or quantized KVCache groups are unsupported.
 
 ### Reuse a pool across TP sizes
 
-Use the same storage backend and accelerator family. Keep the model,
-weights, namespace, hash seed, page size and SSD capacity unchanged. For MLA,
-also keep `max_num_batched_tokens` fixed.
+For a TP change, keep the same storage backend and accelerator family.
+For a separate cross-device check at TP=1, see [MI210 to A100](hip.md#reopen-an-mi210-pool-on-a100).
+Keep the model, weights, namespace, hash seed, page size and SSD capacity
+unchanged. For MLA, also keep `max_num_batched_tokens` fixed.
 
 1. Wait for a snapshot, stop vLLM, then stop `ckv-meta`.
-2. Keep `model_config` unchanged. Update `ranks`, `cores`,
-   `CUDA_VISIBLE_DEVICES` and the vLLM TP size together.
+2. Keep `model_config` unchanged. Update `ranks`, `cores`, device visibility
+   and the vLLM TP size together.
    See [CPU and GPU placement](#assign-gpus-and-cpus).
 3. Optionally [recalibrate](#offline-calibration) for the new TP size.
    Keep the same I/O profile path for the service and workers.
@@ -133,7 +145,7 @@ Each MLA block contains the full compressed KV and RoPE data. Workers can
 read it directly at any supported TP without a writer TP tag or resharding.
 Only the distribution of read work and GPU copies changes.
 
-Each GQA or MHA block records its physical shard count. If that count
+Each GQA, MQA or MHA block records its physical shard count. If that count
 stays the same, workers copy their shard directly, even when TP changes.
 To read a wider shard, workers share the read and select their own heads.
 To read narrower shards, each worker merges consecutive shards.
@@ -153,7 +165,7 @@ MI210 defaults to single-stream scatter. The HIP-only
 | `mla_batch_dma` | `false` | By default, copy each ready chunk to a temporary GPU buffer and scatter it into KV pages with a CUDA kernel. Set `true` to try direct batched copies from pinned host memory into GPU pages. |
 | `mla_restore_high_priority` | `true` | Request high priority for active CUDA restore streams. This can reduce scatter scheduling delays. SSD read priority is [configured separately](#schedule-io). |
 
-Check the worker log for the active mode. `MLA restore=scatter` uses
+Check the worker log for the active mode. On CUDA, `MLA restore=scatter` uses
 two streams per rank with four slots each. `MLA restore=batch_dma` uses
 one stream with eight slots. Both modes support asynchronous restore.
 If the startup probe reports that batch DMA is unsupported, CascadeKV
@@ -171,12 +183,14 @@ TP size. Use a whole number from 1 to 1,024. Both backends count shared
 buffers once and divide the remaining memory according to the KV layout.
 A shared write buffer can serve a prefix once all its shards have reached
 host memory, even while the SSD write is pending.
-Allow additional memory for vLLM, the storage driver and the OS.
+The budget covers transfer buffers. It guarantees neither a fixed amount
+of reusable CPU cache nor a limit on total process memory. Allow additional
+memory for vLLM, the storage driver and the OS.
 
 For Qwen2.5-14B with the same TP on save and restore, workers split
 the remaining space evenly. Alignment and whole blocks can leave a
-small part of the budget unused. When a pool contains blocks written at
-a smaller TP size, the service reserves space for shared reads before
+small part of the budget unused. When a pool contains blocks written with
+fewer physical shards, the service reserves space for shared reads before
 dividing the remaining memory among workers.
 
 | GPUs | Total | Shared writes | Private per worker |
@@ -198,7 +212,8 @@ guides for the allocation on each backend.
 ### Assign GPUs and CPUs
 
 Set `ranks` to the number of GPUs in the TP group. Assign one distinct
-I/O CPU per worker in `cores`, in the same order as `CUDA_VISIBLE_DEVICES`.
+I/O CPU per worker in `cores`, in visible device order. The table uses
+CUDA. On [HIP](hip.md#device-selection), use `ROCR_VISIBLE_DEVICES`.
 Reserve another CPU for `snapshot_core`. Prefer CPUs on the same NUMA
 node as the GPUs and SSDs.
 
@@ -210,8 +225,8 @@ node as the GPUs and SSDs.
 | `io.json` → `cores` | `[48]` | `[48, 49]` |
 | `io.json` → `snapshot_core` | `50` | `50` |
 
-The IDs are examples. Run `nvidia-smi topo -m` and `lscpu -e=CPU,NODE`
-on your host to choose local CPUs.
+The IDs are examples. Check the accelerator topology (for example,
+`nvidia-smi topo -m` on NVIDIA) and `lscpu -e=CPU,NODE` to choose local CPUs.
 
 ### Schedule I/O
 
@@ -263,9 +278,8 @@ entry and retries the bind once. Normal shutdown also checks that the
 socket and lock still belong to this instance.
 
 If the lock is held, check for an existing service. If the socket cannot
-be verified (for example, after upgrading from a version without a lock
-record), startup stops without removing it. Check the service logs and
-`ss -xlpn`. Confirm the old service has stopped and the path belongs to
+be verified, startup stops without removing it. Check the service logs and
+`ss -xlpn`. Confirm the previous service has stopped and the path belongs to
 it before moving the stale entry aside. Alternatively, choose a fresh
 private socket path and update `metadata_socket` in `connector.json`.
 Wait for `CascadeKV metadata ready` before starting workers. A socket
@@ -315,7 +329,8 @@ the affected request.
 Set `PYTHONHASHSEED` to a fixed decimal value from 0 to 4294967295
 before starting vLLM. Keep the same seed, model path, revision, weights,
 namespace, model dtype, KV cache dtype setting, page size and prefix
-hash algorithm. Use the same KV layout and accelerator family. For MLA,
+hash algorithm. Use the same KV layout. For cross-device reuse, see the
+[MI210 to A100 test](hip.md#reopen-an-mi210-pool-on-a100). For MLA,
 also keep `max_num_batched_tokens` fixed because different prefill splits
 can change BF16 values. See [reuse across TP sizes](#reuse-a-pool-across-tp-sizes)
 for the supported layouts.
@@ -366,10 +381,9 @@ The tool writes a JSON object with measured bandwidths (`ssd_gib_s`,
 block size. An unreadable or malformed file, invalid measurements or a file
 larger than 8 KiB produces an error. Fix it, move it aside or rerun the tool.
 
-Older per-profile and pool-local calibration files and inline `chunk_sizing`
-and `auto_calibrate` settings are ignored. Remove `--auto-calibrate` from
-service commands. To reuse offline tuning, regenerate `calibration.json`
-with the current tool.
+Keep `calibration.json` beside the I/O profile used by the service and
+workers. Inline calibration settings are rejected. Rerun the tool when
+the hardware or storage configuration changes.
 
 ## How CascadeKV chooses the chunk size
 

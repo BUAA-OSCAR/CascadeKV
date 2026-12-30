@@ -2,6 +2,7 @@
 #pragma once
 #include "ckv/chunk_sizing.h"
 #include "ckv/staging.h"
+#include <array>
 #include <string>
 #include <vector>
 
@@ -31,12 +32,17 @@ struct StorageOptions {
     Check,
     Probe,
     Audit,
+    Members,
     Repair,
     Reclaim
   };
   std::string confirm_store;
   uint64_t confirm_orphans = 0;
   Action action = Action::Open;
+  // Offline command flags only. Never read these from a service profile.
+  bool force_format = false, discard = false;
+  bool init_device = false, check_zero = false;
+  std::array<unsigned char, 16> member_uuid{};
   static constexpr uint64_t max_store_gib = 65536;
   uint64_t store_gib = 0;
   bool auto_store = false;

@@ -33,8 +33,10 @@ bash "$ex/run-vllm.sh" --config "$work/input.json" --workload sharegpt --dry-run
 ```
 
 CascadeKV uses [io_uring](../../benchmarks/README.md#io_uring) by default.
-Set `scratch_mount` to a dedicated, mounted SSD. For [SPDK](../../benchmarks/README.md#spdk),
-add `--spdk-profile` with verified device settings for a named store.
+For file-based runs, set `scratch_mount` to a dedicated, mounted SSD.
+For [SPDK](../../benchmarks/README.md#spdk), pass a copy of the
+[device template](../spdk.json) to `--spdk-profile` with settings for an
+already formatted store. The SPDK runner ignores `scratch_mount`.
 Use `--create-pool` only for a new named pool. CascadeKV restores
 asynchronously with QD 4 on SPDK and QD 32 on the file template. For a baseline,
 add `--system lmcache` or `--system mooncake` and use a mounted SSD.

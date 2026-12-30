@@ -54,18 +54,28 @@ through the five-second RPC timeout and to return an invalid ticket count.
 It checks that neither cleanup nor another RPC reuses the failed session.
 The `uring` test opens a 40-file sparse pool under a 24-descriptor limit,
 queues 40 concurrent reads and rejects an equal-sized file replacement.
-The `uring_relocate` and `pool_roundtrip` tests check that the service and
-offline tools reject path-based pools even at the original path. The
-relocation test also checks UUID-based recovery after a directory move.
+The `uring_relocate` and `pool_roundtrip` tests check pool UUID validation
+and recovery after a directory move. The pool tests also verify that
+invalid snapshot tags and unsupported directories are rejected without
+rewriting them.
 
 The `index` test covers 1,024 and 1,025 blocks, prefix gaps and lease
 cleanup across several messages. The `uring_shared_timeout` test pauses
 a reader for 30 seconds, then checks that a late completion is safe.
 The SPDK tests check that service startup and calibration reject format
-requests. They reject unnamed profiles and the old single-pool store type,
-check that mkfs refuses an image with only the last byte set, and copy
-both page and MLA data through a named pool.
+requests. They cover first-use initialization, optional zero scans, default
+preservation of tail data, UUID-confirmed replacement, dry runs and discard.
+The cross-backend tests copy both page and MLA data through a named pool.
 These tests use temporary files or memory and require no raw devices.
+
+Run `python3 tests/pool/pool_members.py build/spdk-tests` to test four sparse
+namespaces with real SPDK striping and member records. The test verifies
+range overlaps, member subsets, wrong order, stale UUIDs, damaged mirrors,
+generation rollback, mandatory membership and isolation of adjacent stores.
+During replacement it interrupts the helper after each of 32 member writes
+(four drives, four records, two phases) and checks the store UUID and its
+neighbor after recovery. It compares allocated extents before and after
+rejected commands, including duplicate targets and misplaced mkfs options.
 
 Both backends test [offline calibration](../docs/configuration.md#offline-calibration),
 the 1 MiB fallback, invalid files and reuse after configuration changes.
@@ -114,6 +124,24 @@ For real transfers, follow the [io_uring GPU check](../docs/io_uring.md#verify),
 The io_uring worker driver uses `uring_worker_test` for the mock and
 `uring_gpu_test` for a physical GPU.
 
-**Data loss warning.** The manual `ckv-roundtrip` tool can overwrite raw
-NVMe devices. Use only dedicated, unmounted scratch SSDs whose contents
-you can erase. It is excluded from CTest.
+### Manual NVMe check
+
+**Data loss warning.** `ckv-roundtrip` writes fixed test keys to real
+storage. Use only a disposable pool on dedicated, unmounted scratch SSDs
+whose contents you can erase. CTest excludes this tool.
+
+Use an [SPDK test build](../docs/spdk.md#verify) with GPU support and a
+[prepared named pool](../docs/spdk.md#3-start-the-services-for-the-first-time).
+Select TP=1 or TP=2 with one visible GPU per rank and room for at least
+18 blocks for the default test. Start `ckv-meta` with the matching profile
+and socket, then wait for the ready message. Leave vLLM stopped.
+
+```text
+build/spdk-tests/ckv-roundtrip [--async] [--staged|--recover] writer.json metadata.sock [reader.json]
+```
+
+The default run writes blocks and compares the restored GPU bytes.
+Use `--recover` after a snapshot and service restart to read those same
+keys. Use `--staged` separately with a fresh pool and a second profile
+at the same TP to exercise a host staging hit. Exclude staged hits from
+SSD read measurements.

@@ -12,6 +12,15 @@ import subprocess
 import sys
 
 
+class Once(argparse.Action):
+    """Never silently replace an operator's target or confirmation."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error(f"{option_string} may be specified only once")
+        setattr(namespace, self.dest, values)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -21,14 +30,20 @@ def main():
     single = ("info", "check", "create", "list", "mkfs", "delete")
     for name in single:
         cmd = commands.add_parser(name)
-        cmd.add_argument("--config", type=Path, required=True)
+        cmd.add_argument("--config", type=Path, required=True, action=Once)
         if name == "check":
-            cmd.add_argument("--store-only", action="store_true")
+            cmd.allow_abbrev = False
+            cmd.add_argument("--store-only", action="store_true",
+                             help="audit the SPDK catalog without checking a model snapshot")
             action = cmd.add_mutually_exclusive_group()
+            action.add_argument("--check-members", action="store_true",
+                                help="inspect both directory and generation copies on every device")
+            action.add_argument("--repair-members", action="store_true",
+                                help="restore device member records with --confirm-store UUID")
             action.add_argument(
                 "--repair",
                 action="store_true",
-                help="restore the directory mirror, keeping all blobs",
+                help="repair the pool catalog mirror with --confirm-store UUID, keeping all blobs",
             )
             action.add_argument(
                 "--reclaim-orphans",
@@ -36,24 +51,31 @@ def main():
                 metavar="COUNT",
                 help="reclaim exactly COUNT unreachable blobs after repair",
             )
-            cmd.add_argument("--confirm-store", metavar="UUID")
+            cmd.add_argument("--confirm-store", metavar="UUID", action=Once,
+                             help="confirm the 32-digit hexadecimal store UUID for repair or reclamation")
         if name == "mkfs":
-            cmd.add_argument("--dry-run", action="store_true")
+            cmd.allow_abbrev = False
+            cmd.add_argument("--dry-run", action="store_true",
+                             help="take exclusive access and check the proposed format without writing")
+            cmd.add_argument("--init-device", action="store_true",
+                             help="claim dedicated devices on first use, including both ends of each namespace")
+            cmd.add_argument("--check-zero", action="store_true",
+                             help="also scan unregistered space through the end of the new range")
+            cmd.add_argument("-f", "--force", action="store_true",
+                             help="destroy and replace a matching store and all its pools with --confirm-store UUID")
+            cmd.add_argument("--confirm-store", metavar="UUID", action=Once,
+                             help="use the 32-digit hexadecimal store= value from ckv-pool list with --force")
+            cmd.add_argument("--discard", action="store_true",
+                             help="request NVMe deallocation of the selected range")
             cmd.add_argument(
                 "--protect",
                 type=Path,
                 action="append",
                 default=[],
-                help="also exclude all members of this named store range",
+                help="exclude the range in this additional store profile (repeatable)",
             )
         if name == "delete":
-            cmd.add_argument("--confirm-name", required=True)
-        if name == "mkfs":
-            cmd.add_argument(
-                "--create-blobstore",
-                action="store_true",
-                help="DANGER: initialize the configured raw SPDK range",
-            )
+            cmd.add_argument("--confirm-name", required=True, action=Once)
     for name in ("copy", "verify"):
         cmd = commands.add_parser(name)
         cmd.add_argument("--src", type=Path, required=True)
@@ -78,10 +100,24 @@ def main():
     if args.peer_dir:
         dirs.append(args.peer_dir.resolve())
 
-    def helper(path):
-        cfg = json.loads(path.read_text())
+    def read_profile(path):
+        def unique(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    parser.error(f"{path}: duplicate field {key!r}")
+                obj[key] = value
+            return obj
+
+        try:
+            cfg = json.loads(path.read_text(), object_pairs_hook=unique)
+        except (OSError, ValueError) as exc:
+            parser.error(f"cannot read profile {path}: {exc}")
         if not isinstance(cfg, dict):
             parser.error("expected a service profile object")
+        return cfg
+
+    def helper(cfg):
         backend = cfg.get("backend", "spdk")
         if backend not in ("io_uring", "spdk"):
             parser.error("expected an io_uring or spdk service profile")
@@ -97,9 +133,9 @@ def main():
         )
 
     if args.command in single:
-        backend, exe = helper(args.config)
+        cfg = read_profile(args.config)
+        backend, exe = helper(cfg)
         op = args.command
-        cfg = json.loads(args.config.read_text())
         named = backend == "spdk"
         if op in ("mkfs", "delete", "list") and not named:
             parser.error("use a named SPDK pool or a store-only profile")
@@ -108,6 +144,14 @@ def main():
                 parser.error("--confirm-name must match pool_name")
             return subprocess.call([exe, op, args.config, args.confirm_name])
         if op == "check":
+            if args.check_members or args.repair_members:
+                if not named or args.store_only:
+                    parser.error("member operations require an SPDK store profile")
+                if args.repair_members != (args.confirm_store is not None):
+                    parser.error("only --repair-members requires --confirm-store UUID")
+                if args.repair_members:
+                    return subprocess.call([exe, "repair-members", args.config, args.confirm_store])
+                return subprocess.call([exe, "members", args.config])
             reclaim = args.reclaim_orphans
             if args.repair or reclaim is not None or args.confirm_store is not None:
                 if (
@@ -131,46 +175,34 @@ def main():
                 return subprocess.call([exe, "audit", args.config])
         if op == "mkfs":
 
-            def span(p):
-                # Reserve whole stripes on each drive, including the last one.
-                n = len(p["devices"])
-                size, offset = p.get("store_gib"), p["offset_mib"]
-                if (
-                    p.get("backend", "spdk") != "spdk"
-                    or not n
-                    or ("store_gib" in p and (type(size) is not int or not 4 <= size <= 65536))
-                    or type(offset) is not int
-                    or offset < 0
-                    or len(set(p["devices"])) != n
-                ):
-                    parser.error("invalid SPDK store range")
-                start = offset * 8
-                # Before claiming the devices an automatic range may extend
-                # to the end of any shared member. Never understate it.
-                if size is None:
-                    return start, float("inf")
-                return start, start + (size * 8192 + n - 1) // n
-
-            start, end = span(cfg)
-            for profile in args.protect:
-                other = json.loads(profile.read_text())
-                a, b = span(other)
-                if (
-                    set(cfg["devices"]) & set(other["devices"])
-                    and start < b
-                    and a < end
-                ):
-                    parser.error(f"range overlaps protected store {profile}")
-            if args.dry_run:
-                if args.create_blobstore:
-                    parser.error("choose either --dry-run or --create-blobstore")
-                return subprocess.call([exe, "probe", args.config])
-        if op == "mkfs" and not args.create_blobstore:
-            parser.error("mkfs requires --create-blobstore on a dedicated range")
+            # A dry run (and other command options) must be requested on the CLI.
+            for key in cfg:
+                if key.lstrip("-").replace("-", "_") in {
+                    "dry_run", "init_device", "check_zero", "force", "discard",
+                    "confirm_store", "protect", "create_blobstore",
+                }:
+                    parser.error(f"{key!r} is a command option, not a profile field")
+            flags = []
+            for path in args.protect:
+                read_profile(path)
+                flags.extend(["--protect", path])
+            if args.force != (args.confirm_store is not None):
+                parser.error("--force requires --confirm-store UUID and vice versa")
+            if args.force and (args.init_device or args.check_zero):
+                parser.error("--force cannot be combined with --init-device or --check-zero")
+            if args.init_device:
+                flags.append("--init-device")
+            if args.check_zero:
+                flags.append("--check-zero")
+            if args.force:
+                flags.extend(["--force", "--confirm-store", args.confirm_store])
+            if args.discard:
+                flags.append("--discard")
+            return subprocess.call([exe, "probe" if args.dry_run else "mkfs", args.config, *flags])
         return subprocess.call([exe, op, args.config])
 
-    src_backend, src = helper(args.src)
-    dst_backend, dst = helper(args.dst)
+    src_backend, src = helper(read_profile(args.src))
+    dst_backend, dst = helper(read_profile(args.dst))
     if args.src.resolve() == args.dst.resolve():
         parser.error("source and destination must be separate pools")
     if src_backend == dst_backend == "io_uring":

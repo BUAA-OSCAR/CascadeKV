@@ -11,8 +11,6 @@ import statistics as st
 import struct
 from pathlib import Path
 
-from examples.profiles import SPDK_READ_QD
-
 from ..common import GIB, read
 from .phases import TOKEN_BYTES, prompt_hashes
 
@@ -183,12 +181,23 @@ def mla_restore(log):
     return f"{mode}, streams={streams}, depth={depth}"
 
 
+def required_record(path, *fields):
+    record = read(path)
+    for field in fields:
+        if field not in record:
+            raise ValueError(f"missing {field} in {path}")
+    return record
+
+
 def verify(d, require_status):
     if require_status and d.with_suffix(".rc").read_text().strip() != "0":
         raise ValueError(f"failed run: {d}")
-    p = read(d / "parameters.json")
+    p = required_record(d / "parameters.json", "phase", "devices")
 
-    phase = p.get("phase", "full")
+    phase = p["phase"]
+    devices = p["devices"]
+    if phase not in ("fill", "query", "full") or not isinstance(devices, list):
+        raise ValueError(f"invalid phase or device list in {d / 'parameters.json'}")
     m, b = d.name.split("-")[:2]
     cfg = p["args"]
     assert cfg["num_documents"] == (16 if m == "qwen" else 100)
@@ -220,14 +229,12 @@ def verify(d, require_status):
         )
     ] == [4, "random", 2, 0, 32768, 16]
     pool = read(d / "pool.json") if (d / "pool.json").exists() else {}
-    if (d / "launch.json").exists():
-        launch = read(d / "launch.json")
-        pool.update({k: launch[k] for k in ("accelerator", "gpu_model") if k in launch})
+    launch = required_record(d / "launch.json", "accelerator", "gpu_model")
+    pool.update(accelerator=launch["accelerator"], gpu_model=launch["gpu_model"])
     if b == "ck":
-        io = read(d / "io.json")
+        io = required_record(d / "io.json", "backend", "read_qd")
         pool["storage_backend"] = io["backend"]
-        # Older profiles may omit read_qd or explicitly use a different depth.
-        pool["read_qd"] = io.get("read_qd", SPDK_READ_QD if io["backend"] == "spdk" else 32)
+        pool["read_qd"] = io["read_qd"]
     if phase == "fill":
         start, end = [read(d / f"warmup-{x}.json")["mono"] for x in ("before", "after")]
         drain = read(d / "drain.json")
@@ -245,15 +252,10 @@ def verify(d, require_status):
             "warmup_including_drain_s": end - start + drain["seconds"],
             **pool,
         }
-    # Original S3 captures predate the configurable device list.
-    devices = p.get("devices", ["md126", "nvme9n1", "nvme10n1"])
     primary = devices[0] if devices else None
     members = devices[1:]
     r = analyze(d, primary, phase)
     r.update(phase=phase, **pool)
-    if "devices" not in p:
-        r["md_read_bytes"] = r["device_reads"][primary]
-        r["nvme_read_bytes"] = sum(r["device_reads"][k] for k in members)
     snaps = [read(d / ("query-" + f + ".json")) for f in ("before", "after")]
     a, z = snaps
     assert set(a["proc_io"]) == set(z["proc_io"]) and not r["cpu_pid_changed"]
@@ -275,7 +277,7 @@ def verify(d, require_status):
         r["pool_setting_GiB"] = read(d / "effective.json")["host_GiB"]
     else:
         budget_bytes = read(d / "budget.json")["backend_pool"]
-        r["pool_setting_GiB"] = None if budget_bytes is None else budget_bytes / GIB
+        r["pool_setting_GiB"] = budget_bytes / GIB
     r["engine_log_gpu_KV_tokens"] = None
     log = (d / "engine.log").read_text(errors="replace")
     match = re.search(r"(?:GPU KV cache size: |KV Cache is allocated[^\n]*?#tokens: )([\d,]+)", log)

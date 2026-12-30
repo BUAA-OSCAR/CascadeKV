@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise snapshot upgrade and interrupted publication in private test pools."""
+"""Exercise snapshot validation and interrupted publication in private test pools."""
 
 import os
 import struct
@@ -8,45 +8,31 @@ import zlib
 from pool_transfer import digest, run
 
 
-def page_tags(bank, *, legacy=False):
-    """Read the real wire records, independently of the implementation codec."""
-    data = bytearray(bank.read_bytes())
-    count = struct.unpack_from("<I", data, 16)[0]
-    assert count == 2
-    tags = []
-    for index in range(count):
-        off = 4096 + 144 * index + 136
-        tag = struct.unpack_from("<Q", data, off)[0]
-        tags.append(tag)
-        if legacy:
-            extent = tag & 0xFFFFFFFF
-            struct.pack_into("<Q", data, off, ((tag >> 56) << 32) | extent)
-    if legacy:
-        struct.pack_into("<II", data, 24, zlib.crc32(data[4096:8192]), 0)
-        struct.pack_into("<I", data, 28, zlib.crc32(data[:4096]))
-        bank.write_bytes(data)
-    return tags
-
-
-def upgrade_pages(pool, profile, helper, tool):
+def reject_invalid_tags(pool, profile, helper, tool):
     banks = [pool / "metadata" / f"snapshot_{i}.dat" for i in "AB"]
     blob = pool / "data/blob_000000.dat"
     before = digest(blob)
-    expected = [(2 << 56) | 1, (2 << 56) | 2]
-    for bank in banks:
-        assert page_tags(bank, legacy=True) == expected
-    old = [bank.read_bytes() for bank in banks]
-    run(tool, "check", "--config", profile)
-    assert [bank.read_bytes() for bank in banks] == old
+    original = [bank.read_bytes() for bank in banks]
+    # Keep valid checksums so a misplaced shard count cannot masquerade as
+    # a torn write. Even a single invalid bank must not trigger a rewrite.
+    for bank, contents in zip(banks, original):
+        data = bytearray(contents)
+        off = 4096 + 136
+        assert struct.unpack_from("<Q", data, off)[0] == (2 << 56) | 1
+        struct.pack_into("<Q", data, off, (2 << 32) | 1)
+        struct.pack_into("<II", data, 24, zlib.crc32(data[4096:8192]), 0)
+        struct.pack_into("<I", data, 28, zlib.crc32(data[:4096]))
+        bank.write_bytes(data)
+        damaged = [b.read_bytes() for b in banks]
+        for cmd in ((tool, "check", "--config", profile), (helper, profile, "same")):
+            run(*cmd, failure="invalid file extent or shard count")
+            assert [b.read_bytes() for b in banks] == damaged
+    for bank, contents in zip(banks, original):
+        bank.write_bytes(contents)
     run(helper, profile, "same")
-    assert all(page_tags(bank) == expected for bank in banks)
-    # Replay a crash after committing B (generation 3), before replacing A.
-    banks[0].write_bytes(old[0])
-    run(helper, profile, "same")
-    assert all(page_tags(bank) == expected for bank in banks)
     run(tool, "check", "--config", profile)
     assert digest(blob) == before
-    print("PASS old page snapshots, read-only check, interrupted upgrade, unchanged KV")
+    print("PASS invalid snapshot tags rejected without rewriting snapshots or KV")
 
 
 def retry_publication(root, source, spdk, files, tool, copy, verify):

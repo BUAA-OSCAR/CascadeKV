@@ -140,7 +140,9 @@ class Capacity(unittest.TestCase):
                 cfg["io"]["staging_gib"] = (
                     17  # Explicit instance budget survives backend selection.
                 )
-                cfg["io"]["chunk_sizing"] = {"file_only": True}
+                for key in ("chunk_sizing", "auto_calibrate"):
+                    with self.assertRaisesRegex(ValueError, "calibration.json"):
+                        select_storage(dict(cfg, io={**cfg["io"], key: True}), spdk)
                 a, engine, env = configure(cfg, root, root, root / "sock", model)
                 other = select_storage(cfg, spdk)
                 b, engine2, env2 = configure(other, root, None, root / "sock", model)

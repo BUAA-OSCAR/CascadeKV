@@ -27,8 +27,11 @@ void load_devices(Profile& p, Config cfg) {
   auto* devs = cfg.field("devices", json_type_array);
   std::set<std::string> used;
   for (size_t i = 0; i < json_object_array_length(devs); i++) {
-    const auto* s = json_object_get_string(json_object_array_get_idx(devs, i));
-    if (!s || !valid_bdf(s) || !used.insert(s).second)
+    auto* value = json_object_array_get_idx(devs, i);
+    const auto* s = json_object_get_string(value);
+    if (!json_object_is_type(value, json_type_string) ||
+        json_object_get_string_len(value) != 12 || !s || !valid_bdf(s) ||
+        !used.insert(s).second)
       throw std::invalid_argument("missing or duplicate PCIe device");
     devices.emplace_back(s);
   }

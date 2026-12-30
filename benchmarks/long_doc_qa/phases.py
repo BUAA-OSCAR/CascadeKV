@@ -116,6 +116,8 @@ def configure(a, parser):
     profile = json.loads(a.io_config.read_text()) if a.io_config else {}
     if a.io_config and (not isinstance(profile, dict) or "backend" not in profile):
         parser.error("--io-config must be a standalone service profile with backend")
+    if "chunk_sizing" in profile or "auto_calibrate" in profile:
+        parser.error("put offline measurements in calibration.json beside --io-config")
     a.backend = a.backend or profile.get("backend", "io_uring")
     if (
         a.backend not in ("io_uring", "spdk")
@@ -168,15 +170,13 @@ def configure(a, parser):
 
 def service_profile(a, example, pool):
     io = a.profile.copy() if a.profile else dict(example, capacity_gib=DEFAULT_POOL_GIB)
-    io.pop("chunk_sizing", None)
-    io.pop("auto_calibrate", None)
     io["model_config"] = str(a.model_dir / "config.json")
     if not a.profile or a.override_cores:
         io.update(cores=[a.cores[0]], snapshot_core=a.cores[1])
     if a.backend == "io_uring":
         io["storage_path"] = str(pool)
+        io.setdefault("read_qd", 32)
     else:
-        # Use the same SPDK benchmark depth even with a historical TP=1 profile.
         io["read_qd"] = SPDK_READ_QD
     return io
 

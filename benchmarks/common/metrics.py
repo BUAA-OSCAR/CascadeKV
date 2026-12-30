@@ -20,9 +20,7 @@ def tpot_ms(decode_seconds, tokens):
 def phase_times(workload, timing):
     """Measure elapsed wall time separately from the sum of workload phases."""
     names = ("fill", "replay") if workload == "sharegpt" else ("all",)
-    if timing is None:  # Historical results did not capture wall-clock bounds.
-        return {name: dict(total_time_s=None, workload_time_s=None) for name in (*names, "all")}
-    if set(timing) != set(names):
+    if not isinstance(timing, dict) or set(timing) != set(names):
         raise ValueError("unexpected timing phases")
     first = previous = None
     elapsed = 0
@@ -42,7 +40,7 @@ def phase_times(workload, timing):
     return result
 
 
-def summarize(rows, workload="vllm_benchmark", timing=None):
+def summarize(rows, workload, timing):
     times = phase_times(workload, timing)
     phases = {"all": rows}
     if workload == "sharegpt":

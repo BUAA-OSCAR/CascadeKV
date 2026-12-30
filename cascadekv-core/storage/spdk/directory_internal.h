@@ -83,6 +83,7 @@ struct Directory : Image {
 // Only the offline CLI may change the catalog.
 struct Editor : Directory {
   using Directory::Directory;
+  static UUID uuid();
   Index select(SPDKStorageAddress* map, std::string& tag);
   Id allocate();
   void release(Id id);

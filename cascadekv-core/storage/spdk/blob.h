@@ -23,19 +23,25 @@ inline uint64_t checked_extent(size_t count, uint64_t id) {
   return id;
 }
 
-// OfflinePool scans the full range under the device claim before creation.
-// Recheck the header here. Never create on a failed load.
+// The offline tool checks signatures under its exclusive device claim.
+// A failed load never implies permission to format.
 template <class Read>
 bool initialize_pool(const Profile& cfg, uint64_t pages, void* buffer,
                      size_t bytes, Read read) {
   if (!pages || !buffer || bytes < 4096)
     throw std::invalid_argument("invalid Blobstore verification range");
+  // The offline guard has verified the old store under its exclusive claim.
+  // Never read deallocated blocks (DULBE namespaces can reject the read).
+  if (cfg.formatting() && cfg.discard) return true;
   read(0, 1);
   const bool exists = std::memcmp(buffer, "SPDKBLOB", 8) == 0;
   if (cfg.formatting()) {
-    auto* p = static_cast<const unsigned char*>(buffer);
-    if (std::any_of(p, p + 4096, [](auto byte) { return byte != 0; }))
-      throw std::runtime_error("refusing to format nonzero store header");
+    if (exists != cfg.force_format)
+      throw std::runtime_error("unexpected SPDK Blobstore state");
+    if (!exists && std::any_of(static_cast<unsigned char*>(buffer),
+                               static_cast<unsigned char*>(buffer) + 4096,
+                               [](auto byte) { return byte != 0; }))
+      throw std::runtime_error("refusing nonzero store header");
     return true;
   }
   if (!exists)

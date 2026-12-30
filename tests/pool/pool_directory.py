@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 from pool_transfer import run
-from pool_recovery import upgrade_pages, retry_publication
+from pool_recovery import reject_invalid_tags, retry_publication
 
 
 def test(root, uring, spdk):
@@ -98,20 +98,20 @@ def test(root, uring, spdk):
     auto.write_text(json.dumps(settings))
     scratch = root / "auto.img"
     os.environ["CKV_TEST_IMAGE"] = str(scratch)
-    os.environ["CKV_TEST_MEMBER_MIB"] = str(5 * 1024 + 1)
+    os.environ["CKV_TEST_MEMBER_MIB"] = str(5 * 1024 + 2)
     mkfs = root / "ckv-mkfs"
     run(mkfs, "--config", auto, "--protect", store, "--dry-run",
         failure="range overlaps protected store")
     run(mkfs, "--config", store, "--protect", auto, "--dry-run",
         failure="range overlaps protected store")
-    run(mkfs, "--config", auto, "--create-blobstore")
-    assert scratch.stat().st_size == 5 << 30
+    run(mkfs, "--config", auto, "--init-device")
+    assert scratch.stat().st_size == (5 << 30) + (2 << 20)
     os.environ["CKV_TEST_MEMBER_MIB"] = str(10 * 1024 + 1)
     assert "store_gib=5" in run(tool, "list", "--config", auto)
     run(tool, "check", "--config", auto)
-    assert scratch.stat().st_size == 5 << 30
+    assert scratch.stat().st_size == (5 << 30) + (2 << 20)
     os.environ["CKV_TEST_IMAGE"] = str(image)
-    run(root / "ckv-mkfs", "--config", store, "--create-blobstore")
+    run(root / "ckv-mkfs", "--config", store, "--init-device")
     os.environ["CKV_TEST_MEMBER_MIB"] = str(16 * 1024 + 1)
     assert "store_gib=12" in run(tool, "list", "--config", auto)
     print("PASS auto format, fixed store discovery and no implicit growth")
@@ -126,7 +126,10 @@ def test(root, uring, spdk):
         "--dry-run",
         failure="range overlaps protected store",
     )
-    run(mkfs, "--config", store, "--dry-run", failure="nonzero target")
+    run(mkfs, "--config", store, "--dry-run", failure="existing SPDK")
+    run(mkfs, "--config", store, failure="existing SPDK")
+    run(mkfs, "--config", store, "--protect", store, "-f", "--confirm-store", "0" * 32, failure="overlaps protected")
+    test_format(root, mkfs, store, image)
     run(fsck, "--config", store, "--repair", failure="--confirm-store")
     run(
         fsck,
@@ -170,7 +173,7 @@ def test(root, uring, spdk):
 
     with image.open("rb") as f:
         starts = {}
-        for offset in range(0, 12 << 30, 1 << 30):
+        for offset in range(1 << 20, 12 << 30, 1 << 30):
             f.seek(offset)
             starts[f.read(64)] = offset
         first, second = starts[prefix(0)], starts[prefix(134)]
@@ -219,7 +222,7 @@ def test(root, uring, spdk):
     q1, q2 = profile("q1", False), profile("q2", False, tp=2)
     seed(q1, 30, 2)
     seed(q2, 31, 2)
-    upgrade_pages(root / "q2", q2, uring / "pool_pattern", tool)
+    reject_invalid_tags(root / "q2", q2, uring / "pool_pattern", tool)
     retry_publication(root, q1, qw, profile("retry", False), tool, copy, verify)
     assert "duplicate_keys=1 missing=1" in copy(q2, qw, "--merge")
     verify(q1, qw, "--subset")
@@ -252,7 +255,7 @@ def test(root, uring, spdk):
     # anything while an older copy of the directory could still refer to it.
     for point, expected in (("before", 1), ("after", 0)):
         os.environ["CKV_TEST_IMAGE"] = str(root / (point + ".img"))
-        run(tool, "mkfs", "--config", store, "--create-blobstore")
+        run(tool, "mkfs", "--config", store, "--init-device")
         run(tool, "create", "--config", qw)
         copy(q1, qw)
         os.environ["CKV_TEST_CRASH_DIRECTORY"] = point
@@ -302,7 +305,7 @@ def test(root, uring, spdk):
             f.seek(pos)
             return f.read(8) == b"CCKVDIR3"
 
-        base = next(pos for pos in range(0, 12 << 30, 1 << 30) if signature(pos))
+        base = next(pos for pos in range(1 << 20, 12 << 30, 1 << 30) if signature(pos))
         assert signature(base + (1 << 20))
         f.seek(base)
         f.write(bytes(4096))
@@ -328,6 +331,54 @@ def test(root, uring, spdk):
             failure="both directory copies invalid",
         )
     print("PASS directory recovery and refusal when both copies are invalid")
+
+
+def test_format(root, mkfs, store, image):
+    config = json.loads(store.read_text())
+    uid = run(root / "ckv-pool", "list", "--config", store).split("store=")[1].split()[0]
+    replace = ["--force", "--confirm-store", uid]
+    run(mkfs, "--config", store, "--force", failure="--confirm-store")
+    run(mkfs, "--config", store, "-f", "--confirm-store", "0" * 32,
+        failure="UUID does not match")
+    origin = 1 << 20
+    with image.open("r+b", buffering=0) as f:
+        f.seek(origin)
+        header = f.read(4096)
+        f.seek(-(1 << 20) - 1, 2)
+        f.write(b"X")
+        run(mkfs, "--config", store, "--dry-run", *replace, "--discard")
+        f.seek(origin)
+        assert f.read(4096) == header
+        f.seek(-(1 << 20) - 1, 2)
+        assert f.read(1) == b"X"
+        for pos, msg in [(4095, "unverifiable"), (0, "damaged")]:
+            f.seek(origin + pos)
+            f.write(bytes([header[pos] ^ 1]))
+            run(mkfs, "--config", store, *replace, failure=msg)
+            run(mkfs, "--config", store, failure="existing SPDK")
+            f.seek(origin)
+            f.write(header)
+    run(mkfs, "--config", store, *replace, "--discard")
+    with image.open("rb") as f:
+        f.seek(-(1 << 20) - 1, 2)
+        assert f.read(1) == b"\x00"
+    # Foreign signatures are never overridden, even with --force.
+    foreign = root / "foreign.img"
+    os.environ["CKV_TEST_IMAGE"] = str(foreign)
+    try:
+        for offset, magic in [(0, b"XFSB"), (1080, b"\x53\xef"), (4096, b"EFI PART"),
+                              (4096, b"\xfc\x4e\x2b\xa9"), (510, b"\x55\xaa")]:
+            with foreign.open("wb") as f:
+                f.truncate((config["store_gib"] << 30) + origin + (1 << 20))
+                f.seek(origin + offset)
+                f.write(magic)
+            run(mkfs, "--config", store, *replace, "--discard", failure="refusing mkfs")
+            with foreign.open("rb") as f:
+                f.seek(origin + offset)
+                assert f.read(len(magic)) == magic
+    finally:
+        os.environ["CKV_TEST_IMAGE"] = str(image)
+    print("PASS bounded mkfs, force, protection, read-only preview and discard")
 
 
 if __name__ == "__main__":

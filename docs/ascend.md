@@ -47,15 +47,19 @@ The generated profile uses 20 GiB of staging memory and leaves raw
 access disabled. Keep the printed configuration directory for terminal 2.
 
 > [!WARNING]
-> Creating a pool can destroy data. Use an idle, unmounted test SSD.
-> Verify its PCI address and the range you can erase before enabling raw access.
+> Formatting a store can destroy data. Use dedicated, idle, unmounted
+> namespaces. Verify the PCI addresses and range before enabling raw access.
+> Even with a nonzero offset, CascadeKV uses the first and last 1 MiB of
+> each namespace for member metadata.
 
 Follow the [SPDK setup guide](https://spdk.io/doc/system_configuration.html)
 to reserve 2 MiB huge pages and grant your account device access.
 [Select the SSD and CPU cores](spdk.md#select-the-ssd-and-cpu-cores)
-in `$conf/io.json`. Follow the [SPDK store and pool creation steps](spdk.md#3-start-the-services-for-the-first-time)
-once for new storage. Skip formatting on an existing store. Run the
-metadata service in the Ascend environment.
+in `$conf/io.json`. Follow the [SPDK store and pool steps](spdk.md#3-start-the-services-for-the-first-time)
+through pool selection. Use `--init-device` only on first use of dedicated
+devices. On a compatible store, skip formatting and run `ckv-pool create`
+only if the named pool is missing. Return here to start the metadata service
+in the Ascend environment.
 
 ```bash
 ckv-meta "$conf/io.json" "$conf/metadata.sock"
