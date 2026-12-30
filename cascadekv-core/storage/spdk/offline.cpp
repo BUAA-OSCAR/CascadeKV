@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "offline.h"
 #include "snapshot_format.h"
-#include "../config.h"
+#include "ckv/config.h"
 #include "blob.h"
 #include <spdk/env.h>
 #include <algorithm>

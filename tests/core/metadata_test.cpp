@@ -5,6 +5,7 @@
 #include <future>
 #include "ckv/flight.h"
 #include "ckv/profile.h"
+#include "ckv/staging.h"
 #include "storage/calibration.h"
 #include <sys/wait.h>
 #include <signal.h>
@@ -61,9 +62,13 @@ void rpc_failures(const std::string& path, const std::string& cfg) {
   int listener = socket(AF_UNIX, SOCK_SEQPACKET, 0);
   REQUIRE(listener >= 0);
   REQUIRE(!bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)));
-  REQUIRE(!listen(listener, 1));
   for (bool stall : {false, true}) {
     auto peer = std::async(std::launch::async, [=] {
+      if (!stall) {
+        // The path already exists while the service finishes startup.
+        std::this_thread::sleep_for(10ms);
+        REQUIRE(!listen(listener, 1));
+      }
       int fd = accept(listener, nullptr, nullptr);
       REQUIRE(fd >= 0);
       auto respond = [&](char op, const std::string& reply) {
@@ -318,12 +323,14 @@ void exercise(const char* exe, const std::string& path, bool replicated,
   REQUIRE(!reader.finish_step().reads.at(0).stage);
 }
 // Real metadata RPC and SPDK snapshot codec over a private test image.
-void portable(const char* exe, const std::string& path, bool mla) {
-  auto cfg = path + (mla ? "/mla.json" : "/pages.json");
+void portable(const char* exe, const std::string& path, unsigned heads) {
+  const bool mla = !heads;
+  auto cfg = path + "/kv" + std::to_string(heads) + ".json";
   auto model = cfg + ".model";
-  std::ofstream(model) << (mla
-      ? R"({"text_config":{"num_hidden_layers":27,"kv_lora_rank":512,"qk_rope_head_dim":64}})"
-      : R"({"num_hidden_layers":48,"num_attention_heads":40,"hidden_size":5120,"num_key_value_heads":8})");
+  std::ofstream(model)
+      << (mla ? R"({"text_config":{"num_hidden_layers":27,"kv_lora_rank":512,"qk_rope_head_dim":64}})"
+              : R"({"num_hidden_layers":48,"num_attention_heads":40,"hidden_size":5120,"num_key_value_heads":)" +
+                    std::to_string(heads) + "}");
   std::string identity;
   std::vector<std::string> keys;
   std::vector<unsigned> writers;
@@ -334,16 +341,13 @@ void portable(const char* exe, const std::string& path, bool mla) {
       f << R"({"devices":["ffff:ff:1f.7"],"allow_raw_nvme":true,"pool_name":"test","snapshot_core":9,)"
         << R"("offset_mib":1,"shm_id":1,"read_priority":false,"capacity":8,)"
         << R"("model_config":")" << model << R"(","staging_gib":1,"ranks":)" << tp
-        << R"(,"mla_batch_dma":)" << (keys.empty() ? "true" : "false")
-        << R"(,"mla_restore_high_priority":)" << (keys.empty() ? "true" : "false")
         << R"(,"cores":[0)";
       for (unsigned i=1; i<tp; ++i) f << "," << i;
       f << "]}";
     }
     auto p = Profile::load(cfg.c_str());
     REQUIRE(p.single_mla() == mla);
-    REQUIRE(p.mla_batch_dma == keys.empty() && p.mla_restore_high_priority == keys.empty());
-    REQUIRE(p.disk_bytes() == (mla ? 7962624u : 48u << 20));
+    REQUIRE(p.disk_bytes() == (mla ? 7962624u : (6u * heads) << 20));
     if (identity.empty()) identity = p.storage_identity();
     REQUIRE(identity == p.storage_identity());
     Server server{fork()};
@@ -361,13 +365,11 @@ void portable(const char* exe, const std::string& path, bool mla) {
       ranks.emplace_back(new Metadata(socket, cfg, "engine", "portable", i, tp, 8));
     auto splits = std::count_if(writers.begin(), writers.end(),
                                 [tp](unsigned writer) { return writer < tp; });
-    auto expected = p.staging.split_plan(p, splits);
+    auto expected = p.staging.split_plan(p, p.replicated() ? 0 : splits);
     for (const auto& rank : ranks) {
       const auto& plan = rank->plan();
       REQUIRE(plan.kv.ranks == tp && plan.kv.format == p.format);
       REQUIRE(plan.private_bytes == expected.private_bytes);
-      REQUIRE(plan.mla_batch_dma == p.mla_batch_dma);
-      REQUIRE(plan.mla_restore_high_priority == p.mla_restore_high_priority);
     }
     if (!keys.empty()) {
       auto hits = scheduler.acquire(keys);
@@ -382,9 +384,14 @@ void portable(const char* exe, const std::string& path, bool mla) {
       scheduler.cancel(hits);
     }
     keys.push_back("key" + std::to_string(keys.size()));
-    writers.push_back(tp);
+    writers.push_back(p.shards());
     auto w = scheduler.reserve({keys.back()}).at(0);
-    for (unsigned i=0; i<p.shards(); ++i) ranks[i]->commit(w);
+    for (unsigned i = 0; i < tp; ++i) {
+      if (!p.writes(i)) continue;
+      REQUIRE(scheduler.acquire({keys.back()}).empty());
+      if (p.pages() && p.replicated()) ranks[i]->publish(w.stage, w.generation);
+      ranks[i]->commit(w);
+    }
     auto hit = scheduler.acquire({keys.back()});
     REQUIRE(hit.size() == 1);
     scheduler.cancel(hit);
@@ -534,8 +541,24 @@ void snapshot_recovery(const char* exe, const std::string& path) {
     server.stop(pass == 2 || pass == 4 ? SIGTERM : SIGKILL);
   }
 }
+void shared_window_exhaustion() {
+  using Sharing = KVLayout::Sharing;
+  ReadWindows windows;
+  windows.init(ReadMode::FixedOrPrivate, 1);
+  uint64_t shared = 0, fallback = 0, split = 0;
+  REQUIRE(windows.acquire(shared, 1, false, Sharing::Replica) && shared);
+  REQUIRE(windows.acquire(shared, 2, true, Sharing::Replica));
+  REQUIRE(windows.acquire(fallback, 3, false, Sharing::Replica) && !fallback);
+  REQUIRE(!windows.release(shared));
+  REQUIRE(!windows.acquire(split, 4, false, Sharing::Split));
+  REQUIRE(windows.release(shared));
+  REQUIRE(windows.acquire(fallback, 5, true, Sharing::Replica) && !fallback);
+  REQUIRE(windows.acquire(split, 6, false, Sharing::Split) && split != shared);
+  REQUIRE(windows.release(split));
+}
 }  // namespace
 int main(int argc, char** argv) try {
+  shared_window_exhaustion();
   REQUIRE(argc == 2);
   ReadFence fence{};
   auto first = flight_id(1, 0), next = flight_id(2, 0);
@@ -565,8 +588,7 @@ int main(int argc, char** argv) try {
   for (bool replica : {false, true}) exercise(argv[1], pattern, replica);
   REQUIRE(window_count(100, 24u << 20) == 42);
   exercise(argv[1], pattern, true, 160);
-  portable(argv[1], pattern, false);
-  portable(argv[1], pattern, true);
+  for (unsigned heads : {8u, 4u, 0u}) portable(argv[1], pattern, heads);
   recovery(argv[1], pattern);
   snapshot_recovery(argv[1], pattern);
   auto profile = pattern + "/depth.json";
@@ -617,22 +639,21 @@ int main(int argc, char** argv) try {
   std::ofstream(shape_path)
       << R"({"num_hidden_layers":32,"kv_lora_rank":448,"qk_rope_head_dim":64})";
   auto mla = staged(2);
-  REQUIRE(mla.primary_only());
+  REQUIRE(mla.replicated());
   REQUIRE(mla.storage_identity() == staged(1).storage_identity());
   mla.validate_view(true, 32, 1, 896, 128);
   fixture.mla(27, 512, 64);
-  auto replica = staged(2, R"(,"staging_gib":50,"mla_batch_dma":false)");
-  REQUIRE(!replica.mla_batch_dma);
+  auto replica = staged(2, R"(,"staging_gib":50)");
   auto pages = [](uint64_t n) {
     return (n + 2 * mib - 1) / (2 * mib) * (2 * mib);
   };
   auto windows = window_count(replica.capacity, replica.block_bytes);
-  auto fences = (replica.block_bytes + stripe - 1) / stripe * sizeof(ReadFence);
+  auto fences = replica.block_bytes / 4096 * sizeof(ReadFence);
   REQUIRE(pages(replica.private_for(0)) * 2 + pages(replica.write_bytes()) +
               pages(windows * (replica.block_bytes + fences)) <=
           replica.staging.total);
   auto tiny = staged(2, R"(,"staging_gib":1)");
-  REQUIRE(tiny.staging.mla_slots && tiny.staging.mla_slots < windows);
+  REQUIRE(tiny.staging.read_windows && tiny.staging.read_windows < windows);
   REQUIRE(tiny.staging.shared_bytes + 2 * pages(tiny.private_for(0)) <=
           tiny.staging.total);
   for (auto bad : {"0000:aa:20.0", "0000:aa:00.8", "0000:AA:00.0",

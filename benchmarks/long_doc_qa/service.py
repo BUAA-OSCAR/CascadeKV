@@ -12,6 +12,7 @@ import urllib.request
 from pathlib import Path
 
 from ..common import GIB, write
+from ..common.processes import metadata_ready
 from .launch import plan
 from .monitor import cg, mem, urlget
 
@@ -104,7 +105,7 @@ def serve(a, out, b, baseline, limit):
                 for i in range(240):
                     if mp.poll() is not None:
                         raise RuntimeError(f"metadata exited ({mp.returncode}), see {out / 'meta.log'}")
-                    if (out / "meta.sock").is_socket():
+                    if metadata_ready(out / "meta.sock"):
                         break
                     time.sleep(1)
                 else:

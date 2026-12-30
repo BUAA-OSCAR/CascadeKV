@@ -5,16 +5,22 @@
 #include <cerrno>
 
 namespace ckv {
-// One reader per stored shard for all chunks of a block. MLA stores one
-// shard regardless of TP. Extent IDs keep peers in sync across submit orders.
-inline uint32_t shared_read_owner(uint64_t extent, uint32_t shards,
-                                  uint32_t ranks, uint32_t rank) {
-  if (ranks <= shards) return rank;
-  const auto group = ranks / shards;
-  return rank - rank % group + extent % group;
+// Reads accept any compatible source. New writes use the live layout.
+inline int check_shard_access(const KVLayout& kv, uint32_t rank, uint64_t ref,
+                              bool write) {
+  const auto stored = kv.stored_shards(ref);
+  if (!kv.valid_writer(stored) || (write && stored != kv.shards()))
+    return -EINVAL;
+  return write && !kv.writes(rank) ? -EPERM : 0;
 }
 
-// A portable block stores consecutive shards in writer rank order. Several
+inline bool valid_staged_write(const KVLayout& kv, uint32_t rank, uint64_t off,
+                               uint64_t pos, uint64_t len) {
+  return !pos && len == kv.block_bytes &&
+         off % kv.disk_bytes() == kv.shard(rank) * kv.block_bytes;
+}
+
+// A portable block stores consecutive physical shards in order. Several
 // readers can share one wider source, or one reader can merge several shards.
 struct PageRange {
   uint64_t offset, length, source;
@@ -24,6 +30,14 @@ inline PageRange page_range(uint64_t bytes, uint32_t reader, uint32_t rank,
   const uint64_t ratio = reader > writer ? reader / writer : 1;
   const uint64_t source = (rank / ratio) * ratio * bytes;
   return {source + pos * ratio, length * ratio, source};
+}
+
+// Logical offsets are per worker. A wider stored shard is read once into
+// the same source window by all its readers, including their replicas.
+inline PageRange shard_range(const KVLayout& kv, uint32_t rank, uint64_t ref,
+                             uint64_t pos, uint64_t length) {
+  return page_range(kv.block_bytes, kv.shards(), kv.shard(rank),
+                    kv.stored_shards(ref), pos, length);
 }
 
 // Source is relative to the worker's host window. The destination row

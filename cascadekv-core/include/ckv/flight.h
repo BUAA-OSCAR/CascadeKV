@@ -10,25 +10,22 @@ namespace ckv {
 inline uint32_t window_count(uint32_t capacity, uint64_t bytes) {
   return std::min<uint64_t>({capacity, 128, (1ull << 30) / bytes});
 }
-// Bound the aggregate write pool across all shards. Stage IDs start at 1.
-inline uint32_t stage_count(uint32_t capacity, uint64_t bytes,
-                            uint32_t shards) {
-  return window_count(capacity, bytes * shards);
-}
 inline uint64_t flight_id(uint64_t serial, uint32_t slot) {
   return (serial << 8) | slot;
 }
-inline uint32_t mla_slot(uint64_t id) {
+inline uint32_t pool_slot(uint64_t id) {
   return id & 0xffffu;
 }
 inline uint32_t window_index(uint64_t id) {
   return id & 255;
 }
 
-// The designated reader or a timed-out peer claims each piece in shared memory.
+// Exactly one rank claims a chunk in each generation of the shared slot.
 // Publish only after every stripe has completed. A later lease for the
 // same block must not accidentally consume an earlier completion.
 struct alignas(64) ReadFence {
+  // One position per possible chunk start, independent of calibration.
+  static constexpr uint64_t index(uint64_t offset) { return offset / 4096; }
   uint64_t state;
   static_assert(__atomic_always_lock_free(sizeof(state), nullptr));
   bool claim(uint64_t id) {

@@ -10,7 +10,7 @@ constexpr uint64_t CKV_WRITE_REGION = 2;
 constexpr uint64_t CKV_SPLIT_REGION = 3;
 // Opaque request IDs retain this bit through completion. A waiting shared-read
 // consumer holds a tracking record but no physical read credit.
-constexpr uint64_t CKV_MLA_WAITER = uint64_t{1} << 63;
+constexpr uint64_t CKV_SHARED_WAITER = uint64_t{1} << 63;
 // Optional mappings for cross-TP reads. The worker holds a mapping through H2D.
 struct ckv_split_ops {
   int (*map)(ckv_io_t*, uint64_t, void**) = nullptr;

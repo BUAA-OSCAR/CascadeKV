@@ -136,7 +136,8 @@ Pool::Pool(Profile& cfg, const std::string& name, bool owner, PoolMode mode)
   // A stable, pool-specific name lets the next exclusive metadata owner
   // reclaim staging after a crash. The extra page fences stale clients.
   const auto length = cfg.write_bytes();
-  const auto total = split_offset(cfg, cfg.shared_reads() ? cfg.capacity : 0);
+  const auto total = split_offset(
+      cfg, cfg.staging.mode == ReadMode::Mapped ? cfg.capacity : 0);
   auto flags = O_RDWR | (owner ? O_CREAT : 0);
   stage.fd = shm_open(stage_name.c_str(), flags, 0600);
   check(stage.fd, "open shared staging");

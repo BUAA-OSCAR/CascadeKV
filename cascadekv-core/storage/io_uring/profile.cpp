@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ckv/profile.h"
-#include "../config.h"
+#include "ckv/config.h"
 #include "ckv/io.h"
 #include "file_blob.h"
 #include <fcntl.h>
@@ -15,9 +15,14 @@ void Profile::load_storage(Config cfg, const char* path) {
   if (!std::filesystem::path(storage_path).is_absolute() ||
       std::filesystem::path(storage_path).lexically_normal() == "/")
     throw std::invalid_argument("expected an absolute, dedicated storage_path");
+  if (single_mla() && replicated()) {
+    if (cfg.has("mla_balanced_reads") && !cfg.flag("mla_balanced_reads"))
+      throw std::invalid_argument("MLA ranks share reads automatically");
+    if (cfg.has("mla_read_pool_mib"))
+      pool_bytes = uint64_t(cfg.number("mla_read_pool_mib", 497664)) << 20;
+  }
   capacity = cfg.capacity_blocks(disk_bytes());
-  if (block_bytes * ranks > (1ull << 30) ||
-      extent_count() > UINT64_MAX / disk_bytes())
+  if (disk_bytes() > (1ull << 30) || extent_count() > UINT64_MAX / disk_bytes())
     throw std::invalid_argument("invalid io_uring geometry");
   if (!path) return;  // Offline tools check the layout when opening the pool.
   file::Fd root;

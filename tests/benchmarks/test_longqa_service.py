@@ -75,7 +75,7 @@ class ServiceExit(unittest.TestCase):
             patch.multiple(service, plan=lambda *_: launch, start=Mock(side_effect=[meta, engine]),
                            setlimit=lambda _: None, mem=dict, cg=lambda _: "",
                            urlget=lambda _: b'{"data":[1]}'),
-            patch.object(Path, "is_socket", return_value=True),
+            patch.object(service, "metadata_ready", return_value=True),
             patch.object(runner, "plan", return_value=launch),
             patch.object(runner, "measure", return_value=0),
             patch.object(runner, "prepare_pool"),

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "backend.h"
+#include "ckv/config.h"
 #include "cuda/cross_layer.h"
 #include "cuda/mla.h"
 #include "cuda/page_layout.h"
@@ -17,9 +18,19 @@ void Layout::init(const Geometry& g) {
 
   bytes = uint64_t(g.layers) * g.width * kBlock * (mla ? 1 : 2);
   scratch = mla;
+  if (mla) {
+    // Stream and DMA choices are local to this CUDA worker.
+    auto json = ckv::read_profile_json(g.profile.c_str());
+    ckv::Config cfg{json.get()};
+    if (cfg.has("mla_restore_high_priority"))
+      high_priority = cfg.flag("mla_restore_high_priority");
+    if (cfg.has("mla_batch_dma")) batch_dma = cfg.flag("mla_batch_dma");
+  }
 }
 
 void Layout::configure(const Geometry& g, const ckv::KVLayout& kv) {
+  shards = kv.shards();
+  shard = kv.shard(g.rank);
   if (g.width % 16)
     throw std::invalid_argument("CUDA KV rows must be 16-byte aligned");
   if (kv.single_mla() && (g.layers > 64 || g.width > 65536))
@@ -28,13 +39,12 @@ void Layout::configure(const Geometry& g, const ckv::KVLayout& kv) {
 }
 
 int Layout::restore_stream(Stream* stream, const Geometry& g,
-                           const ckv::WorkerPlan& plan, const void* probe) {
+                           const void* probe) {
   int priority = 0;
-  int rc = mla && plan.mla_restore_high_priority
-               ? create_high_priority_stream(stream, &priority)
-               : create_stream(stream);
+  int rc = mla && high_priority ? create_high_priority_stream(stream, &priority)
+                                : create_stream(stream);
   if (rc || !mla || !probe) return rc;
-  if (plan.mla_batch_dma) {
+  if (batch_dma) {
     rc = probe_mla_dma(probe, *stream);
     if (rc) return rc;
   }
@@ -98,8 +108,8 @@ Queue* Layout::open(const Geometry& g, const uint64_t* stream_ids,
   }
   if (!mla) {
     Transfer op{};
-    op.page_tp = g.ranks;
-    op.rank = g.rank;
+    op.page_tp = shards;
+    op.rank = shard;
     op.batched = true;
     op.pool = reinterpret_cast<void*>(g.pools[0]);
     op.page_tokens = g.page;

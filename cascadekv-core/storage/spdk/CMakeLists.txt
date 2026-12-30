@@ -39,7 +39,7 @@ else()
 endif()
 target_link_libraries(ckv_snapshot PRIVATE ckv_crc)
 if(TARGET ckv_pool_storage)
-  target_sources(ckv_pool_storage PRIVATE nvme.cpp blob.cpp blob_map.c ${CKV_CATALOG} maintenance.cpp)
+  target_sources(ckv_pool_storage PRIVATE nvme.cpp blob.cpp blob_map.c ${CKV_CATALOG} directory_updates.cpp maintenance.cpp)
   target_include_directories(ckv_pool_storage PRIVATE "${SPDK_ROOT}/lib/blob")
   target_link_libraries(ckv_pool_storage PUBLIC "-Wl,--no-as-needed" PkgConfig::SPDK_IO
     ${SPDK_LIBS_STATIC_LDFLAGS} "-Wl,--as-needed" PRIVATE ckv_crc)

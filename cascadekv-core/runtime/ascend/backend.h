@@ -16,8 +16,7 @@ struct Layout {
   static constexpr int restore_streams() { return kMaxStreams; }
   void init(const Geometry& g);
   void configure(const Geometry&, const ckv::KVLayout&);
-  int restore_stream(Stream*, const Geometry&, const ckv::WorkerPlan&,
-                     const void* probe);
+  int restore_stream(Stream*, const Geometry&, const void* probe);
   Queue* open(const Geometry& g, const uint64_t* streams,
               const uint64_t*) const;
   int save(const Geometry&, const Op&, const int64_t* map, void* dst,

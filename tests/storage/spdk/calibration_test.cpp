@@ -99,19 +99,17 @@ void lifecycle() {
   check(small.identity() != defaults.identity());
   check(small.staging.writes == 32 && small.staging.private_bytes == 256 * MiB);
   auto scatter = budget(true);
-  check(scatter.staging.mla_slots == 128);
-  check(!scatter.mla_batch_dma && scatter.mla_restore_high_priority);
+  check(scatter.staging.read_windows == 128);
   auto batch = budget(true, R"(,"mla_batch_dma":true)");
-  check(batch.mla_batch_dma && batch.mla_restore_high_priority);
   check(batch.storage_identity() == scatter.storage_identity());
-  check(batch.identity() != scatter.identity());
+  check(batch.identity() == scatter.identity());
   for (auto bytes : std::array<uint64_t, 3>{8 * MiB, 7776 * 1024, 24 * MiB}) {
     for (bool mla : {false, true}) {
       auto p = budget(mla, R"(,"staging_gib":1)", bytes);
       auto charge = [](uint64_t n) { return (n + staging_page - 1) / staging_page * staging_page; };
       auto written = charge(p.staging.writes * p.shards() * bytes);
-      auto shared = charge(p.staging.mla_slots *
-                           (bytes + fence_count(bytes) * sizeof(ReadFence)));
+      auto shared = charge(p.staging.read_windows *
+                           (bytes + bytes / 4096 * sizeof(ReadFence)));
       auto priv = charge(p.staging.private_bytes) * p.ranks;
       check(p.staging.total == (1ull << 30) && written && bool(shared) == mla);
       check(priv && !(p.staging.private_bytes % bytes));

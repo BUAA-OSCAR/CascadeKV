@@ -37,8 +37,16 @@ void verify(bool mla, bool batch, int streams = 0, int width = 1152) {
   device::Layout layout{};
   layout.init(g);
   REQUIRE(layout.bytes == bytes);
-  ckv::WorkerPlan plan{};
-  plan.mla_batch_dma = batch;
+  if (!mla) {
+    ckv::KVLayout kv{};
+    kv.ranks = 8;
+    kv.kv_heads = 4;
+    auto replica = g;
+    replica.ranks = kv.ranks;
+    replica.rank = 7;
+    layout.configure(replica, kv);
+    REQUIRE(layout.shards == 4 && layout.shard == 3);
+  }
   auto* file = std::tmpfile();
   REQUIRE(file);
   if (streams < 0)
@@ -50,7 +58,7 @@ void verify(bool mla, bool batch, int streams = 0, int width = 1152) {
   REQUIRE(!std::fflush(file));
   g.profile = "/proc/self/fd/" + std::to_string(fileno(file));
   device::Stream stream{};
-  REQUIRE(!layout.restore_stream(&stream, g, plan, host));
+  REQUIRE(!layout.restore_stream(&stream, g, host));
   std::fclose(file);
   REQUIRE(layout.restore_streams() == (streams ? streams : (mla ? 1 : 2)));
   REQUIRE(layout.batch == batch && layout.scratch == bool(streams));
@@ -58,7 +66,7 @@ void verify(bool mla, bool batch, int streams = 0, int width = 1152) {
   void* scratch[2]{};
   for (int i = 0; i < streams; ++i) HIP(hipMalloc(&scratch[i], bytes));
   if (streams == 2) {
-    REQUIRE(!layout.restore_stream(&second, g, plan, nullptr));
+    REQUIRE(!layout.restore_stream(&second, g, nullptr));
     uint64_t ids[] = {uintptr_t(stream), uintptr_t(second)};
     uint64_t alias[] = {uintptr_t(scratch[0]), uintptr_t(scratch[0])};
     REQUIRE(!layout.open(g, ids, alias));

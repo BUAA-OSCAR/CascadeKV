@@ -27,7 +27,7 @@ from benchmarks.common.config import (
     validate_raw,
 )
 from benchmarks.common.metrics import summarize
-from benchmarks.common.processes import process, wait_for
+from benchmarks.common.processes import metadata_ready, process, wait_for
 
 
 def initial_cache(root, run):
@@ -179,7 +179,7 @@ def main():
                 command,
                 out / "meta.log", env, shutdown_timeout=120
             ))
-            wait_for(child, socket.is_socket, 600)
+            wait_for(child, lambda: metadata_ready(socket), 600)
         else:
             profile, offload = baselines.profile(args.system, pool, io)
             write(out / "lmcache.yaml", profile)

@@ -17,13 +17,12 @@ void Layout::init(const Geometry& g) {
 
 void Layout::configure(const Geometry& g, const ckv::KVLayout& kv) {
   if (kv.pages()) {
-    planes.tp = kv.ranks;
-    planes.rank = g.rank;
+    planes.tp = kv.shards();
+    planes.rank = kv.shard(g.rank);
   }
 }
 
-int Layout::restore_stream(Stream* stream, const Geometry&,
-                           const ckv::WorkerPlan&, const void*) {
+int Layout::restore_stream(Stream* stream, const Geometry&, const void*) {
   return create_stream(stream);
 }
 

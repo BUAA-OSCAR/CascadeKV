@@ -58,7 +58,7 @@ void worker(int fd, int rank, const std::string& name, const std::string& cfg,
   for (int i = 0; i < (mla ? layers : 1); ++i)
     ptrs.push_back(uintptr_t(pool) + i * (size / layers));
   std::vector<uint64_t> expected(size / 8), result(size / 8);
-  uint64_t state = 1 + (spec.primary_only() ? 0 : rank);
+  uint64_t state = 1 + spec.shard(rank);
   for (auto& x : expected) {
     state = state * 6364136223846793005ull + 1;
     x = state;
@@ -285,7 +285,7 @@ int main(int argc, char** argv) try {
     auto elapsed = std::chrono::duration<double>(Clock::now() - start).count();
     if (baseline) target.index.cancel(tickets);
     target.run('F');  // Keep one trial's completions out of the next one.
-    ok(actual == bytes * ((spec.primary_only() && !baseline) ? 1 : spec.ranks),
+    ok(actual == bytes * (baseline ? spec.ranks : spec.shards()),
        "unexpected SSD read volume");
     if (i)
       (baseline ? independent : samples).push_back(elapsed);
@@ -294,9 +294,9 @@ int main(int argc, char** argv) try {
     if (!i || i == 10) target.run('V');
   };
   for (int i = 0; i < 11; ++i) {
-    if (spec.primary_only() && i % 2) trial(true, i);
+    if (spec.replicated() && i % 2) trial(true, i);
     trial(false, i);
-    if (spec.primary_only() && !(i % 2)) trial(true, i);
+    if (spec.replicated() && !(i % 2)) trial(true, i);
   }
   if (spec.single_mla()) {
     target.run('Z');
@@ -308,7 +308,7 @@ int main(int argc, char** argv) try {
     printf("MLA prefix check passed skip=37 chunk_bytes=%lu\n",
            spec.chunk_bytes());
   }
-  if (spec.primary_only() && reader) {
+  if (spec.replicated() && reader) {
     writer.run('Z');
     reader->run('Z');
     // The second engine consumes the same windows after the first TP
@@ -343,7 +343,7 @@ int main(int argc, char** argv) try {
       "iterations=%zu "
       "mean_ms=%.3f logical_gib_s=%.3f\n",
       reader ? "multi-engine" : "single-engine", async_restore,
-      spec.primary_only(), blocks, spec.block_bytes * blocks, samples.size(),
+      spec.replicated(), blocks, spec.block_bytes * blocks, samples.size(),
       1000 * sec, double(spec.ranks) * blocks * spec.block_bytes / sec / (1ull << 30));
 } catch (const std::exception& e) {
   fprintf(stderr, "roundtrip: %s\n", e.what());

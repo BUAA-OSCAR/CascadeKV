@@ -15,7 +15,8 @@ constexpr uint64_t stripe = 128 * 1024;
 constexpr uint64_t staging_page = 2ull << 20;
 struct StorageOptions {
   static constexpr bool sparse_reads = false;
-  static constexpr StagingLimits staging_limits{staging_page, 0, stripe};
+  static constexpr uint64_t pool_bytes = 0;
+  static constexpr StagingLimits staging_limits{staging_page, 0};
   static constexpr unsigned default_qd = 4, max_qd = 256;
   std::vector<std::string> devices;
   uint32_t shm_id = 0;
@@ -42,7 +43,6 @@ struct StorageOptions {
   std::string pool_name;
   bool formatting() const { return action == Action::Format; }
 };
-inline uint64_t fence_count(uint64_t block) { return 1 + (block - 1) / stripe; }
 struct Address {
   size_t device;
   uint64_t offset;

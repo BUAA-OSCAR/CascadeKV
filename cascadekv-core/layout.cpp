@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ckv/layout.h"
-#include "storage/config.h"
+#include "ckv/config.h"
 #include <filesystem>
 
 namespace ckv {
@@ -56,7 +56,7 @@ void KVLayout::validate_view(bool mla, unsigned count, unsigned heads,
     throw std::invalid_argument(
         "KVCache layers or attention type differ from model_config");
   if (pages()) {
-    const auto local = kv_heads / ranks;
+    const auto local = kv_heads / shards();
     if ((heads && heads != local) || width != row_bytes() ||
         (value_width && value_width != width))
       throw std::invalid_argument(
@@ -80,9 +80,10 @@ void KVLayout::resolve_kv(Config cfg) {
     throw std::invalid_argument("cannot read model_config: " + path.string());
   read_model(*this, {root.get()});
   if (pages()) {
-    if (kv_heads % ranks)
-      throw std::invalid_argument("GQA requires whole KV heads per rank");
-    block_bytes = token_plane * layers * 2 * (kv_heads / ranks) * head_dim;
+    if (kv_heads % shards() || ranks % shards())
+      throw std::invalid_argument(
+          "KV heads must split or replicate evenly across TP");
+    block_bytes = token_plane * layers * 2 * (kv_heads / shards()) * head_dim;
   } else {
     block_bytes = token_plane * layers * (latent_dim + rope_dim);
   }

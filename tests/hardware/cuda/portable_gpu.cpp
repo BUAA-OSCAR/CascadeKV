@@ -31,7 +31,7 @@ int main(int argc, char** argv) try {
   ckv::Metadata index(argv[2], argv[1], engine, "portable-test", -1, tp, 4);
   if (phase == "bounded") {
     auto a = index.acquire({"a"});
-    CHECK(cfg.staging.mla_slots == 1 && a.size() == 1 && a[0].flight);
+    CHECK(cfg.staging.read_windows == 1 && a.size() == 1 && a[0].flight);
     auto joined = index.acquire({"a", key});
     CHECK(joined.size() == 1 && joined[0].flight == a[0].flight);
     index.cancel(a);
@@ -40,7 +40,7 @@ int main(int argc, char** argv) try {
   }
   if (overflow) {
     auto held = index.acquire({"a"});
-    CHECK(held.size() == 1 && held[0].flight && cfg.staging.mla_slots == 1);
+    CHECK(held.size() == 1 && held[0].flight && cfg.staging.read_windows == 1);
     // A full read pool ends the prefix. Retry after freeing its only slot.
     CHECK(index.acquire({key}).empty());
     index.cancel(held);
@@ -53,8 +53,8 @@ int main(int argc, char** argv) try {
   CHECK(found.size() == size_t(read));
   auto ticket = read ? found.at(0) : index.reserve({key}).at(0);
   CHECK(ticket.generation && (!read || bool(ticket.stage) == staged));
-  if (read && mla && !staged)
-    CHECK(bool(ticket.flight) == bool(cfg.staging.mla_slots));
+  if (read && !staged)
+    CHECK(bool(ticket.flight) == bool(cfg.staging.read_windows));
   Op op{ticket.generation, ticket.slot, phase == "skip" ? 37u : 0u,
         {}, ticket.lease, ticket.flight, ticket.stage};
   for (int i = 0; i < 16; ++i) op.pages[i] = (i * 7 + (read ? 5 : 1)) % 16;
@@ -77,20 +77,21 @@ int main(int argc, char** argv) try {
     for (int t = op.skip; t < 256; ++t) {
       int page = op.pages[t / 16];
       for (int p = 0; p < (mla ? layers : layers * 2); ++p) {
-        size_t row = mla ? p * 256 * group.size() + page * 16 + t % 16 :
-                           (page * 96 + p) * 16 + t % 16;
+        size_t row = mla ? p * 256 * group.size() + page * 16 + t % 16
+                         : (page * 2 * layers + p) * 16 + t % 16;
         for (int x = 0; x < width; ++x) {
-          int global = x + (mla ? 0 : rank * width);
+          int global = x + int(cfg.shard(rank)) * width;
           host[row * width + x] =
               (p * 139 + t * 73 + global * 11 + (global >> 8) * 37 + key[0]) & 255;
           if (multi)
-            host[(row + 256) * width + x] =
-                (p * 139 + t * 73 + global * 11 + (global >> 8) * 37 + 'a') & 255;
+            host[(mla ? 256 * width : bytes) + row * width + x] =
+                (p * 139 + t * 73 + global * 11 + (global >> 8) * 37 + 'a') &
+                255;
         }
       }
     }
-    // Rank 1 must never supply bytes for an MLA save.
-    if (cfg.primary_only() && !read && rank == 1) host[bytes - 1] ^= 1;
+    // Replica writes must never replace the primary copy.
+    if (!read && !cfg.writes(rank)) host[bytes - 1] ^= 1;
     int ordinal = 0;
     if (parallel) {
       int count = 0;
@@ -133,7 +134,7 @@ int main(int argc, char** argv) try {
         CHECK(device::drain(nullptr) == 0);
         w.save({op}, 0);
         w.flush();
-        if (!parallel && step + 1 < tp && !cfg.primary_only())
+        if (!parallel && cfg.shard(step) + 1 < cfg.shards())
           CHECK(index.acquire({key}).empty());
       }
     }
@@ -174,7 +175,7 @@ int main(int argc, char** argv) try {
     }
   }
   if (read) {
-    CHECK(physical == (staged ? 0 : mla ? total : cfg.disk_bytes()));
+    CHECK(physical == (staged ? 0 : group.size() * cfg.disk_bytes()));
     std::printf("verified one logical read: %lu bytes\n", physical);
   }
   std::printf("PASS %s tp=%d key=%s rank_bytes=%zu chunk=%lu\n", argv[3], tp,

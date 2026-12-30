@@ -50,6 +50,12 @@ def wait_for(server, healthy, timeout):
     raise TimeoutError(f"service did not become ready ({server.args[0]})")
 
 
+def metadata_ready(path):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as sock:
+        sock.settimeout(1)
+        return sock.connect_ex(str(path)) == 0
+
+
 def port_open(port):
     with socket.socket() as sock:
         sock.settimeout(1)

@@ -11,21 +11,40 @@ import time
 
 def run(meta, worker, mode="fallback"):
     cores = sorted(os.sched_getaffinity(0))
-    if len(cores) < 2:
-        raise RuntimeError("two CPU IDs are required")
-    owner = cores[0]
+    staged = mode in ("staged1", "staged2")
+    tp = 2 if mode == "staged2" else 1
+    if len(cores) <= tp:
+        raise RuntimeError(f"{tp + 1} CPU IDs are required")
     with tempfile.TemporaryDirectory(prefix="ckv-pool-") as root:
         root = Path(root)
         config = root / "io.json"
         model = root / "config.json"
-        model.write_text(json.dumps(dict(num_hidden_layers=48, num_attention_heads=40,
-                                         num_key_value_heads=8, head_dim=128)))
-        io = dict(
-            backend="io_uring", storage_path=str(root / "files"),
-            model_config=str(model), capacity=4, ranks=1,
-            cores=[owner], snapshot_core=next(c for c in cores if c != owner),
-            read_priority=True, read_qd=32, snapshot_interval_ms=5000,
+        shape = (
+            dict(num_hidden_layers=27, kv_lora_rank=512, qk_rope_head_dim=64)
+            if staged
+            else dict(
+                num_hidden_layers=48,
+                num_attention_heads=40,
+                num_key_value_heads=8,
+                head_dim=128,
+            )
         )
+        model.write_text(json.dumps(shape))
+        io = dict(
+            backend="io_uring",
+            storage_path=str(root / "files"),
+            model_config=str(model),
+            capacity=4,
+            ranks=tp,
+            cores=cores[:tp],
+            snapshot_core=cores[tp],
+            read_priority=True,
+            read_qd=32,
+            snapshot_interval_ms=5000,
+        )
+        phases = (mode,) if staged else ("init", "write", "recover", "evict", "verify")
+        if staged:
+            io["staging_gib"] = 1
         config.write_text(json.dumps(io))
         calibration = root / "calibration.json"
         measurements = dict(ssd_gib_s=8, h2d_gib_s=16, control_us=0.25,
@@ -40,9 +59,9 @@ def run(meta, worker, mode="fallback"):
             assert record["ssd_count"] == 1 and record["stripe_kib"] == 32
             assert 32 <= record["dseq_kib"] <= record["dseq_max_kib"]
             calibration.write_bytes(data)
-        elif mode not in ("fallback", "retune"):
+        elif not staged and mode not in ("fallback", "retune"):
             raise ValueError(mode)
-        for phase in ("init", "write", "recover", "evict", "verify"):
+        for phase in phases:
             # Reopen the same snapshots under different runtime limits.
             if phase in ("recover", "verify"):
                 if mode in ("calibrated", "retune"):

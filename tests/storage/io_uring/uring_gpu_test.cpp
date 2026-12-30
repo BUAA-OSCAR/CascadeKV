@@ -41,6 +41,28 @@ int main(int argc, char** argv) try {
   const bool recover = phase == "recover" || phase == "verify";
   const bool replaced = phase == "evict" || phase == "verify";
   const std::string engine = "uring-test-" + std::to_string(getpid());
+  if (phase == "staged1" || phase == "staged2") {
+    // Simulate rank 0 publishing an MLA block before writeback completes.
+    const int tp = phase.back() - '0';
+    auto client = [&](int rank) {
+      return ckv::Metadata(argv[2], argv[1], engine, "mla", rank, tp, 4);
+    };
+    auto scheduler = client(-1);
+    auto owner = client(0);
+    auto write = scheduler.reserve({"prefix"}).at(0);
+    REQUIRE(write.stage && scheduler.acquire({"prefix"}).empty());
+    owner.publish(write.stage, write.generation);
+    auto hits = scheduler.acquire({"prefix"});
+    REQUIRE(hits.size() == 1 && hits[0].stage == write.stage &&
+            !hits[0].flight);
+    owner.commit(write);
+    owner.release(hits);
+    if (tp == 2) client(1).release(hits);
+    auto retained = scheduler.acquire({"prefix"});
+    REQUIRE(retained.at(0).stage == write.stage);
+    scheduler.cancel(retained);
+    return 0;
+  }
   constexpr int blocks = 2;
   constexpr size_t size = blocks * (48ull << 20);
   std::vector<unsigned char> input(size), output(size);

@@ -241,7 +241,7 @@ struct Lane {
   Job* first = nullptr;
   Job* last = nullptr;
 
-  size_t mla_waiters = 0;
+  size_t shared_waiters = 0;
   unsigned read_qd;
 
   void Enqueue(Job* j) {
@@ -255,7 +255,7 @@ struct Lane {
   bool Blocked() const {
     if (!first) return false;
     if (!first->block_id) return false;
-    return outstanding.size() - mla_waiters >= read_qd;
+    return outstanding.size() - shared_waiters >= read_qd;
   }
 
   void Complete(Job* j, int status) {
@@ -274,7 +274,7 @@ void FinishNative(Job* j) {
 
 extern "C" Lane* cascadekv_lane_create(ckv_io_t* client, const Region* slots,
                                        int count, unsigned read_qd) {
-  // A read-only MLA consumer borrows every host buffer from its peer.
+  // A read-only replica uses the shared pool for every restore.
   if (count < 0 || (count && !slots)) return nullptr;
   if (!client || !read_qd || read_qd > CKV_MAX_INFLIGHT)
     return nullptr;
@@ -373,7 +373,7 @@ extern "C" Request* cascadekv_lane_restore(int parts, Lane* l, Queue* q,
     block.ticket = d.disk_pin;
     block.pending = parts;
     if (d.window.host) {
-      // Shared staging and MLA windows both have their own host storage.
+      // Write staging and shared read windows both have their own host storage.
       head = &req->pieces[n * (parts - 1) + --borrowed];
     } else {
       idx = l->free.back();
@@ -422,7 +422,7 @@ extern "C" void cascadekv_lane_abort(Lane* l) {
   l->last = nullptr;
   for (auto* j : l->outstanding) l->Complete(j, -EIO);
   l->outstanding.clear();
-  l->mla_waiters = 0;
+  l->shared_waiters = 0;
 }
 
 extern "C" int cascadekv_lane_peak_reads(Lane* l) {
@@ -533,7 +533,7 @@ extern "C" int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle,
         if (rc)
           finish_read(j, rc);
         else {
-          if (j->rid & CKV_MLA_WAITER) ++l->mla_waiters;
+          if (j->rid & CKV_SHARED_WAITER) ++l->shared_waiters;
           inflight.push_back(j);
           l->peak = std::max(l->peak, static_cast<int>(inflight.size()));
         }
@@ -556,7 +556,7 @@ extern "C" int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle,
         Job* j = *it;
         *it = inflight.back();
         inflight.pop_back();
-        if (j->rid & CKV_MLA_WAITER) --l->mla_waiters;
+        if (j->rid & CKV_SHARED_WAITER) --l->shared_waiters;
         j->io.joined = row.joined;
         j->io.burst = burst;
         finish_read(j, row.status

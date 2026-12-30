@@ -3,9 +3,23 @@
 #include <cstdio>
 
 namespace ckv::catalog::detail {
-// Only the offline target links administrative operations. All descriptors
-// and blob ownership claims have been checked before manage() is called.
-void Directory::describe(const Entry& e, size_t blobs) const {
+Index Editor::select(SPDKStorageAddress* map, std::string& tag) {
+  if (cfg.action == Action::Format) {
+    format();
+    return {};
+  }
+  std::vector<Id> ids;
+  const auto selected = scan(ids);
+  if (manage(selected)) return {};
+  const auto& entry = checked_entry(selected);
+  if (cfg.action == Action::Delete) {
+    erase_pool(selected, ids);
+    return {};
+  }
+  return bind(entry, ids, map, tag);
+}
+
+void Editor::describe(const Entry& e, size_t blobs) const {
   std::printf(
       "pool=%s uuid=%s layout=%s capacity=%lu block_bytes=%lu blobs=%zu",
       e.name, hex(e.uuid).c_str(), e.layout, e.capacity, e.stride, blobs);
@@ -14,11 +28,13 @@ void Directory::describe(const Entry& e, size_t blobs) const {
   std::putchar('\n');
 }
 
-bool Directory::manage(size_t selected) {
+bool Editor::manage(size_t selected) {
   const auto orphans = addresses.size() - referenced.size();
   const bool maintenance = cfg.action == Action::Audit ||
                            cfg.action == Action::Repair ||
                            cfg.action == Action::Reclaim;
+  if (cfg.action == Action::List)
+    for (const auto& e : entries) describe(e, containers(e.capacity, e.stride));
   if (cfg.action == Action::List || cfg.action == Action::Check ||
       maintenance || orphans)
     std::printf("store=%s generation=%lu pools=%zu free_gib=%lu orphans=%zu\n",
@@ -72,7 +88,7 @@ bool Directory::manage(size_t selected) {
   return false;
 }
 
-void Directory::erase_pool(size_t selected, const std::vector<Id>& ids) {
+void Editor::erase_pool(size_t selected, const std::vector<Id>& ids) {
   const auto meta = entries.at(selected).meta;
   entries.erase(entries.begin() + selected);
   auto retired = shared() ? detach_unused() : std::vector<Id>{meta};

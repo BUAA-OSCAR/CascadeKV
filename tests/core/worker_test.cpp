@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "cuda/mla.h"
+#include "cuda/backend.h"
 #include "fake_cuda.h"
 #include "ckv/io.h"
 
@@ -82,6 +83,7 @@ int ScatterMla(const uint64_t* pools, MlaBlock* jobs, int64_t count, int64_t,
   }
   return cudaSuccess;
 }
+static bool joined_read = false;
 static std::atomic<int> writes{0}, reads{0};
 static std::atomic<bool> hold_read{false}, hold_write{false};
 struct ckv_io {
@@ -158,6 +160,7 @@ extern "C" int ckv_read(ckv_io_t* c, uintptr_t handle, uint64_t ref,
     return -EINVAL;
   std::memcpy(c->staging + offset, c->storage.data() + pos, bytes);
   int rc = c->complete(id, bytes);
+  c->completions.back().joined = joined_read;
   peak_reads = std::max(peak_reads.load(), c->completions.size());
   if (hold_read) c->held = *id;
   ++reads;
@@ -710,13 +713,15 @@ void completions() {
   CHECK(next.at(0).stage && next.at(1).stage && next[0].stage != next[1].stage);
 }
 // One staging hit and one SSD block with a shorter final chunk.
-void bandwidth_trace(const char* directory = nullptr, size_t size = 5 << 20) {
+void bandwidth_trace(const char* directory = nullptr, size_t size = 5 << 20,
+                     bool follower = false) {
   TestPool pool(2, 1);
   std::string dir = directory ? directory : pool.root;
   auto scheduler = pool.client("bandwidth", -1);
   std::vector<unsigned char> gpu(2 * block, 7);
   CHECK(setenv("AE_BANDWIDTH_DIR", dir.c_str(), 1) == 0);
   chunk_bytes = size;
+  joined_read = follower;
   Worker worker({0,
                  1,
                  0,
@@ -749,11 +754,44 @@ void bandwidth_trace(const char* directory = nullptr, size_t size = 5 << 20) {
     std::array<int64_t, 5> row;
     CHECK(file.read(reinterpret_cast<char*>(row.data()), sizeof(row)));
     auto [bytes, start, end, copy, done] = row;
-    CHECK(bytes == int64_t(expected));
-    CHECK(0 < start && start < end && end <= copy && copy < done);
+    if (follower)
+      CHECK(!bytes && !start && !end && 0 < copy && copy < done);
+    else {
+      CHECK(bytes == int64_t(expected));
+      CHECK(0 < start && start < end && end <= copy && copy < done);
+    }
   }
   CHECK(file.peek() == EOF);
+  joined_read = false;
   chunk_bytes = block / 2;
+}
+
+void mla_options() {
+  TestPool pool(2, 1, true);
+  Geometry g{};
+  g.mla = true;
+  g.layers = 1;
+  g.pools = {1};
+  g.profile = pool.root + "/device.json";
+  auto options = [&](const char* json) {
+    std::ofstream(g.profile) << json;
+    device::Layout layout;
+    layout.init(g);
+    return layout;
+  };
+  auto defaults = options("{}");
+  CHECK(defaults.high_priority && !defaults.batch_dma);
+  auto custom =
+      options(R"({"mla_batch_dma":true,"mla_restore_high_priority":false})");
+  CHECK(!custom.high_priority && custom.batch_dma);
+  for (auto bad :
+       {R"({"mla_batch_dma":1})", R"({"mla_restore_high_priority":"false"})"}) {
+    try {
+      options(bad);
+      CHECK(false);
+    } catch (const std::invalid_argument&) {
+    }
+  }
 }
 
 void protect_overlapping_snapshot(bool mla, bool batch_dma = false) {
@@ -845,10 +883,12 @@ int main(int argc, char** argv) {
     return 0;
   }
   bandwidth_trace();
+  bandwidth_trace(nullptr, 5 << 20, true);
   bandwidth_trace(nullptr, 128 << 10);  // 64 pieces in a single block.
   io_depth();
   failed_save();
   completions();
+  mla_options();
   protect_overlapping_snapshot(false);
   protect_overlapping_snapshot(true);
   protect_overlapping_snapshot(true, true);

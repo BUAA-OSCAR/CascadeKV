@@ -36,7 +36,7 @@ def main():
                        snapshot_interval_ms=100)
 
         def run(pool, settings, phase=None, *, reject=False, mismatch=False):
-            sock = root / (uuid.uuid4().hex + ".sock")
+            sock = root / "meta.sock"
             config.write_text(json.dumps(dict(settings, storage_path=str(pool))))
             proc = subprocess.Popen([args.meta, config, sock],
                                     stderr=subprocess.PIPE if reject else None)

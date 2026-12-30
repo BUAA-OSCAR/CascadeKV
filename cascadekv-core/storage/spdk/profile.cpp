@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ckv/profile.h"
 #include "ckv/flight.h"
-#include "../config.h"
+#include "ckv/config.h"
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -61,8 +61,7 @@ void Profile::load_storage(Config cfg, const char*) {
   capacity = cfg.capacity_blocks(disk_bytes());
   if (store_gib && capacity > (store_gib << 30) / disk_bytes())
     throw std::invalid_argument("capacity exceeds store_gib");
-  if (capacity >
-      (UINT64_MAX - (offset_bytes * devices.size())) / block_bytes / ranks)
+  if (capacity > (UINT64_MAX - (offset_bytes * devices.size())) / disk_bytes())
     throw std::invalid_argument("invalid NVMe geometry");
 }
 

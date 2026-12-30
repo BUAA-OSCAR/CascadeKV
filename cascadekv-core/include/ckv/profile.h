@@ -9,16 +9,12 @@ struct Config;
 struct Profile : StorageOptions, KVLayout {
   StagingPlan staging;
   uint64_t private_for(uint32_t rank) const {
-    return sparse_reads && primary_only() && rank ? 0 : staging.private_bytes;
+    return staging.mode == ReadMode::Pooled && !writes(rank)
+               ? 0
+               : staging.private_bytes;
   }
-  uint64_t mla_bytes() const {
-    return uint64_t(staging.mla_slots) * block_bytes;
-  }
-  uint64_t write_bytes() const {
-    return staging.writes * block_bytes * shards();
-  }
-  bool mla_restore_high_priority = true;
-  bool mla_batch_dma = false;
+  uint64_t window_bytes() const { return staging.read_windows * disk_bytes(); }
+  uint64_t write_bytes() const { return staging.writes * disk_bytes(); }
   std::vector<int> cores;
   bool priority;
   int snapshot_core = -1;

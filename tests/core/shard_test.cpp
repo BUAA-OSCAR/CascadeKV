@@ -46,6 +46,42 @@ void check_mapping(unsigned writer, unsigned reader, unsigned rank,
 
 int main() {
   using Layout = ckv::KVLayout;
+  for (unsigned heads : {1u, 2u, 4u, 8u}) {
+    for (unsigned tp : {1u, 2u, 4u, 8u}) {
+      Layout kv{};
+      kv.kv_heads = heads;
+      kv.ranks = tp;
+      const auto count = std::min(tp, heads);
+      kv.block_bytes = 8192 * heads / count;
+      check(kv.shards() == count && kv.replicas() == tp / count);
+      check(kv.disk_bytes() == 8192 * heads);
+      check(kv.writer_tp(kv.tagged(1)) == count);
+      for (unsigned r = 0; r < tp; ++r) {
+        const auto shard = r * count / tp;
+        check(kv.shard(r) == shard);
+        check(kv.writes(r) == (r % (tp / count) == 0));
+        check(bool(kv.writer_mask() & (1u << r)) == kv.writes(r));
+        const auto offset = kv.disk_bytes() + shard * kv.block_bytes;
+        check(ckv::valid_staged_write(kv, r, offset, 0, kv.block_bytes));
+        check(
+            !ckv::valid_staged_write(kv, r, offset + 4096, 0, kv.block_bytes));
+        check(!ckv::valid_staged_write(kv, r, offset, 0, 0));
+        for (unsigned w = 1; w <= heads; w *= 2) {
+          auto ref = Layout::pack_extent(w, 1);
+          check(!ckv::check_shard_access(kv, r, ref, false));
+          check(ckv::check_shard_access(kv, r, ref, true) ==
+                (w != count     ? -EINVAL
+                 : kv.writes(r) ? 0
+                                : -EPERM));
+          auto range = ckv::shard_range(kv, r, ref, 0, kv.block_bytes);
+          check(kv.shared_read(ref) == (tp > std::min(heads, w)));
+          check(range.source == (r * std::min(w, count) / tp) *
+                                    (kv.disk_bytes() / std::min(w, count)));
+          check(range.length == kv.disk_bytes() / std::min(w, count));
+        }
+      }
+    }
+  }
   constexpr uint64_t last = UINT32_MAX;
   for (unsigned writer : {0, 1, 2, 4, 8}) {
     for (uint64_t id : {uint64_t{1}, uint64_t{1} << 31, last}) {
@@ -68,12 +104,6 @@ int main() {
   for (unsigned writer : {1, 2, 4, 8})
     for (unsigned reader : {1, 2, 4, 8})
       for (unsigned rank = 0; rank < reader; ++rank) {
-        // Consecutive blocks rotate within their own writer group.
-        const unsigned group = std::max(1u, reader / writer);
-        const auto base = rank / group * group;
-        for (unsigned id = 1; id <= group * 2; ++id)
-          check(ckv::shared_read_owner(id, writer, reader, rank) ==
-                base + id % group);
         check_mapping(writer, reader, rank, 2048, 1 << 20);
         check_mapping(writer, reader, rank, 1536, 4096);  // partial rows
       }

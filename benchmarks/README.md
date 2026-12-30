@@ -305,7 +305,8 @@ A positive value means CascadeKV is faster.
 | `e2e_gib_s` | The same bytes divided by time with a read or associated GPU transfer in flight |
 
 [Bandwidth accounting](common/bandwidth.py) merges overlapping intervals across
-ranks, excluding gaps, writes and CPU-only hits. A phase without reads
-has no bandwidth value. Missing instrumentation or incomplete timings
+ranks, excluding gaps, writes and CPU-only hits. A shared read counts SSD
+bytes once and includes the GPU transfer on every participating rank.
+A phase without reads has no bandwidth value. Missing instrumentation or incomplete timings
 fail validation. Check `engine.log` for offline runs and `server.log` for
 ShareGPT. Check `meta.log` for CascadeKV configuration and calibration.

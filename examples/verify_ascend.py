@@ -26,7 +26,8 @@ def check_reuse(model, transfer, root):
     from vllm import LLM, SamplingParams
 
     profile = transfer.kv_connector_extra_config["io_config"]
-    ranks, block_bytes, capacity, slots, writers = native.profile_geometry(profile)
+    ranks, block_bytes, capacity, slots, shards = native.profile_geometry(profile)
+    writers = range(0, ranks, ranks // shards)
     if slots < 2 or capacity < slots + 2:
         raise ValueError("need two staging slots and room for two more stored blocks")
     tokens = native.BLOCK_TOKENS
@@ -42,7 +43,7 @@ def check_reuse(model, transfer, root):
 
     def await_writes(blocks):
         deadline = time.monotonic() + 30
-        while any(counts(r)["W"] < blocks * block_bytes for r in range(writers)):
+        while any(counts(r)["W"] < blocks * block_bytes for r in writers):
             if time.monotonic() > deadline:
                 raise TimeoutError([counts(r) for r in range(ranks)])
             time.sleep(0.01)
@@ -91,8 +92,7 @@ def check_reuse(model, transfer, root):
         for rank in range(ranks):
             totals = counts(rank)
             print("Rank", rank, "KVCache bytes", totals)
-            # MLA may write only on rank 0 and join another rank's SSD read.
-            written = saved * block_bytes if rank < writers else 0
+            written = saved * block_bytes if rank in writers else 0
             if (
                 totals["S"] != written
                 or totals["W"] != written

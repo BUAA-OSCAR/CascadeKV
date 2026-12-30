@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include "ckv/layout.h"
+#include "ckv/staging.h"
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -13,8 +13,8 @@ namespace ckv {
 struct WorkerPlan {
   KVLayout kv;
   uint64_t private_bytes = 0;
-  bool mla_restore_high_priority = true, mla_batch_dma = false;
   bool explicit_budget = false;
+  ReadMode mode = ReadMode::Fixed;
 };
 
 // The service publishes one extent per key. Workers publish staging

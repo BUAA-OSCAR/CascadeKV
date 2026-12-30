@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <stdexcept>
@@ -20,7 +21,7 @@ struct KVLayout {
     return tp == 1 || tp == 2 || tp == 4 || tp == 8;
   }
   static bool page_tp(uint64_t tp) { return supported_tp(tp); }
-  // Shared reference: [writer TP:8 | zero:24 | one-based pool extent:32].
+  // Shared reference: [stored shards:8 | zero:24 | one-based pool extent:32].
   // MLA stores a full replica and uses writer 0.
   static constexpr unsigned writer_shift = 56;
   static constexpr uint64_t extent_mask = UINT32_MAX;
@@ -41,25 +42,43 @@ struct KVLayout {
     return pages() ? extent_id(ref) : ref;
   }
   uint64_t tagged(uint64_t id) const {
-    return pack_extent(pages() ? ranks : 0, id);
+    return pack_extent(pages() ? shards() : 0, id);
   }
   bool single_mla() const { return format == Format::Mla; }
   uint32_t row_bytes() const {
     return element_bytes *
-           (pages() ? kv_heads / ranks * head_dim : latent_dim + rope_dim);
+           (pages() ? kv_heads / shards() * head_dim : latent_dim + rope_dim);
   }
-  uint64_t disk_bytes() const {
-    return pages() ? block_bytes * ranks : block_bytes;
+  // Ranks with identical KV bytes form a contiguous group. Only its first
+  // rank publishes writes. Every member can claim reads for this shard.
+  uint32_t shards() const { return pages() ? std::min(kv_heads, ranks) : 1; }
+  uint32_t replicas() const { return ranks / shards(); }
+  bool replicated() const { return shards() < ranks; }
+  uint32_t shard(uint32_t rank) const { return rank / replicas(); }
+  bool writes(uint32_t rank) const { return rank % replicas() == 0; }
+  uint64_t writer_mask() const {
+    uint64_t mask = 0;
+    for (uint32_t r = 0; r < ranks; r += replicas()) mask |= uint64_t{1} << r;
+    return mask;
   }
-  bool primary_only() const { return single_mla() && ranks > 1; }
+  uint64_t disk_bytes() const { return block_bytes * shards(); }
+  uint32_t stored_shards(uint64_t ref) const {
+    return pages() ? writer_tp(ref) : 1;
+  }
   bool shared_reads() const { return ranks > 1; }
-  bool shared_read(uint64_t ref) const {
-    return shared_reads() && (single_mla() || (page_tp(writer_tp(ref)) &&
-                                               writer_tp(ref) < ranks));
+  enum class Sharing { Private, Replica, Split };
+  Sharing local_sharing() const {
+    return replicated() ? Sharing::Replica : Sharing::Private;
   }
-  uint32_t shards() const { return primary_only() ? 1u : ranks; }
+  Sharing sharing(uint64_t ref) const {
+    return stored_shards(ref) < shards() ? Sharing::Split : local_sharing();
+  }
+  bool shared_read(uint64_t ref) const {
+    return sharing(ref) != Sharing::Private;
+  }
   uint64_t extent_count() const { return capacity; }
   bool valid_writer(uint64_t tp) const {
+    if (!pages()) return tp == 1;
     return page_tp(tp) && kv_heads % tp == 0 && (disk_bytes() / tp) % 4096 == 0;
   }
   std::string shape_id() const;

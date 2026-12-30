@@ -209,7 +209,7 @@ The generated profile sets
 
 ### Staging memory
 
-SPDK uses 2 MiB huge pages. For multi-rank MLA, it reserves shared
+SPDK uses 2 MiB huge pages. For replicated KV data, it reserves shared
 read slots and completion flags, then splits the remaining space
 between workers. Allow extra huge pages for SPDK itself.
 
@@ -266,14 +266,16 @@ Keep the original device order, offset, capacity and
 
 With [model detection](configuration.md#choose-a-model), SPDK stores
 all shards of each GQA block in a single Blobstore blob and records
-the writer TP in the snapshot. For MLA, it stores one copy of the
+the physical shard count in the snapshot. For MLA, it stores one copy of the
 compressed KV data.
 
-### How shared MLA restores work
+### Shared reads
 
-At TP=2, 4 or 8, rank 0 writes one copy of each MLA block.
-For shared reads, ranks take turns reading whole blocks in extent ID order.
-The assigned rank reads the block in chunks into shared huge pages.
+Each [replica group](configuration.md#choose-a-model) writes one copy of its shard.
+For MLA, rank 0 writes the entire block.
+The first rank to claim each shared chunk reads it into shared huge pages.
+Different ranks can read different chunks of the same block.
 All workers can [copy each chunk to their GPUs](configuration.md#control-mla-transfers)
-as soon as it is ready. After 100 ms a peer can take over an unclaimed chunk.
-When shared slots are busy, workers can read independently.
+as soon as it is ready.
+When shared slots are busy, replicas can read their shard independently.
+Splitting a wider stored shard always requires a shared slot.

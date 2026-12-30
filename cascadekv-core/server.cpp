@@ -3,7 +3,6 @@
 #include "wire.h"
 #include "metadata_socket.h"
 #include "ckv/snapshot.h"
-#include "ckv/flight.h"
 #include "ckv/profile.h"
 #include "ckv/slots.h"
 #include <poll.h>
@@ -40,6 +39,7 @@ struct Entry {
   uint64_t version = 0, complete = 0;
   unsigned disk_readers = 0;
   bool keep_stage = false;
+  KVLayout::Sharing sharing = KVLayout::Sharing::Private;
   uint64_t flight = 0;
   uint32_t stage = 0;
 };
@@ -57,30 +57,28 @@ class Directory {
   std::unordered_set<std::string> joined;
   uint64_t epoch, mask, writers, version = 0, serial = 0;
   std::vector<Entry> slots;
-  std::vector<uint32_t> free_windows, free_stages;
+  ReadWindows windows;
+  std::vector<uint32_t> free_stages;
   std::unique_ptr<SharedTable> publication;
   uint32_t stage_slots = 0;
-  uint64_t split_free = 0, page_private = 0;
+  uint64_t page_private = 0;
   // Independent of the LRU slot allocator. Extent IDs are one-based
   // handles, one per KVCache block for all TP ranks.
   std::vector<uint64_t> free_extents;
   void restore_mapping(const std::vector<IndexRow>& rows) {
     const auto count = cfg.extent_count();
     std::vector<bool> used(count);
-    if (cfg.pages()) {
+    auto window_count = cfg.staging.read_windows;
+    if (cfg.staging.needs_split_plan()) {
       const auto count_split = std::count_if(
           rows.begin(), rows.end(),
           [&](const IndexRow& row) { return cfg.shared_read(row.extent); });
       auto plan = cfg.staging.split_plan(cfg, count_split);
-      if (cfg.sparse_reads) {
-        split_free = plan.windows;
-      } else {
-        device->prepare_splits(plan.windows);
-        window_readers.resize(plan.windows);
-        for (uint32_t i = 0; i < plan.windows; ++i) free_windows.push_back(i);
-      }
+      window_count = plan.windows;
+      device->prepare_splits(window_count);
       page_private = plan.private_bytes;
     }
+    windows.init(cfg.staging.mode, window_count);
     for (const auto& row : rows) {
       if (cfg.pages() && !cfg.valid_writer(cfg.writer_tp(row.extent)))
         throw std::runtime_error("stored TP does not match KV geometry");
@@ -110,7 +108,6 @@ class Directory {
     std::list<uint32_t>::iterator position;
   };
   std::vector<HostSlot> stages;
-  std::vector<unsigned> window_readers;
   std::list<uint32_t> reclaimable;
   void detach_stage(Entry& e) {
     if (!e.stage) return;
@@ -131,13 +128,6 @@ class Directory {
     else
       detach_stage(e);
   }
-  uint32_t read_slot(uint64_t flight) const {
-    if (cfg.sparse_reads && cfg.staging.mla_slots) return mla_slot(flight);
-    return window_index(flight);
-  }
-  bool needs_window(uint32_t id, const Entry& e) const {
-    return !cfg.pages() || cfg.shared_read(publication->resolve(id, e.version));
-  }
   Ticket pin(Peer& peer, uint32_t id) {
     auto& e = slots[id];
     if (e.stage) {
@@ -145,17 +135,7 @@ class Directory {
       if (!host.readers && e.keep_stage) reclaimable.erase(host.position);
       ++host.readers;
     } else {
-      if (!e.disk_readers && !e.flight && !free_windows.empty() &&
-          needs_window(id, e)) {
-        if (cfg.sparse_reads && cfg.staging.mla_slots) {
-          require(serial + 1 < (1ull << 46), "MLA lease generation exhausted");
-          e.flight = ((serial + 1) << 16) | free_windows.back();
-        } else
-          e.flight = flight_id(serial + 1, free_windows.back());
-        free_windows.pop_back();
-      }
       ++e.disk_readers;
-      if (e.flight) ++window_readers[read_slot(e.flight)];
     }
     pool.touch(id);
     Ticket t{e.version, ++serial, id, e.stage, e.flight};
@@ -175,15 +155,11 @@ class Directory {
     if (l.disk_left && !(l.disk_left &= ~bits)) {
       require(e.version == key.generation && e.disk_readers, "invalid SSD pin");
       --e.disk_readers;
-      // For shared reads the worker defers its disk ack through the H2D
-      // fence. No rank may recycle or clear a sibling's source early.
-      if (!e.disk_readers && !key.flight && cfg.sparse_reads &&
-          cfg.shared_reads()) {
-        auto ref = publication->resolve(key.slot, key.generation);
-        if (cfg.shared_read(ref)) {
-          device->release_split(ref);
-          if (cfg.pages()) ++split_free;
-        }
+      // Mapped reads retain their disk pins through the H2D fence.
+      if (!e.disk_readers && e.sharing != KVLayout::Sharing::Private &&
+          windows.mapped()) {
+        device->release_split(publication->resolve(key.slot, key.generation));
+        windows.release_mapping();
       }
     }
     if (!disk_only && l.host_left && !(l.host_left &= ~bits)) {
@@ -193,10 +169,9 @@ class Directory {
         else
           free_stages.push_back(key.stage);
       }
-      if (key.flight && !--window_readers[read_slot(key.flight)]) {
-        free_windows.push_back(read_slot(key.flight));
-        if (e.version == key.generation) e.flight = 0;
-      }
+      if (key.flight && windows.release(key.flight) &&
+          e.version == key.generation)
+        e.flight = 0;
     }
     if (!l.disk_left && !l.host_left) leases.erase(it);
   }
@@ -314,6 +289,7 @@ class Directory {
       for (auto& row : rows) {
         keys.emplace(row.key, row.slot);
         slots[row.slot] = {std::move(row.key), {}, row.version, writers};
+        slots[row.slot].sharing = cfg.sharing(row.extent);
         version = std::max(version, row.version);
         live.push_back(row.slot);
         covered[row.slot] = true;
@@ -341,6 +317,7 @@ class Directory {
     auto i = uint32_t(slot);
     keys[key] = i;
     slots[i] = {key, engine, ++version};
+    slots[i].sharing = cfg.local_sharing();
     assign(i, version);
     if (free_stages.empty() && !reclaimable.empty())
       detach_stage(slots[reclaimable.front()]);
@@ -355,7 +332,7 @@ class Directory {
   explicit Directory(Profile p)
       : cfg(std::move(p)),
         mask(UINT64_MAX >> (64 - cfg.ranks)),
-        writers(cfg.shards() == 1 ? 1 : mask),
+        writers(cfg.writer_mask()),
         slots(cfg.capacity),
         pool(cfg.capacity) {
     pool.setup(
@@ -372,11 +349,9 @@ class Directory {
           release_mapping(id);
           return false;
         });
-    if (cfg.staging.mla_slots) {
-      for (uint32_t i = 0; i < cfg.staging.mla_slots; ++i)
-        free_windows.push_back(i);
-      std::fprintf(stderr, "CascadeKV MLA read pool slots=%u bytes=%lu\n",
-                   cfg.staging.mla_slots, cfg.mla_bytes());
+    if (cfg.staging.read_windows) {
+      std::fprintf(stderr, "CascadeKV shared read pool slots=%u bytes=%lu\n",
+                   cfg.staging.read_windows, cfg.window_bytes());
     }
     if (getrandom(&epoch, sizeof(epoch), 0) != sizeof(epoch))
       throw std::runtime_error("pool id failed");
@@ -392,7 +367,6 @@ class Directory {
     publication =
         std::make_unique<SharedTable>(stage_slots, shards, cfg.capacity);
     stages.resize(stage_slots + 1);
-    window_readers.resize(free_windows.size());
     for (auto i = stage_slots; i; --i) free_stages.push_back(i);
   }
   int share(int socket) const { return publication->share(socket); }
@@ -486,25 +460,13 @@ class Directory {
         auto& e = slots[it->second];
         // A lookup never waits for D2H. All shards must be visible in
         // the same generation, or the prefix ends here.
-        if (cfg.sparse_reads && cfg.single_mla() && e.complete != writers)
-          break;
-        // A bounded pool must not grow on a burst. Existing readers
-        // can still join a live slot. Return the longest usable prefix.
-        if (cfg.sparse_reads && cfg.staging.mla_slots && !e.stage &&
-            !e.flight && free_windows.empty())
-          break;
         if (e.stage) {
           if (!publication->staged(e.stage, e.version)) break;
-        } else if (e.complete != writers)
-          break;
-        if (cfg.pages() && !e.stage && !e.flight &&
-            needs_window(it->second, e)) {
-          if (!cfg.sparse_reads) {
-            if (free_windows.empty()) break;
-          } else if (!e.disk_readers) {
-            if (!split_free) break;
-            --split_free;
-          }
+        } else {
+          if (e.complete != writers) break;
+          if (!windows.acquire(e.flight, serial + 1, e.disk_readers != 0,
+                               e.sharing))
+            break;
         }
         response.push_back(pin(peer, it->second));
       }

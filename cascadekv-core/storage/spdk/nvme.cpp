@@ -29,8 +29,7 @@
 #include <stdexcept>
 #include <thread>
 
-namespace {
-constexpr size_t huge = ckv::staging_page;
+namespace ckv::nvme {
 struct Drive {
   spdk_nvme_ctrlr* ctrl = nullptr;
   spdk_nvme_ns* ns = nullptr;
@@ -71,8 +70,12 @@ struct Cmd {
   bool joined = false;
   uint64_t wait_start = 0;
 };
+}  // namespace ckv::nvme
+
+namespace {
+constexpr size_t huge = ckv::staging_page;
 void complete(void* ctx, const spdk_nvme_cpl* result) {
-  auto& cmd = *static_cast<Cmd*>(ctx);
+  auto& cmd = *static_cast<ckv::nvme::Cmd*>(ctx);
   if (spdk_nvme_cpl_is_error(result)) cmd.error = -EIO;
   --cmd.pending;
 }
@@ -87,6 +90,8 @@ struct Affinity {
 }  // namespace
 
 struct ckv_io final : ckv::BlobDisk {
+  using Cmd = ckv::nvme::Cmd;
+  using Drive = ckv::nvme::Drive;
   std::unique_ptr<ckv::BlobPool> blobs;
   ckv::SPDKStorageAddress* addresses = nullptr;
   static constexpr auto address_zone = "ckv-blob-map-v1";
@@ -96,7 +101,7 @@ struct ckv_io final : ckv::BlobDisk {
   uint64_t seq = 0;
   std::atomic<uint64_t> read_bytes{0};
   // Created once under the SPDK startup lock, mapped by all workers.
-  static constexpr auto zone = "ckv-mla-reads";
+  static constexpr auto zone = "ckv-shared-reads";
   static constexpr auto writes = "ckv-write-staging";
   char* write_base = nullptr;
   size_t write_bytes = 0;
@@ -112,7 +117,7 @@ struct ckv_io final : ckv::BlobDisk {
   char* shared = nullptr;
   size_t shared_bytes = 0;
   ckv::ReadFence* fences = nullptr;
-  uint64_t piece = 0, fence_stride = 0;
+  uint64_t piece = 0;
   // Primary publishes this count after recovering the writer TP tags,
   // before the first worker is allowed to join the pool.
   uint64_t* split_count() {
@@ -121,15 +126,12 @@ struct ckv_io final : ckv::BlobDisk {
   void init_shared(uint32_t count) {
     shared_bytes = cfg.disk_bytes() * count;
     piece = cfg.chunk_bytes();
-    // Every non-tail piece spans at least one stripe. Keep the shared
-    // layout independent of any particular engine's calibrated size.
-    fence_stride = cfg.pages() ? cfg.disk_bytes() / 4096
-                               : ckv::fence_count(cfg.block_bytes);
-    auto len = shared_bytes + sizeof(ckv::ReadFence) * count * fence_stride;
+    const auto positions = ckv::ReadFence::index(shared_bytes);
+    auto len = shared_bytes + sizeof(ckv::ReadFence) * positions;
     shared = map_zone(zone, len);
     fences = reinterpret_cast<ckv::ReadFence*>(shared + shared_bytes);
     if (spdk_process_is_primary())
-      std::fill_n(fences, count * fence_stride, ckv::ReadFence{});
+      std::fill_n(fences, positions, ckv::ReadFence{});
   }
   void* base = nullptr;
   size_t size = 0, mapped = 0;
@@ -137,7 +139,7 @@ struct ckv_io final : ckv::BlobDisk {
   ckv::Claims claims;
   std::vector<Drive> drives;
   std::list<Cmd> active;
-  // One credit per worker read, including a waiter promoted by poll().
+  // One credit per worker read.
   // NVMe stripes, passive waiters and metadata I/O do not consume credits.
   uint32_t active_reads = 0;
   std::vector<spdk_pci_addr> allowed;
@@ -263,8 +265,9 @@ struct ckv_io final : ckv::BlobDisk {
       if (!offline) claims.publish(cfg, pool);
       read_bytes.store(0);
     }
-    if (!offline && cfg.primary_only()) init_shared(cfg.staging.mla_slots);
-    if (!metadata && cfg.pages()) {
+    if (!offline && cfg.staging.read_windows)
+      init_shared(cfg.staging.read_windows);
+    if (!metadata && cfg.staging.needs_split_plan()) {
       auto n = __atomic_load_n(split_count(), __ATOMIC_ACQUIRE);
       if (n) init_shared(n);
     }
@@ -331,49 +334,40 @@ struct ckv_io final : ckv::BlobDisk {
   int submit(bool write, uint64_t block, uint64_t region, uint64_t offset,
              uint64_t pos, uint64_t bytes, uint64_t* id) {
     // The calibration primary addresses untagged physical blobs directly.
-    const bool page = cfg.pages() && rank >= 0;
-    const auto writer = page ? cfg.writer_tp(block) : cfg.shards();
-    if (page) {
-      if (!ckv::Profile::page_tp(writer) || (write && writer != cfg.ranks))
-        return -EINVAL;
+    ckv::PageRange range{pos, bytes, 0};
+    using Sharing = ckv::KVLayout::Sharing;
+    auto sharing = Sharing::Private;
+    if (rank >= 0) {
+      if (auto rc = ckv::check_shard_access(cfg, rank, block, write)) return rc;
+      sharing = cfg.sharing(block);
+      range = ckv::shard_range(cfg, rank, block, pos, bytes);
       block = cfg.physical(block);
     }
     bool staging = write && region == CKV_WRITE_REGION;
     bool pooled = region != 1 && !staging;
     size_t limit = staging ? write_bytes : pooled ? shared_bytes : size;
-    if (staging &&
-        (pos || bytes != cfg.block_bytes || offset % bytes ||
-         (!cfg.primary_only() && offset / bytes % cfg.ranks != uint64_t(rank))))
+    if (staging && !ckv::valid_staged_write(cfg, rank, offset, pos, bytes))
       return -EINVAL;
     if (!base || !block || block > cfg.extent_count() || !id || !bytes ||
         ((pos | offset | bytes) & 4095) || offset >= limit ||
         bytes > limit - offset || pos >= cfg.block_bytes ||
         bytes > cfg.block_bytes - pos)
       return -EINVAL;
-    const auto range = page ? ckv::page_range(cfg.block_bytes, cfg.ranks, rank,
-                                              writer, pos, bytes)
-                            : ckv::PageRange{pos, bytes, 0};
-    if (page && pooled != (writer < cfg.ranks)) return -EINVAL;
+    if (!pooled && sharing == Sharing::Split) return -EINVAL;
     const uint64_t slot = ckv::window_index(region);
     if (pooled) {
       const auto window = slot * cfg.disk_bytes();
-      if (!shared || write || region < 256 || !piece ||
-          offset != window + range.source + pos || pos % piece ||
+      if (!shared || write || sharing == Sharing::Private || region < 256 ||
+          !piece || offset != window + range.source + pos || pos % piece ||
           bytes != std::min(piece, cfg.block_bytes - pos) ||
           window + range.offset + range.length > shared_bytes)
         return -EINVAL;
       offset = window + range.offset;
     }
     if (failed) return -EIO;
-    if (seq >= CKV_MLA_WAITER - 1) return -EOVERFLOW;
+    if (seq >= CKV_SHARED_WAITER - 1) return -EOVERFLOW;
     if (active.size() >= CKV_MAX_INFLIGHT) return -EAGAIN;
-    const bool peer = pooled && rank >= 0 &&
-                      ckv::shared_read_owner(block, writer, cfg.ranks, rank) !=
-                          uint32_t(rank);
-    if (!write && rank >= 0 && !peer && active_reads >= cfg.read_qd)
-      return -EAGAIN;
-    // Only a confirmed empty pool permits primary scratch writes.
-    if (cfg.primary_only() && write && rank > 0) return -EPERM;
+    if (!write && rank >= 0 && active_reads >= cfg.read_qd) return -EAGAIN;
     const auto start = addresses[block - 1].logical;
     active.push_back({++seq, start + range.offset, range.length, bytes,
                       (staging  ? write_base
@@ -385,12 +379,10 @@ struct ckv_io final : ckv::BlobDisk {
     auto& c = active.back();
     if (pooled) {
       c.flight = region;
-      // All readers of a shared window use the same chunk boundaries.
-      const auto flag = page ? range.offset / 4096 : pos / piece;
-      c.fence = &fences[slot * fence_stride + flag];
-      if (peer || !c.fence->claim(region)) {
+      c.fence = &fences[ckv::ReadFence::index(offset)];
+      if (!c.fence->claim(region)) {
         c.joined = true;
-        *id = c.id |= CKV_MLA_WAITER;
+        *id = c.id |= CKV_SHARED_WAITER;
         c.wait_start = spdk_get_ticks();
         return 0;
       }
@@ -417,29 +409,12 @@ struct ckv_io final : ckv::BlobDisk {
       if (it->joined) {
         int status = it->fence->result(it->flight);
         const auto elapsed = spdk_get_ticks() - it->wait_start;
-        // A designated reader can arrive late or process blocks in a
-        // different order. After 100 ms take over only an unclaimed piece.
-        if (status == -ESTALE) {
-          if (elapsed < spdk_get_ticks_hz() / 10 ||
-              active_reads >= cfg.read_qd) {
-            ++it;
-            continue;
-          }
-          if (it->fence->claim(it->flight)) {
-            it->joined = false;
-            ++active_reads;
-          } else {
-            status = it->fence->result(it->flight);
-          }
+        if (status == -EAGAIN && elapsed < 30 * spdk_get_ticks_hz()) {
+          ++it;
+          continue;
         }
-        if (it->joined) {
-          if (status == -EAGAIN && elapsed < 30 * spdk_get_ticks_hz()) {
-            ++it;
-            continue;
-          }
-          it->error = status == -EAGAIN ? -ETIMEDOUT : status;
-          it->left = 0;
-        }
+        it->error = status == -EAGAIN ? -ETIMEDOUT : status;
+        it->left = 0;
       }
       if (!it->joined) issue(*it);
       if (it->pending || (!it->error && it->left)) {

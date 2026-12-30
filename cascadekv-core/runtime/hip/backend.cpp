@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "backend.h"
 #include "mla.h"
-#include <json-c/json.h>
-#include <memory>
+#include "ckv/config.h"
 #include <cstdio>
 #include <string>
 #include <stdexcept>
@@ -47,7 +46,9 @@ void Layout::init(const Geometry& g) {
   bytes = uint64_t(g.layers) * g.width * kBlock * (mla ? 1 : 2);
 }
 
-void Layout::configure(const Geometry& g, const ckv::KVLayout&) {
+void Layout::configure(const Geometry& g, const ckv::KVLayout& kv) {
+  shards = kv.shards();
+  shard = kv.shard(g.rank);
   if (g.width % 16 || (mla && (g.layers > 64 || g.width > 65536)))
     throw std::invalid_argument("invalid HIP KV row width or layer count");
 }
@@ -75,50 +76,36 @@ static void configure_restore(Layout& layout, const Geometry& g) {
     layout.scatter_streams = 1;
     return;
   }
-  std::unique_ptr<json_object, decltype(&json_object_put)> root(
-      json_object_from_file(g.profile.c_str()), json_object_put);
+  auto root = ckv::read_profile_json(g.profile.c_str());
   if (!json_object_is_type(root.get(), json_type_object))
     throw std::invalid_argument("invalid HIP worker profile");
-  json_object *batch = nullptr, *streams = nullptr;
-  const bool explicit_batch =
-      json_object_object_get_ex(root.get(), "mla_batch_dma", &batch);
-  if (explicit_batch && layout.mla &&
-      (!json_object_is_type(batch, json_type_boolean) ||
-       bool(json_object_get_boolean(batch)) != layout.batch))
-    throw std::invalid_argument("MLA policy changed during worker startup");
-  const bool explicit_streams =
-      json_object_object_get_ex(root.get(), "hip_mla_scatter_streams", &streams);
-  int64_t count = 0;
-  if (explicit_streams) {
-    if (!json_object_is_type(streams, json_type_int))
-      throw std::invalid_argument("expected integer hip_mla_scatter_streams");
-    count = json_object_get_int64(streams);
-    if (count < 0 || count > kMaxStreams)
-      throw std::invalid_argument("hip_mla_scatter_streams must be 0, 1 or 2");
-    if (count && (!layout.mla || (explicit_batch && layout.batch)))
-      throw std::invalid_argument("HIP scatter requires MLA with batch DMA off");
-  } else if (layout.mla && !explicit_batch) {
-    // The shared profile default follows CUDA. Choose the HIP default here.
-    layout.batch = model_name(g.device).find("MI210") == std::string::npos;
-    count = layout.batch ? 0 : 1;
+  ckv::Config cfg{root.get()};
+  const bool explicit_batch = cfg.has("mla_batch_dma");
+  const bool explicit_streams = cfg.has("hip_mla_scatter_streams");
+  const int count = explicit_streams
+                        ? cfg.number("hip_mla_scatter_streams", kMaxStreams, 0)
+                        : 0;
+  if (layout.mla) {
+    if (cfg.has("mla_restore_high_priority"))
+      layout.high_priority = cfg.flag("mla_restore_high_priority");
+    if (explicit_batch)
+      layout.batch = cfg.flag("mla_batch_dma");
+    else
+      layout.batch = !explicit_streams &&
+                     model_name(g.device).find("MI210") == std::string::npos;
   }
-  // A zero stream count used to select per-copy submissions. Treat old
-  // profiles as single-stream scatter unless they explicitly request DMA.
-  if (count) layout.batch = false;
+  if (count && layout.batch)
+    throw std::invalid_argument("HIP scatter requires MLA with batch DMA off");
   layout.scratch = layout.mla && !layout.batch;
   layout.scatter_streams = count == 2 ? 2 : 1;
 }
 
 int Layout::restore_stream(Stream* stream, const Geometry& g,
-                           const ckv::WorkerPlan& plan, const void* probe) {
-  if (probe) {
-    batch = !mla || plan.mla_batch_dma;
-    configure_restore(*this, g);
-  }
+                           const void* probe) {
+  if (probe) configure_restore(*this, g);
   int priority = 0;
-  int rc = mla && plan.mla_restore_high_priority
-               ? create_high_priority_stream(stream, &priority)
-               : create_stream(stream);
+  int rc = mla && high_priority ? create_high_priority_stream(stream, &priority)
+                                : create_stream(stream);
   if (rc || !probe) return rc;
   if (batch && (rc = probe_mla_dma(probe, *stream))) {
     // Only the startup probe may fall back. Never replay live descriptors.
@@ -160,8 +147,8 @@ Queue* Layout::open(const Geometry& g, const uint64_t* streams,
       op.scratch_bytes = bytes;
     }
   } else {
-    op.page_tp = g.ranks;
-    op.rank = g.rank;
+    op.page_tp = shards;
+    op.rank = shard;
     op.batched = true;
     op.pool = reinterpret_cast<void*>(g.pools[0]);
     op.page_tokens = g.page;

@@ -4,6 +4,7 @@
 #include <spdk/blob.h>
 #include <map>
 #include <set>
+#include <system_error>
 
 namespace ckv::catalog::detail {
 using Action = Profile::Action;
@@ -17,7 +18,30 @@ struct Descriptor {
 };
 static_assert(sizeof(Descriptor) == 144);
 
-UUID uuid();
+struct Completion {
+  bool ready = false;
+  int error = 0;
+  Id id = SPDK_BLOBID_INVALID;
+  spdk_blob* blob = nullptr;
+  static void done(void* ctx, int rc) {
+    auto& c = *static_cast<Completion*>(ctx);
+    c.ready = true;
+    c.error = rc;
+  }
+  static void created(void* ctx, Id id, int rc) {
+    static_cast<Completion*>(ctx)->id = id;
+    done(ctx, rc);
+  }
+  static void opened(void* ctx, spdk_blob* b, int rc) {
+    static_cast<Completion*>(ctx)->blob = b;
+    done(ctx, rc);
+  }
+  void wait(const Poll& poll) {
+    while (!ready) poll();
+    if (error)
+      throw std::system_error(-error, std::generic_category(), "SPDK catalog");
+  }
+};
 std::string hex(const UUID&);
 uint64_t containers(uint64_t capacity, uint64_t stride);
 uint64_t metadata_size(uint64_t capacity);
@@ -50,7 +74,16 @@ struct Directory : Image {
   std::vector<Id> descriptor(const Entry& e);
   Index select(SPDKStorageAddress* map, std::string& tag);
 
-#ifdef CKV_POOL_OFFLINE
+  size_t scan(std::vector<Id>& ids);
+  const Entry& checked_entry(size_t selected) const;
+  Index bind(const Entry&, const std::vector<Id>&, SPDKStorageAddress*,
+             std::string&);
+};
+
+// Only the offline CLI may change the catalog.
+struct Editor : Directory {
+  using Directory::Directory;
+  Index select(SPDKStorageAddress* map, std::string& tag);
   Id allocate();
   void release(Id id);
   void reserve(Entry& e, uint64_t data_count);
@@ -61,6 +94,5 @@ struct Directory : Image {
   void describe(const Entry&, size_t blobs) const;
   bool manage(size_t selected);
   void erase_pool(size_t selected, const std::vector<Id>& ids);
-#endif
 };
 }  // namespace ckv::catalog::detail

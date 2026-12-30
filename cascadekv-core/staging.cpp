@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ckv/staging.h"
 #include "ckv/flight.h"
-#include "storage/config.h"
+#include "ckv/config.h"
 #include "storage_options.h"
 
 namespace ckv {
@@ -11,85 +11,77 @@ uint64_t round_up(uint64_t n, uint64_t align) {
 }
 }  // namespace
 
-uint64_t StagingLimits::read_stride(uint64_t bytes) const {
-  return bytes + (1 + (bytes - 1) / fence_granularity) * sizeof(ReadFence);
-}
-
 uint64_t StagingLimits::read_span(uint64_t bytes, uint32_t slots) const {
   return round_up(read_stride(bytes) * slots, alignment);
 }
 
-StagingPlan StagingPlan::make(const KVLayout& kv, Config cfg) {
+StagingPlan StagingPlan::make(const KVLayout& kv, Config cfg,
+                              uint64_t requested) {
   constexpr auto limits = StorageOptions::staging_limits;
   StagingPlan plan;
+  if (kv.replicated())
+    plan.mode = StorageOptions::sparse_reads ? ReadMode::Pooled
+                                             : ReadMode::FixedOrPrivate;
+  else if (kv.shared_reads() && StorageOptions::sparse_reads)
+    plan.mode = ReadMode::Mapped;
   plan.explicit_budget = cfg.has("staging_gib");
   const auto gib =
       plan.explicit_budget ? cfg.number("staging_gib", 1024) : 20u * kv.ranks;
   plan.total = uint64_t(gib) << 30;
   const auto block_bytes = kv.block_bytes;
-  const auto stride = block_bytes * kv.shards();
+  const auto stride = kv.disk_bytes();
   const auto alignment = limits.alignment;
-  plan.writes =
-      std::min<uint64_t>(stage_count(kv.capacity, block_bytes, kv.shards()),
-                         (plan.total - limits.header) / 2 / stride);
+  plan.writes = std::min<uint64_t>(window_count(kv.capacity, stride),
+                                   (plan.total - limits.header) / 2 / stride);
   auto& fixed = plan.shared_bytes;
   fixed = round_up(plan.writes * stride, alignment) + limits.header;
   if (!plan.writes || fixed >= plan.total)
     throw std::invalid_argument(
         "staging_gib too small for shared and private staging");
-  if (!StorageOptions::sparse_reads && kv.primary_only()) {
+  if (plan.mode == ReadMode::FixedOrPrivate) {
     // Fixed read windows share the budget with private fallback buffers.
-    plan.mla_slots = window_count(kv.capacity, block_bytes);
+    plan.read_windows = window_count(kv.capacity, stride);
     const auto minimum = round_up(block_bytes, alignment) * kv.ranks;
     const auto remaining = plan.total - fixed;
-    const auto one = limits.read_span(block_bytes, 1);
+    const auto one = limits.read_span(stride, 1);
     if (remaining < minimum + one)
-      throw std::invalid_argument("staging_gib too small for shared MLA reads");
+      throw std::invalid_argument("staging_gib too small for shared reads");
     const auto limit =
         std::min(remaining - minimum, std::max(one, remaining / 2));
-    plan.mla_slots =
-        std::min<uint64_t>(plan.mla_slots, limit / alignment * alignment /
-                                               limits.read_stride(block_bytes));
-    fixed += limits.read_span(block_bytes, plan.mla_slots);
+    plan.read_windows =
+        std::min<uint64_t>(plan.read_windows, limit / alignment * alignment /
+                                                  limits.read_stride(stride));
+    fixed += limits.read_span(stride, plan.read_windows);
   }
-  if (StorageOptions::sparse_reads && kv.primary_only()) {
-    if (cfg.has("mla_balanced_reads") && !cfg.flag("mla_balanced_reads"))
-      throw std::invalid_argument(
-          "MLA reads always alternate ranks; remove mla_balanced_reads=false");
-    if (cfg.has("mla_read_pool_mib")) {
-      const auto requested = uint64_t(cfg.number("mla_read_pool_mib", 497664))
-                             << 20;
-      const auto slots =
-          std::min<uint64_t>(kv.capacity, requested / block_bytes);
+  if (plan.mode == ReadMode::Pooled) {
+    if (requested) {
+      const auto slots = std::min<uint64_t>(kv.capacity, requested / stride);
       if (!slots || slots > 65536)
         throw std::invalid_argument(
-            "MLA pool requires 1 to 65536 slots; adjust mla_read_pool_mib");
-      plan.mla_slots = uint32_t(slots);
-      const auto reads = limits.read_span(block_bytes, plan.mla_slots);
-      if (requested > plan.total - fixed ||
-          reads + block_bytes > plan.total - fixed)
+            "shared read pool requires 1 to 65536 slots");
+      plan.read_windows = uint32_t(slots);
+      const auto reads = limits.read_span(stride, plan.read_windows);
+      if (requested > plan.total - fixed || reads + stride > plan.total - fixed)
         throw std::invalid_argument(
-            "mla_read_pool_mib must leave space for flags and rank 0 writes");
-      plan.private_bytes =
-          (plan.total - fixed - reads) / block_bytes * block_bytes;
+            "shared read pool must leave space for flags and writes");
+      plan.private_bytes = (plan.total - fixed - reads) / stride * block_bytes;
     } else {
-      // Only the primary needs private write fallback. Round down before
+      // Only one writer per physical shard needs private fallback. Round down before
       // filling the remaining space with shared data and aligned fences.
       plan.private_bytes =
-          std::max<uint64_t>(1, plan.total / 10 / block_bytes) * block_bytes;
-      if (plan.private_bytes >= plan.total - fixed)
-        throw std::invalid_argument(
-            "staging_gib too small for shared MLA reads");
-      const auto remaining = plan.total - fixed - plan.private_bytes;
+          std::max<uint64_t>(1, plan.total / 10 / stride) * block_bytes;
+      const auto private_total = plan.private_bytes * kv.shards();
+      if (private_total >= plan.total - fixed)
+        throw std::invalid_argument("staging_gib too small for shared reads");
+      const auto remaining = plan.total - fixed - private_total;
       const auto limit = std::min(kv.capacity, 65536u);
-      const auto per_slot = limits.read_stride(block_bytes);
-      plan.mla_slots = std::min<uint64_t>(limit, remaining / per_slot);
-      if (!plan.mla_slots ||
-          limits.read_span(block_bytes, plan.mla_slots) > remaining)
-        throw std::invalid_argument(
-            "staging_gib too small for shared MLA reads");
+      const auto per_slot = limits.read_stride(stride);
+      plan.read_windows = std::min<uint64_t>(limit, remaining / per_slot);
+      if (!plan.read_windows ||
+          limits.read_span(stride, plan.read_windows) > remaining)
+        throw std::invalid_argument("staging_gib too small for shared reads");
     }
-    fixed += limits.read_span(block_bytes, plan.mla_slots);
+    fixed += limits.read_span(stride, plan.read_windows);
   } else {
     // Allow the allocator to round each mapping to its minimum page size.
     const auto available =
@@ -104,14 +96,13 @@ StagingPlan StagingPlan::make(const KVLayout& kv, Config cfg) {
 
 StagingPlan::SplitPlan StagingPlan::split_plan(const KVLayout& kv,
                                                uint64_t candidates) const {
-  if (!kv.pages() || !candidates) return {0, private_bytes};
+  if (!needs_split_plan() || !candidates) return {0, private_bytes};
   // Sparse mappings are charged on demand. Fixed windows are preallocated
   // and use eight ticket bits for the window index.
-  constexpr bool sparse = StorageOptions::sparse_reads;
+  const bool sparse = mode == ReadMode::Mapped;
   constexpr auto align = StorageOptions::staging_limits.alignment;
   const auto stride =
-      sparse ? split_span(kv)
-             : kv.disk_bytes() + kv.disk_bytes() / 4096 * sizeof(ReadFence);
+      sparse ? split_span(kv) : StagingLimits::read_stride(kv.disk_bytes());
   const uint64_t room = total - shared_bytes;
   const auto limit = sparse ? candidates : std::min<uint64_t>(256, candidates);
   const auto n = std::min(limit, room / 2 / stride);
@@ -122,5 +113,55 @@ StagingPlan::SplitPlan StagingPlan::split_plan(const KVLayout& kv,
   if (per_rank < kv.block_bytes)
     throw std::invalid_argument("insufficient private staging");
   return {n, per_rank / kv.block_bytes * kv.block_bytes};
+}
+
+uint32_t read_slot(ReadMode mode, uint64_t flight) {
+  return mode == ReadMode::Pooled ? pool_slot(flight) : window_index(flight);
+}
+
+void ReadWindows::init(ReadMode mode, uint32_t count) {
+  mode_ = mode;
+  if (mapped()) {
+    credits_ = count;
+    return;
+  }
+  readers_.resize(count);
+  free_.reserve(count);
+  for (uint32_t i = 0; i < count; ++i) free_.push_back(i);
+}
+
+bool ReadWindows::acquire(uint64_t& flight, uint64_t serial, bool active,
+                          KVLayout::Sharing sharing) {
+  if (sharing == KVLayout::Sharing::Private) return true;
+  if (mapped()) {
+    if (active) return true;
+    if (!credits_) return false;
+    --credits_;
+    return true;
+  }
+  if (!flight) {
+    // Do not change the source of an outstanding private read.
+    // A wider source shard never fits in one private destination slot.
+    if (active || free_.empty())
+      return mode_ == ReadMode::FixedOrPrivate &&
+             sharing == KVLayout::Sharing::Replica;
+    if (mode_ == ReadMode::Pooled) {
+      if (serial >= (1ull << 46))
+        throw std::runtime_error("shared lease generation exhausted");
+      flight = (serial << 16) | free_.back();
+    } else {
+      flight = flight_id(serial, free_.back());
+    }
+    free_.pop_back();
+  }
+  ++readers_[read_slot(mode_, flight)];
+  return true;
+}
+
+bool ReadWindows::release(uint64_t flight) {
+  auto slot = read_slot(mode_, flight);
+  if (--readers_[slot]) return false;
+  free_.push_back(slot);
+  return true;
 }
 }  // namespace ckv

@@ -56,6 +56,18 @@ class Bandwidth(unittest.TestCase):
         self.assertEqual(row["either_active_s"], 65e-9)
         self.assertAlmostEqual(row["e2e_gib_s"], 400 / bandwidth.GIB / 65e-9)
 
+    def test_shared_read_counts_each_gpu_transfer(self):
+        self.emit("rank-0", (100, 10, 20, 20, 30))
+        self.emit("rank-1", (0, 0, 0, 25, 45))
+        row = bandwidth.measure(self.root, "cascadekv", "vllm_benchmark", 2)[0]
+        self.assertEqual(row["read_bytes"], 100)
+        self.assertEqual(row["ssd_active_s"], 10e-9)
+        self.assertEqual(row["gpu_active_s"], 25e-9)
+        self.assertEqual(row["either_active_s"], 35e-9)
+        self.emit("rank-1", (0, 10, 20, 25, 45))
+        with self.assertRaisesRegex(ValueError, "invalid native read"):
+            bandwidth.measure(self.root, "cascadekv", "vllm_benchmark", 2)
+
     def test_baseline_phases(self):
         # The second copy is a CPU hit. Its interval must not count.
         self.emit("worker-42", (-100, 5, 21, 22, 32), (-50, 33, 34, 35, 39),

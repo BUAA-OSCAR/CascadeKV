@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "ckv/profile.h"
-#include "storage/config.h"
+#include "ckv/config.h"
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
@@ -60,9 +60,14 @@ ChunkSizingInputs Config::sizing() const {
           has("dseq_max_kib") ? kib("dseq_max_kib") : 0};
 }
 
-Profile Profile::load(const char* path) {
+Json read_profile_json(const char* path) {
   Json json(json_object_from_file(path), json_object_put);
   if (!json) throw std::invalid_argument("cannot open storage profile");
+  return json;
+}
+
+Profile Profile::load(const char* path) {
+  auto json = read_profile_json(path);
   auto profile = from_config({json.get()}, path);
   // A directory has one optional measurement file. Never probe hardware,
   // modify the file or compare it against the current session.
@@ -92,9 +97,6 @@ Profile Profile::load(const char* path) {
 Profile Profile::from_config(Config cfg, const char* path) {
   Profile p{};
   p.resolve_kv(cfg);
-  if (cfg.has("mla_batch_dma")) p.mla_batch_dma = cfg.flag("mla_batch_dma");
-  if (cfg.has("mla_restore_high_priority"))
-    p.mla_restore_high_priority = cfg.flag("mla_restore_high_priority");
   if (cfg.has("read_qd")) p.read_qd = cfg.number("read_qd", max_qd);
   p.priority = cfg.flag("read_priority");
   if (cfg.has("index_path"))
@@ -117,7 +119,7 @@ Profile Profile::from_config(Config cfg, const char* path) {
     p.cores.push_back(core);
   }
   p.load_storage(cfg, path);
-  p.staging = StagingPlan::make(p, cfg);
+  p.staging = StagingPlan::make(p, cfg, p.pool_bytes);
   return p;
 }
 
@@ -126,9 +128,7 @@ std::string Profile::identity() const {
          std::to_string(read_qd) + "/" + std::to_string(chunk_bytes()) + "/" +
          std::to_string(priority) + "/" + std::to_string(staging.total) + "/" +
          std::to_string(staging.private_bytes) + "/" +
-         std::to_string(staging.mla_slots) + "/" +
-         std::to_string(mla_restore_high_priority) + "/" +
-         std::to_string(mla_batch_dma) + session_suffix();
+         std::to_string(staging.read_windows) + session_suffix();
 }
 
 uint64_t Profile::chunk_bytes() const {

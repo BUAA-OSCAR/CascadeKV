@@ -227,11 +227,11 @@ writer layout over a local socket and stream committed blocks through
 an 8 MiB shared buffer. The target allocates its own storage locations.
 No model weights, calibration results or staging buffers are copied.
 
-Full verification checks equal keys, versions, writer TP and data. Subset
+Full verification checks equal keys, versions, shard counts and data. Subset
 verification allows extra destination keys and local versions. It compares
-paged data in the source writer's order if the writer TP differs. This
+paged data in the source writer's order if the shard count differs. This
 case uses up to two extra host buffers of one KV block each. The original
-writer TP travels with new blocks. MLA stores one copy.
+shard count travels with new blocks. MLA stores one copy.
 
 A file and a blob may contain different numbers of blocks. For example,
 a DeepSeek-V2-Lite block occupies 7,962,624 bytes. File 0 holds blocks
@@ -247,8 +247,8 @@ extent to its Blob ID and byte offset. Only entries in the committed
 snapshot are cache hits. Unused space in a partially filled blob stays free.
 
 Restart the metadata service and all workers together when changing
-versions. The shared 64-bit reference contains the writer TP in the high
-8 bits and a one-based extent ID in the low 32 bits. The intervening
+versions. The shared 64-bit reference contains the physical shard count in the high
+8 bits (zero for MLA) and a one-based extent ID in the low 32 bits. The intervening
 24 bits must be zero. SPDK Blob IDs retain their full 64 bits. The file
 backend also reads older snapshots with a 32-bit writer tag.
 

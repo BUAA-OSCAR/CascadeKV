@@ -130,8 +130,9 @@ bool SharedTable::staged(uint32_t window, uint64_t version) const {
   return true;
 }
 void Metadata::publish(uint32_t stage, uint64_t version) {
-  if (!publication_) throw std::logic_error("no staging publication table");
-  publication_->stage(rank_, stage, version);
+  if (!publication_ || !plan_.kv.writes(rank_))
+    throw std::logic_error("only shard writers can publish staging");
+  publication_->stage(plan_.kv.shard(rank_), stage, version);
 }
 Metadata::Metadata(const std::string& socket_path, const std::string& profile,
                    const std::string& engine, const std::string& fingerprint,
@@ -148,10 +149,19 @@ Metadata::Metadata(const std::string& socket_path, const std::string& profile,
   try {
     timeval limit{5, 0};
     if (setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) ||
-        setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof(limit)) ||
-        connect(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)))
+        setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof(limit)))
       throw std::system_error(errno, std::generic_category(),
-                              "connect metadata");
+                              "metadata timeout");
+    // bind() publishes the path before listen(). Retry only that startup
+    // race, never a Join or an RPC on an established session.
+    for (int attempt = 0;; ++attempt) {
+      if (!connect(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)))
+        break;
+      if (errno != ECONNREFUSED || attempt == 50)
+        throw std::system_error(errno, std::generic_category(),
+                                "connect metadata");
+      usleep(2000);
+    }
     ucred cred{};
     socklen_t len = sizeof(cred);
     if (getsockopt(fd_, SOL_SOCKET, SO_PEERCRED, &cred, &len) ||
@@ -163,9 +173,9 @@ Metadata::Metadata(const std::string& socket_path, const std::string& profile,
                                cfg.identity(), 1);
     pool_ = "shared-" + std::to_string(join.at(0).generation);
     if (rank >= 0) {
-      plan_ = {cfg, cfg.private_for(rank), cfg.mla_restore_high_priority,
-               cfg.mla_batch_dma, cfg.staging.explicit_budget};
-      if (cfg.pages()) {
+      plan_ = {cfg, cfg.private_for(rank), cfg.staging.explicit_budget,
+               cfg.staging.mode};
+      if (cfg.staging.needs_split_plan()) {
         plan_.private_bytes = join[0].lease;
         if (!plan_.private_bytes ||
             plan_.private_bytes > cfg.staging.private_bytes ||

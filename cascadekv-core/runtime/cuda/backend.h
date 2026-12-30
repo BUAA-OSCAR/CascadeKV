@@ -19,11 +19,12 @@ struct Mapping {
 struct Layout {
   bool mla = false;
   uint64_t bytes = 0;
+  int shards = 0, shard = 0;
   bool scratch = false;
+  bool high_priority = true, batch_dma = false;
   void init(const Geometry& g);
   void configure(const Geometry&, const ckv::KVLayout&);
-  int restore_stream(Stream*, const Geometry&, const ckv::WorkerPlan&,
-                     const void* probe);
+  int restore_stream(Stream*, const Geometry&, const void* probe);
   int restore_streams() const { return mla && !scratch ? 1 : kMaxStreams; }
   int probe_mla_dma(const void* pinned, Stream stream);
   Queue* open(const Geometry&, const uint64_t* streams,

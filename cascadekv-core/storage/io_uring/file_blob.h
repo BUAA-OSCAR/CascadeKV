@@ -54,11 +54,12 @@ inline Address locate(uint64_t id, uint64_t stride) {
 }
 // Keep the data contiguous for a single CUDA host registration. Reserve
 // fence space for any aligned chunk size, independent of offline tuning.
-inline uint64_t mla_span(const Profile& cfg) {
-  return cfg.staging_limits.read_span(cfg.block_bytes, cfg.staging.mla_slots);
+inline uint64_t pool_span(const Profile& cfg) {
+  return cfg.staging_limits.read_span(cfg.disk_bytes(),
+                                      cfg.staging.read_windows);
 }
 inline uint64_t split_offset(const Profile& cfg, uint64_t index) {
-  return cfg.write_bytes() + cfg.staging_limits.header + mla_span(cfg) +
+  return cfg.write_bytes() + cfg.staging_limits.header + pool_span(cfg) +
          index * split_span(cfg);
 }
 struct Pool {

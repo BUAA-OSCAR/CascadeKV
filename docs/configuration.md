@@ -97,8 +97,15 @@ a matching `benchmark-tp<N>.json` with one I/O core per rank.
 
 | Attention | Layout on SSD | Supported TP |
 | --- | --- | --- |
-| GQA or MHA | One block with consecutive KV head shards | 1, 2, 4, 8 with whole KV heads per rank |
+| GQA or MHA | One block with consecutive KV head shards | 1, 2, 4, 8 with even sharding or replication |
 | MLA | One copy of the compressed KV and RoPE components | 1, 2, 4, 8 |
+
+For GQA, either the KV head count divides TP or TP divides the KV head
+count. Query heads must divide evenly across ranks and KV heads.
+With four KV heads and TP=8, ranks (0, 1), (2, 3), (4, 5) and (6, 7)
+each hold a copy of one head. Ranks 0, 2, 4 and 6 write one shard each.
+Within each pair, the first rank to claim a chunk reads it for both GPUs.
+MLA follows the same rule with one shard shared by all ranks.
 
 For GQA, the head width comes from `head_dim` or `hidden_size / num_attention_heads`.
 MLA uses `kv_lora_rank` and `qk_rope_head_dim`. CUDA requires 16-byte
@@ -126,19 +133,20 @@ Each MLA block contains the full compressed KV and RoPE data. Workers can
 read it directly at any supported TP without a writer TP tag or resharding.
 Only the distribution of read work and GPU copies changes.
 
-Each GQA or MHA block records the TP that wrote it. When increasing TP, workers
-share the source shard and copy their own heads. When decreasing TP,
-each worker merges adjacent shards. At the original TP, the worker
-copies the shard directly. If shared buffers fill up, vLLM can reuse
-a shorter prefix and compute the rest.
+Each GQA or MHA block records its physical shard count. If that count
+stays the same, workers copy their shard directly, even when TP changes.
+To read a wider shard, workers share the read and select their own heads.
+To read narrower shards, each worker merges consecutive shards.
+If a wider shard cannot fit in shared memory, vLLM can reuse a shorter
+prefix and compute the rest.
 
 ### Control MLA transfers
 
-Both storage backends use the same CUDA settings for MLA.
-For HIP, see [MLA restore modes](hip.md#mla-restore-on-hip). MI210 defaults
-to single-stream scatter. The HIP-only `hip_mla_scatter_streams` setting
-selects one or two scatter streams.
-Keep the defaults unless you are comparing transfer methods.
+MLA transfer settings are local to each worker and do not affect the
+storage layout or metadata session compatibility. The table below lists
+CUDA defaults for both storage backends. For [HIP restore modes](hip.md#mla-restore-on-hip),
+MI210 defaults to single-stream scatter. The HIP-only
+`hip_mla_scatter_streams` setting selects one or two scatter streams.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
@@ -161,6 +169,8 @@ To set a fixed total, add `"staging_gib": 32` to `io.json` or the
 benchmark's `io` object. This gives the entire instance 32 GiB at any
 TP size. Use a whole number from 1 to 1,024. Both backends count shared
 buffers once and divide the remaining memory according to the KV layout.
+A shared write buffer can serve a prefix once all its shards have reached
+host memory, even while the SSD write is pending.
 Allow additional memory for vLLM, the storage driver and the OS.
 
 For Qwen2.5-14B with the same TP on save and restore, workers split
@@ -181,7 +191,7 @@ For example, a Qwen2.5-14B worker at TP=1 can restore a 32,768-token
 prefix (6 GiB) with a 1 GiB staging budget. The destination KV pages
 must still fit in GPU memory.
 
-DeepSeek MLA can share a read pool at TP=2, 4 or 8. See the
+Replicated KV heads and MLA share read windows across ranks. See the
 [io_uring](io_uring.md#staging-memory) and [SPDK](spdk.md#staging-memory)
 guides for the allocation on each backend.
 
@@ -206,9 +216,9 @@ on your host to choose local CPUs.
 ### Schedule I/O
 
 `read_qd` limits outstanding reads **per worker**. A worker waiting for
-a peer's data uses no read credit. If it takes over an unclaimed read,
-that read counts toward the same limit. SPDK can split
-one read into several NVMe commands. Use `read_priority` to favor
+a peer's data uses no read credit. For shared reads, only the rank
+that claims a chunk spends a credit. SPDK can split one read into
+several NVMe commands. Use `read_priority` to favor
 prefix restores over writes.
 
 | Setting | io_uring | SPDK |

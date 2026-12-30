@@ -82,7 +82,7 @@ struct ckv_io {
 int ckv_open(const char* path, uint32_t rank, uint32_t ranks, const char*,
              ckv_io_t** out) {
   auto cfg = ckv::Profile::load(path);
-  if (rank >= ranks || cfg.ranks != ranks || cfg.primary_only() ||
+  if (rank >= ranks || cfg.ranks != ranks || cfg.replicated() ||
       cfg.devices != std::vector<std::string>{"ffff:ff:1f.7"})
     return -EINVAL;
   auto io = std::make_unique<ckv_io>();

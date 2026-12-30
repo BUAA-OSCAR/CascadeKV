@@ -6,6 +6,8 @@
 
 namespace ckv {
 using Json = std::unique_ptr<json_object, decltype(&json_object_put)>;
+Json read_profile_json(const char* path);
+
 struct Config {
   json_object* obj;
   bool has(const char* key) const {

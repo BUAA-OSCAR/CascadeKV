@@ -5,7 +5,7 @@
 #include "ckv/shard.h"
 #include "transfer.h"
 #include "ckv/slots.h"
-#include "storage/config.h"
+#include "ckv/config.h"
 #include "wire.h"
 
 #include <sys/mman.h>

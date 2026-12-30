@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run on one idle CUDA or HIP GPU with TMPDIR on a private O_DIRECT filesystem."""
+
 import json
 import os
 from pathlib import Path
@@ -16,30 +17,47 @@ def run(build, layout):
         pool = root / "pool"
         path = root / "io.json"
         mla = layout == "mla"
+        heads = 4 if layout == "replica" else 8
         model = root / "config.json"
-        shape = (dict(num_hidden_layers=27, kv_lora_rank=512, qk_rope_head_dim=64)
-                 if mla else dict(num_hidden_layers=48, num_attention_heads=40,
-                                  num_key_value_heads=8, head_dim=128))
+        shape = (
+            dict(num_hidden_layers=27, kv_lora_rank=512, qk_rope_head_dim=64)
+            if mla
+            else dict(
+                num_hidden_layers=48,
+                num_attention_heads=40,
+                num_key_value_heads=heads,
+                head_dim=128,
+            )
+        )
         model.write_text(json.dumps(shape))
 
         def session(tp, phase, key, calibrated=False, batch_dma=False):
-            config = dict(backend="io_uring", storage_path=str(pool), capacity=4, ranks=tp,
-                          model_config=str(model),
-                          cores=cores[:tp], snapshot_core=cores[tp],
-                          read_priority=True)
+            config = dict(
+                backend="io_uring",
+                storage_path=str(pool),
+                capacity=4,
+                ranks=tp,
+                model_config=str(model),
+                cores=cores[:tp],
+                snapshot_core=cores[tp],
+                read_priority=True,
+            )
             if batch_dma:
                 config["mla_batch_dma"] = True
-            if mla and tp == 2:
+            if mla and tp == 2 and phase not in ("async", "multi"):
                 config["mla_read_pool_mib"] = 8  # force reuse of one slot
             if phase in ("bounded", "async", "multi") or (layout == "page" and tp == 2):
                 config["staging_gib"] = 1
-            if phase in ("async", "multi"):
-                del config["mla_read_pool_mib"]  # exercise automatic shared pool sizing
             calibration = root / "calibration.json"
             if calibrated:
                 measurements = dict(
-                    ssd_gib_s=8, h2d_gib_s=16, control_us=0.25,
-                    dseq_kib=128, ssd_count=2, stripe_kib=128)
+                    ssd_gib_s=8,
+                    h2d_gib_s=16,
+                    control_us=0.25,
+                    dseq_kib=128,
+                    ssd_count=2,
+                    stripe_kib=128,
+                )
                 calibration.write_text(json.dumps(measurements))
             else:
                 calibration.unlink(missing_ok=True)
@@ -54,21 +72,39 @@ def run(build, layout):
                 assert sock.exists()
                 command = [build / "portable_gpu_test", path, sock, phase, key]
                 subprocess.run(command, check=True, timeout=60)
-                if mla and tp == 2 and phase == "write":
-                    # Reuse rank 0's published slot before a restart.
-                    subprocess.run([*command[:-2], "staged", key], check=True, timeout=60)
-                if (layout == "page" and (phase, key, tp) == ("read", "1", 2)
-                        or mla and (phase, key, tp) == ("read", "a", 2)):
+                if (mla and tp == 2 or tp > heads) and phase == "write":
+                    # Reuse all published shards before a restart.
+                    subprocess.run(
+                        [*command[:-2], "staged", key], check=True, timeout=60
+                    )
+                if (
+                    layout == "page"
+                    and (phase, key, tp) == ("read", "1", 2)
+                    or mla
+                    and (phase, key, tp) == ("read", "a", 2)
+                ):
                     # With no owner restart, the next lookup must claim new
                     # fences and read the block again after both GPUs retire.
                     subprocess.run(command, check=True, timeout=60)
                 assert sum(p.stat().st_size for p in (pool / "data").glob("*.dat")) == (
-                    4 * (7962624 if mla else 48 << 20))
+                    4 * (7962624 if mla else (6 * heads) << 20)
+                )
             finally:
                 owner.terminate()
                 assert owner.wait(timeout=10) == 0
 
         print(layout, flush=True)
+        if layout == "replica":
+            # Four distinct KV heads, each replicated on two workers at TP8.
+            session(2, "write", "a")
+            session(8, "read", "a")
+            session(8, "skip", "a", True)
+            session(8, "write", "b", True)
+            session(8, "multi", "b")
+            session(8, "async", "b")
+            session(4, "read", "b")
+            session(2, "read", "b")
+            return
         if layout == "page":
             # Store four writer layouts in the same pool. Each run restarts
             # ckv-meta, so restoring a stage hit cannot mask bad SSD bytes.
@@ -94,11 +130,11 @@ def run(build, layout):
         session(1, "read", "c")
         session(2, "multi", "b")
         session(2, "async", "b")
-        # Opt in to batch DMA for one read, then return to default scatter.
+        # Opt in to batch DMA for one read, then return to the device default.
         session(1, "read", "b", batch_dma=True)
         session(1, "read", "a")
 
 
 if __name__ == "__main__":
-    for mode in ("page", "mla"):
+    for mode in ("page", "mla", "replica"):
         run(Path(sys.argv[1]).resolve(), mode)

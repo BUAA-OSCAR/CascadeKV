@@ -114,7 +114,7 @@ else()
       target_compile_definitions(uring_worker_test PRIVATE CKV_MOCK_GPU)
       ckv_test(uring_relocate io_uring 90 "${Python3_EXECUTABLE}" -B
         "${uring}/uring_relocate.py" $<TARGET_FILE:ckv-meta> $<TARGET_FILE:uring_worker_test>)
-      foreach(mode IN ITEMS fallback calibrated retune)
+      foreach(mode IN ITEMS fallback calibrated retune staged1 staged2)
         ckv_test(uring_worker_${mode} io_uring 60 "${Python3_EXECUTABLE}" -B
           "${uring}/uring_worker.py" $<TARGET_FILE:ckv-meta> $<TARGET_FILE:uring_worker_test> ${mode})
       endforeach()

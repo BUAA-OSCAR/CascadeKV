@@ -67,11 +67,12 @@ def transfers(root, case, ranks):
 
     if case == "cascadekv":
         for rank in range(ranks):
-            # One row per SSD chunk, with its matching GPU batch.
+            # A shared-read follower has a GPU interval but no physical I/O.
             samples = load(root / f"rank-{rank}.bin")
-            if np.any(samples[:, 0] <= 0) or np.any(samples[:, 2] > samples[:, 3]):
+            physical = samples[:, 0] > 0
+            if np.any(samples[~physical, :3]) or np.any(samples[:, 2] > samples[:, 3]):
                 raise ValueError("invalid native read")
-            yield samples[:, :3], samples[:, [0, 3, 4]]
+            yield samples[physical, :3], samples[:, [0, 3, 4]]
         return
     if case == "lmcache" and (root / "short-read").exists():
         raise ValueError(f"short disk read, invalid bandwidth measurement in {root}")
@@ -110,6 +111,8 @@ def measure(root, case, workload, ranks, *, tpot_ms=None):
     gpu = np.vstack([g for _, g in streams])
     if np.any(reads[:, 1] >= reads[:, 2]) or np.any(gpu[:, 1] >= gpu[:, 2]):
         raise ValueError("invalid bandwidth timestamps")
+    if case == "cascadekv" and len(gpu) and not len(reads):
+        raise ValueError("shared GPU transfers without a physical read")
     if len(reads) and not len(gpu):
         raise ValueError("no GPU completion matched SSD reads")
     split = read(root / "replay_ns.json") if workload == "sharegpt" else None

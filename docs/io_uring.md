@@ -210,7 +210,7 @@ descriptor cache is required.
 The two-GPU DeepSeek profile uses about 36 GiB of its 40 GiB budget
 for shared reads, completion flags and writes. Check `df -h /dev/shm`
 in the environment that runs vLLM. Rank 0 uses the remaining 4 GiB for
-private buffers. See [shared MLA restores](#how-shared-mla-restores-work)
+private buffers. See [shared reads](#shared-reads)
 for how the workers share data.
 
 ## Benchmarks
@@ -312,9 +312,8 @@ in `/dev/shm`.
 
 ### Shared read timeouts
 
-When ranks share a chunk during a cross-TP page restore or an MLA restore,
-a waiting rank can take over an unclaimed chunk after 100 ms. Once a
-rank claims the chunk, it owns the buffer until its read completes.
+For shared reads, the first rank to claim a chunk owns its buffer until
+the read completes.
 If the chunk is still in progress 30 seconds after the waiting rank
 queued its request, that rank reports a restore timeout. It leaves the
 owner's buffer and completion flag intact.
@@ -322,13 +321,16 @@ owner's buffer and completion flag intact.
 Check the other ranks and storage for stalls. Stop all workers before
 restarting the metadata service and vLLM with the same pool.
 
-### How shared MLA restores work
+### Shared reads
 
+A shared host window holds one block, with a region for each physical shard.
+Only the first rank of each [replica group](configuration.md#choose-a-model)
+writes its shard and uses private write buffers.
 With DeepSeek-V2-Lite at TP=2, 4 or 8, all GPUs hold the same MLA data.
 Only rank 0 copies it back to the host and writes it to disk.
 
-On restore, ranks take turns reading whole blocks in extent ID order.
-The assigned rank reads the block in chunks into shared host memory.
+The first rank to claim each chunk reads it into shared host memory.
+Different ranks can read different chunks of the same block.
 Each rank can copy a chunk to its GPU as soon as that chunk is ready.
 Waiting for a peer uses no SSD queue credit. The slot is reusable after
 all GPU copies finish. See [shared read timeouts](#shared-read-timeouts).

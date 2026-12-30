@@ -91,9 +91,10 @@ for saves (`S`) and writes (`W`), and 96 MiB each for staging hits
 ## Reopen with a different TP size
 
 Follow the [pool restart steps](configuration.md#reuse-a-pool-across-tp-sizes)
-with `ASCEND_RT_VISIBLE_DEVICES` set for the target TP. The same TP uses
-contiguous copies. When TP changes, the adapter places the requested GQA
-heads into each layer’s K and V tensors. MLA keeps a single compressed
+with `ASCEND_RT_VISIBLE_DEVICES` set for the target TP. Matching shard counts use
+contiguous copies, even if the number of replicas changes. When the shard
+count changes, the adapter places the requested GQA heads into each
+layer’s K and V tensors. MLA keeps a single compressed
 copy on disk. Use separate pools for Ascend and CUDA.
 
 To check head placement on a single NPU, run the synthetic transfer test.
