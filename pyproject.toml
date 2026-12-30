@@ -18,6 +18,9 @@ Issues = "https://github.com/BUAA-OSCAR/CascadeKV/issues"
 vllm = ["vllm==0.18.0"]
 sglang = ["sglang==1.0.1"]
 
+[project.entry-points."sglang.srt.plugins"]
+cascadekv = "cascadekv.sglang_shutdown:register"
+
 [tool.scikit-build]
 wheel.packages = ["cascadekv-connector/cascadekv"]
 cmake.version = ">=3.22"

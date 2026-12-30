@@ -74,3 +74,53 @@ SGLang owns prefix matching and device page allocation. Each rank pins
 storage only after allocation and completes the prefetch after its GPU
 copies finish. Rank 0 reserves write slots for the group. CascadeKV handles
 snapshots, staging, eviction, chunked reads and persistence.
+
+## Shut down with SPDK
+
+Stop admitting requests and let active requests finish. Keep `ckv-meta`
+running until the linker has drained its transfers and released the SPDK
+secondary on every rank. Killing the scheduler first can leave the primary
+reporting `process ... terminated unexpected`.
+
+**HTTP server.** For a normal shutdown, send `SIGTERM` to the server process
+and wait for it to exit before stopping `ckv-meta`. SGLang 1.0.1 asks the
+scheduler to release its resources on this path. Leave forced shutdown off.
+
+To detach explicitly while the server is still running, set
+`SGLANG_ADMIN_API_KEY` before launch and use the same secret in the client.
+Without an admin key SGLang rejects this operation with HTTP 403.
+
+```bash
+curl --fail-with-body -X DELETE \
+  -H "Authorization: Bearer ${SGLANG_ADMIN_API_KEY}" \
+  http://127.0.0.1:30000/unified-cache/external-linker
+```
+
+Check for `"success": true`. If the scheduler is busy, retry after outstanding
+work finishes.
+
+**Python Engine.** The installed CascadeKV wheel registers an SGLang plugin
+that detaches the linker before synchronous `engine.shutdown()` and context
+manager exit. If you set `SGLANG_PLUGINS`, include `cascadekv`. For the
+unpackaged CMake build above, register the hook once before SGLang loads
+plugins, at the start of the application.
+
+```python
+from cascadekv.sglang_shutdown import register
+
+register()
+```
+
+If the engine runs on an active asyncio loop, detach on that loop first.
+The synchronous hook cannot block its own running loop.
+
+```python
+from cascadekv.sglang_shutdown import detach
+
+await detach(engine)
+engine.shutdown()
+```
+
+The hook retries busy replies for up to 30 seconds. On failure it logs the
+error and lets SGLang terminate its processes. Forced termination cannot
+guarantee that pending writes reach storage.
