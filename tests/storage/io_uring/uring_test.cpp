@@ -64,6 +64,11 @@ void descriptor_limit() {
   rlimit limited{std::min<rlim_t>(saved.rlim_cur, 24), saved.rlim_max};
   REQUIRE(!setrlimit(RLIMIT_NOFILE, &limited));
   file::Pool pool(cfg, "limit", true);
+  {
+    auto fd = pool.open_blob(0);
+    int flags = fcntl(fd, F_GETFL);
+    REQUIRE(flags >= 0 && (flags & O_DIRECT) && !(flags & O_NONBLOCK));
+  }
   ckv_io_t* c = nullptr;
   REQUIRE(!ckv_open(config.c_str(), 0, 1, "limit", &c));
   std::unique_ptr<ckv_io_t, decltype(&ckv_close)> owner(c, ckv_close);

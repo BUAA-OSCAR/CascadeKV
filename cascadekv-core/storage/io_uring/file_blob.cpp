@@ -62,6 +62,9 @@ Fd Pool::open_blob(size_t index) const {
   if (st.st_ino != expected.inode || uint64_t(st.st_size) != expected.bytes)
     throw std::runtime_error("changed data blob: " + name);
   validate_direct(fd, name);
+  // O_NONBLOCK protects openat against a substituted FIFO. Once verified,
+  // clear it so io_uring can retry direct I/O on kernels such as Linux 5.15.
+  check(fcntl(fd, F_SETFL, flags & ~O_NONBLOCK), name);
   return fd;
 }
 
