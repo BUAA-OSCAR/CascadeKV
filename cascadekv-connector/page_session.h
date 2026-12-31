@@ -22,7 +22,8 @@ class PageSession {
   }
 
   bool prefetch(const std::string& id, const std::vector<std::string>& keys,
-                const std::vector<uint32_t>& pages, uint64_t ready) {
+                const std::vector<uint32_t>& pages,
+                std::optional<uint64_t> producer) {
     validate(keys.size(), pages);
     auto tickets = worker.acquire(keys);
     // Eviction or staging pressure may have shortened the earlier probe.
@@ -32,8 +33,7 @@ class PageSession {
     }
     try {
       auto ops = bind(tickets, pages);
-      worker.wait_on_device(ready);
-      worker.submit(std::move(ops), {{id, pages.size()}});
+      worker.submit(std::move(ops), {{id, pages.size()}}, producer);
     } catch (...) {
       worker.release(tickets);
       throw;

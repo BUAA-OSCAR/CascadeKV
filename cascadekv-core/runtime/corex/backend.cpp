@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "backend.h"
+#include "../executor.h"
 #include "ckv/config.h"
 #include "cross_layer.h"
 #include "mla.h"
@@ -11,6 +12,11 @@
 #include <stdexcept>
 
 namespace cascadekv {
+extern "C" Queue* cascadekv_mla_queue_create_pipelined(
+    const uint64_t* ptrs, int64_t layers, int64_t width, int64_t capacity,
+    int device, int batch, const uint64_t* streams, const uint64_t* scratch,
+    int64_t bytes, int depth);
+
 namespace device {
 void Layout::init(const Geometry& g) {
   mla = g.mla;
@@ -132,7 +138,7 @@ int Layout::probe_batch_dma(const void* pinned, Stream stream, bool& fallback) {
 }
 
 Queue* Layout::open(const Geometry& g, const uint64_t* stream_ids,
-                    const uint64_t* scratch_ids) const {
+                    const uint64_t* scratch_ids, HostBuffers) const {
   // During async prefill, let vLLM's small block-table copies run between
   // KV batches. Each cross-layer stream waits for its own batch to finish.
   const int cross_depth = g.async ? 1 : kDualStreamDepth;

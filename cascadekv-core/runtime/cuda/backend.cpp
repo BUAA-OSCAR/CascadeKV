@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "backend.h"
+#include "../executor.h"
 #include "ckv/config.h"
 #include "cuda/cross_layer.h"
 #include "cuda/mla.h"
 #include "cuda/page_layout.h"
 #include "cuda/plane_dma.h"
+#ifdef CKV_RDMA
+#include "cuda/rdma.h"
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,10 +27,35 @@ void Layout::init(const Geometry& g) {
 
   bytes = uint64_t(g.layers) * g.width * kBlock * (mla ? 1 : 2);
   scratch = mla;
+  auto json = ckv::read_profile_json(g.profile.c_str());
+  ckv::Config cfg{json.get()};
+  if (cfg.has("h2d_rdma_qd")) {
+    if (!cfg.has("h2d_nics"))
+      throw std::invalid_argument("h2d_rdma_qd requires h2d_nics");
+    rdma_qd = cfg.number("h2d_rdma_qd", 16);
+    if (rdma_qd != 1 &&
+        (!mla || (rdma_qd != 4 && rdma_qd != 8 && rdma_qd != 16)))
+      throw std::invalid_argument("h2d_rdma_qd supports 1, or 4/8/16 for MLA");
+  }
+  if (cfg.has("h2d_nics")) {
+#ifndef CKV_RDMA
+    throw std::invalid_argument("h2d_nics requires -DCASCADEKV_RDMA=ON");
+#else
+    if (separate)
+      throw std::invalid_argument(
+          "h2d_nics does not support separate K/V planes");
+    auto* list = cfg.field("h2d_nics", json_type_array);
+    auto* item = json_object_array_get_idx(list, g.rank);
+    if (json_object_array_length(list) != size_t(g.ranks) ||
+        !json_object_is_type(item, json_type_string) ||
+        !json_object_get_string_len(item))
+      throw std::invalid_argument("h2d_nics requires one NIC name per rank");
+    nic = json_object_get_string(item);
+    scratch = false;
+    return;
+#endif
+  }
   if (mla) {
-    // Stream and DMA choices are local to this CUDA worker.
-    auto json = ckv::read_profile_json(g.profile.c_str());
-    ckv::Config cfg{json.get()};
     if (cfg.has("mla_restore_high_priority"))
       high_priority = cfg.flag("mla_restore_high_priority");
     if (cfg.has("mla_batch_dma")) batch_dma = cfg.flag("mla_batch_dma");
@@ -45,6 +74,7 @@ void Layout::configure(const Geometry& g, const ckv::KVLayout& kv) {
 
 int Layout::restore_stream(Stream* stream, const Geometry& g,
                            const void* probe) {
+  if (!nic.empty()) return create_stream(stream);
   int priority = 0;
   int rc = mla && high_priority ? create_high_priority_stream(stream, &priority)
                                 : create_stream(stream);
@@ -94,7 +124,20 @@ int Layout::probe_mla_dma(const void* pinned, Stream stream) {
 }
 
 Queue* Layout::open(const Geometry& g, const uint64_t* stream_ids,
-                    const uint64_t* scratch_ids) const {
+                    const uint64_t* scratch_ids, HostBuffers buffers) const {
+#ifdef CKV_RDMA
+  if (!nic.empty()) {
+    Transfer op{};
+    op.layers = g.layers;
+    op.width = g.width;
+    op.pool = mla ? nullptr : reinterpret_cast<void*>(g.pools.front());
+    op.rdma = open_rdma(g, *this, buffers);
+    auto run = rdma_pipelined(*op.rdma) ? rdma_run : nullptr;
+    return start_queue(op, g.device, kBatch, 1, stream_ids, nullptr, 1, run);
+  }
+#else
+  (void)buffers;
+#endif
   // During async prefill, let vLLM's small block-table copies run between
   // KV batches. Each cross-layer stream waits for its own batch to finish.
   const int cross_depth = g.async ? 1 : kDualStreamDepth;
@@ -146,13 +189,16 @@ int Layout::save(const Geometry& g, const Op& op, const int64_t* slots,
 
 int Transfer::submit(TransferBlock* b, const TransferRange* ranges, int count,
                      Stream stream, void* scratch) const {
+#ifdef CKV_RDMA
+  if (rdma) return rdma_restore(*rdma, b, ranges, count, stream);
+#endif
   if (pool) {
     // The pool already spans all layers. Reuse the page-major planner
     // and place one event after all the copies in this batch.
     auto copy =
         batched ? cascadekv_cross_layer_dma_batch : cascadekv_cross_layer_dma;
     for (int i = 0; i < count; ++i) {
-      if (page_tp && b[i].writer_tp && int(b[i].writer_tp) != page_tp) {
+      if (page_tp && reshard(b[i], page_tp)) {
         int rc = restore_pages(pool, b[i], ranges[i], page_tokens, page_tp,
                                rank, capacity, layers, width, device, stream);
         if (rc) return rc;

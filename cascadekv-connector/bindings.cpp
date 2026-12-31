@@ -125,18 +125,24 @@ PYBIND11_MODULE(_cascadekv, m) {
           py::arg("async_restore"), py::arg("metadata_socket"), py::arg("fingerprint"),
           py::arg("value_width"), py::arg("mla"), py::arg("heads"),
           py::arg("layout") = DeviceLayout::Packed)
-      .def("restore",
-           [](Worker& w, py::bytes plan) {
-             auto ops = unpack(plan);
-             py::gil_scoped_release release;
-             w.restore(ops);
-           })
-      .def("submit",
-           [](Worker& w, py::bytes plan, const std::vector<ReadGroup>& groups) {
-             auto ops = unpack(plan);
-             py::gil_scoped_release release;
-             w.submit(std::move(ops), groups);
-           })
+      .def_property_readonly("needs_device_fence", &Worker::needs_device_fence)
+      .def(
+          "restore",
+          [](Worker& w, py::bytes plan, std::optional<uint64_t> stream) {
+            auto ops = unpack(plan);
+            py::gil_scoped_release release;
+            w.restore(ops, stream);
+          },
+          py::arg("plan"), py::arg("stream") = py::none())
+      .def(
+          "submit",
+          [](Worker& w, py::bytes plan, const std::vector<ReadGroup>& groups,
+             std::optional<uint64_t> stream) {
+            auto ops = unpack(plan);
+            py::gil_scoped_release release;
+            w.submit(std::move(ops), groups, stream);
+          },
+          py::arg("plan"), py::arg("groups"), py::arg("stream") = py::none())
       .def("finished", &Worker::finished)
       .def("save",
            [](Worker& w, py::bytes plan, uint64_t stream) {

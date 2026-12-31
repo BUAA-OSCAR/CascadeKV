@@ -27,6 +27,13 @@ else()
   target_sources(cascadekv PRIVATE
     ${CKV_RUNTIME}/cuda/backend.cpp ${CKV_RUNTIME}/cuda/cross_layer.cpp
     ${CKV_RUNTIME}/cuda/mla.cpp ${CKV_RUNTIME}/cuda/scatter.cu)
+  if(CASCADEKV_RDMA)
+    pkg_check_modules(IBVERBS REQUIRED IMPORTED_TARGET libibverbs)
+    target_sources(cascadekv PRIVATE
+      ${CKV_RUNTIME}/cuda/rdma.cpp ${CKV_RUNTIME}/cuda/rdma_verbs.cpp)
+    target_compile_definitions(cascadekv PUBLIC CKV_RDMA)
+    target_link_libraries(cascadekv PRIVATE PkgConfig::IBVERBS CUDA::cuda_driver)
+  endif()
   target_compile_features(cascadekv PRIVATE cuda_std_17)
   target_link_libraries(cascadekv PRIVATE CUDA::cudart)
   set_target_properties(cascadekv PROPERTIES CUDA_RUNTIME_LIBRARY Shared)

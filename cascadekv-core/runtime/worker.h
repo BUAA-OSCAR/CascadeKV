@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <memory>
+#include <optional>
 
 #include "block_plan.h"
 
@@ -24,15 +25,17 @@ class Worker {
  public:
   explicit Worker(const Geometry& geometry);
   ~Worker();
-  void restore(const std::vector<Op>& reads);
-  void submit(std::vector<Op> reads, const std::vector<ReadGroup>& groups);
+  void restore(const std::vector<Op>& reads,
+               std::optional<uint64_t> producer = {});
+  void submit(std::vector<Op> reads, const std::vector<ReadGroup>& groups,
+              std::optional<uint64_t> producer = {});
   std::vector<std::string> finished();
   // For runtimes that allocate pages directly on each worker.
   size_t probe(const std::vector<std::string>& keys);
   std::vector<ckv::Ticket> acquire(const std::vector<std::string>& keys);
   std::vector<ckv::Ticket> reserve(const std::vector<std::string>& keys);
   void release(const std::vector<ckv::Ticket>& tickets);
-  void wait_on_device(uint64_t event);
+  bool needs_device_fence() const;
   std::string wait_finished();
   // Optional, caller-owned fence. Keep it alive until ready() or worker teardown.
   struct WriteFence {

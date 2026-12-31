@@ -110,9 +110,14 @@ int main(int argc, char** argv) try {
                 0, mla});
       if (read) {
         CHECK(device::to_device(gpu, result.data(), total, nullptr) == 0);
-        CHECK(device::drain(nullptr) == 0);
+        // Exercise the default producer stream (handle zero) without a host sync.
+        std::optional<uint64_t> producer;
+        if (w.needs_device_fence())
+          producer = 0;
+        else
+          CHECK(device::drain(nullptr) == 0);
         if (async) {
-          w.submit(group, {{key, group.size()}});
+          w.submit(group, {{key, group.size()}}, producer);
           std::vector<std::string> done;
           for (int i = 0; i < 10000 && done.empty(); ++i) {
             done = w.finished();
@@ -120,7 +125,7 @@ int main(int argc, char** argv) try {
           }
           CHECK(done.size() == 1 && done.front() == key);
         } else {
-          w.restore(group);
+          w.restore(group, producer);
         }
         w.flush();
         physical += w.read_bytes();

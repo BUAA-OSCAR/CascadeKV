@@ -21,10 +21,29 @@ constexpr int kReaders = 6;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 constexpr uint64_t MiB = 1ull << 20;
+// One event per producer step, kept alive through the last reader's finish.
+struct RestoreFence {
+  device::Event event = nullptr;
+  ~RestoreFence() {
+    if (event) device::destroy_event(event);
+  }
+};
+std::shared_ptr<RestoreFence> record_fence(int device_id,
+                                           std::optional<uint64_t> stream) {
+  if (!stream) return {};
+  check(device::select(device_id), "select page fence device");
+  auto fence = std::make_shared<RestoreFence>();
+  check(device::create_event(&fence->event), "create page fence");
+  check(device::record(fence->event, reinterpret_cast<device::Stream>(*stream)),
+        "record page fence");
+  return fence;
+}
+
 struct Read {
   size_t slots;
   std::string rid;
   std::vector<Op> ops;
+  std::shared_ptr<RestoreFence> fence;
 };
 long long stamp(Clock::time_point t) {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -227,7 +246,10 @@ struct Worker::State {
         scratch_ids[i] = uintptr_t(scratch[i]);
       }
     }
-    queue = layout.open(g, stream_ids, scratch_ids);
+    queue = layout.open(g, stream_ids, scratch_ids,
+                        {{base, g.staging_bytes},
+                         {m.shared_base, m.shared_bytes},
+                         {m.write_base, m.write_bytes}});
     if (!queue) throw std::runtime_error("cannot create DMA queue");
     owner = std::thread([this, core = m.core] { io_loop(core); });
     if (g.async)
@@ -455,7 +477,7 @@ struct Worker::State {
     }
   }
 
-  void restore(const std::vector<Op>& reads) {
+  void restore(const std::vector<Op>& reads, const RestoreFence* dependency) {
     // Each reader owns at most one window at a time.
     // lane_finish returns its private slots only after the GPU copies retire.
     // Publish request completion only after the last window.
@@ -478,8 +500,9 @@ struct Worker::State {
         if (!g.async) wait_for(lock, staging.read_slots(ops, count));
         for (size_t k = 0; k < count; ++k)
           inputs[k] = staging.prepare(ops[k], k, chunk);
-        req = cascadekv_lane_restore(parts, lane, queue, inputs.data(), count,
-                                     map.data(), map.size());
+        req = enqueue_restore(parts, lane, queue, inputs.data(), count,
+                              map.data(), map.size(),
+                              dependency ? dependency->event : nullptr);
         if (!req) throw std::runtime_error("cannot enqueue restore");
         needs_fence = true;
       }
@@ -541,7 +564,7 @@ struct Worker::State {
         occupied += r.slots;
         lock.unlock();
         space.notify_all();
-        restore(r.ops);
+        restore(r.ops, r.fence.get());
         lock.lock();
         --reading;
         occupied -= r.slots;
@@ -602,12 +625,8 @@ void Worker::release(const std::vector<ckv::Ticket>& tickets) {
   s->shared->release(tickets);
 }
 
-void Worker::wait_on_device(uint64_t event) {
-  if (!event) return;
-  for (auto stream : s->streams)
-    if (stream)
-      check(device::wait_on(stream, reinterpret_cast<device::Event>(event)),
-            "wait for device pages");
+bool Worker::needs_device_fence() const {
+  return s->layout.needs_device_fence();
 }
 
 std::string Worker::wait_finished() {
@@ -713,7 +732,8 @@ void Worker::save(const std::vector<Op>& writes, uint64_t stream_id,
     cascadekv_lane_kick(s->lane);
   }
 }
-void Worker::restore(const std::vector<Op>& reads) {
+void Worker::restore(const std::vector<Op>& reads,
+                     std::optional<uint64_t> producer) {
   if (reads.empty()) {
     std::lock_guard lock(s->mutex);
     s->healthy();
@@ -721,11 +741,12 @@ void Worker::restore(const std::vector<Op>& reads) {
   }
   if (s->g.async)
     throw std::logic_error("request groups required for this restore mode");
-  s->restore(reads);
+  auto ready = record_fence(s->g.device, producer);
+  s->restore(reads, ready.get());
 }
 
-void Worker::submit(std::vector<Op> reads,
-                    const std::vector<ReadGroup>& groups) {
+void Worker::submit(std::vector<Op> reads, const std::vector<ReadGroup>& groups,
+                    std::optional<uint64_t> producer) {
   if (!s->g.async) throw std::logic_error("unexpected grouped restore");
   size_t offset = 0;
   std::vector<size_t> charges;
@@ -738,6 +759,7 @@ void Worker::submit(std::vector<Op> reads,
     offset += n;
   }
   if (offset != reads.size()) throw std::invalid_argument("missing read group");
+  auto ready = record_fence(s->g.device, producer);
   std::unique_lock lock(s->mutex);
   s->healthy();
   s->protect_sources(reads);
@@ -745,7 +767,7 @@ void Worker::submit(std::vector<Op> reads,
   auto charge = charges.begin();
   for (const auto& [rid, n] : groups) {
     auto begin = reads.begin() + offset;
-    s->ready_reads.push_back({*charge++, rid, {begin, begin + n}});
+    s->ready_reads.push_back({*charge++, rid, {begin, begin + n}, ready});
     offset += n;
   }
   s->space.notify_all();

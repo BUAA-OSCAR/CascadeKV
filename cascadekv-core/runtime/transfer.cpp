@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "transfer.h"
 
-#include "backend.h"
+#include "executor.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -11,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace cascadekv {
@@ -30,6 +33,7 @@ struct BlockState {
   device::Block input;
   ckv::Ticket ticket;
   int pending;
+  bool dispatched;
 };
 struct Job {
   BlockState* block;
@@ -43,22 +47,33 @@ struct Job {
   Job* next = nullptr;
 };
 
+struct Request {
+  Queue* queue;
+  std::array<device::Event, kMaxStreams> ready;
+  int remaining;
+  std::condition_variable done;
+  std::vector<Job*> jobs;
+  std::vector<Job> pieces;
+  std::vector<BlockState> blocks;
+  Request* next = nullptr;
+};
+
 // The lane and its requests own all jobs. This queue only links them.
 struct Fifo {
-  Job *head = nullptr, *tail = nullptr;
-  void Push(Job* job) {
-    job->next = nullptr;
-    if (tail)
-      tail->next = job;
-    else
-      head = job;
-    tail = job;
-  }
+  Job* head = nullptr;
+  std::atomic<Job*> tail{nullptr};
+
+  // Only a hint for nonblocking polls. All list access still holds Queue::mu.
+  bool empty() const { return !tail.load(std::memory_order_relaxed); }
+
   void PushReady(Job* j) {
     // A delayed read from an older request may overtake a newer ready
     // request. Do not wait for a missing piece, or reorder a request's peers.
-    if (!tail || tail->priority <= j->priority) {
-      Push(j);
+    auto* last = tail.load(std::memory_order_relaxed);
+    if (!last || last->priority <= j->priority) {
+      j->next = nullptr;
+      (last ? last->next : head) = j;
+      tail.store(j, std::memory_order_relaxed);
       return;
     }
     Job** pos = &head;
@@ -69,7 +84,7 @@ struct Fifo {
   Job* Pop() {
     Job* job = head;
     head = head->next;
-    if (!head) tail = nullptr;
+    if (!head) tail.store(nullptr, std::memory_order_relaxed);
     return job;
   }
 };
@@ -160,9 +175,35 @@ struct Queue {
     Exit(p);
   }
 
-  void Work(int index, device::Stream stream, void* scratch) {
+  void Work(int index, device::Stream stream, void* scratch,
+            device::Executor run) {
     auto& p = pipes[index];
     int init = device::select(device);
+    if (!init && run) {
+      auto take = [](void* ctx, device::TransferJob& out, bool wait) {
+        auto& q = *static_cast<Queue*>(ctx);
+        if (!wait && q.pending.empty()) return false;
+        Lock lock(q.mu);
+        if (wait)
+          q.ready.wait(lock, [&] { return q.stopping || q.pending.head; });
+        if (!q.pending.head) return false;
+        auto* j = q.pending.Pop();
+        out = {j, j->block->input, {j->block_offset, j->bytes}};
+        out.ready = std::exchange(j->request->ready[0], nullptr);
+        out.first_chunk = !j->block->dispatched;
+        j->block->dispatched = true;
+        return true;
+      };
+      auto publish = [](const device::TransferJob& item, int64_t done,
+                        int status) {
+        auto* job = static_cast<Job*>(item.token);
+        job->io.gpu.start = item.start;
+        job->io.gpu.completed = done;
+        job->io.gpu.status = status;
+        FinishNative(job);
+      };
+      return run(transfer, stream, {this, take, publish});
+    }
     for (int i = 0; !init && i < depth; ++i)
       init = device::create_event(&p.slots[i].event);
     for (;;) {
@@ -170,13 +211,17 @@ struct Queue {
       int n = 0;
       auto& slot = p.slots[p.issued % depth];
       auto& jobs = slot.jobs;
+      device::Event dependency = nullptr;
       {
         Lock lock(mu);
         p.space.wait(lock,
                      [&] { return p.issued - p.retired < uint64_t(depth); });
         ready.wait(lock, [&] { return stopping || pending.head; });
         if (!pending.head) break;
-        while (pending.head && n < batch) {
+        dependency =
+            std::exchange(pending.head->request->ready[index], nullptr);
+        while (pending.head && n < batch &&
+               !pending.head->request->ready[index]) {
           jobs[n] = pending.Pop();
           blocks[n] = jobs[n]->block->input;
           ++n;
@@ -187,8 +232,9 @@ struct Queue {
       for (int i = 0; i < n; ++i)
         ranges[i] = {jobs[i]->block_offset, jobs[i]->bytes};
       const auto start = Now();
-      int rc =
-          init ? init : transfer.submit(blocks, ranges, n, stream, scratch);
+      int rc = init;
+      if (!rc && dependency) rc = device::wait_on(stream, dependency);
+      if (!rc) rc = transfer.submit(blocks, ranges, n, stream, scratch);
       if (!rc) rc = device::record(slot.event, stream);
       if (rc && !init) {
         // A partial launch without a fence must drain before publishing it.
@@ -215,16 +261,6 @@ struct Queue {
     }
   }
 };
-struct Request {
-  Queue* queue;
-  int remaining;
-  std::condition_variable done;
-  std::vector<Job*> jobs;
-  std::vector<Job> pieces;
-  std::vector<BlockState> blocks;
-  Request* next = nullptr;
-};
-
 struct Lane {
   ckv_io_t* client;
   std::mutex mu;
@@ -276,8 +312,7 @@ extern "C" Lane* cascadekv_lane_create(ckv_io_t* client, const Region* slots,
                                        int count, unsigned read_qd) {
   // A read-only replica uses the shared pool for every restore.
   if (count < 0 || (count && !slots)) return nullptr;
-  if (!client || !read_qd || read_qd > CKV_MAX_INFLIGHT)
-    return nullptr;
+  if (!client || !read_qd || read_qd > CKV_MAX_INFLIGHT) return nullptr;
   try {
     auto lane = std::make_unique<Lane>();
     lane->client = client;
@@ -323,6 +358,11 @@ extern "C" int cascadekv_lane_slot(Lane* l, int index) {
 extern "C" Request* cascadekv_lane_restore(int parts, Lane* l, Queue* q,
                                            const Input* items, int n,
                                            const int64_t* map, int64_t len) {
+  return enqueue_restore(parts, l, q, items, n, map, len, nullptr);
+}
+
+Request* enqueue_restore(int parts, Lane* l, Queue* q, const Input* items,
+                         int n, const int64_t* map, int64_t len, void* ready) {
   if (!l || !q || !map || !items || n <= 0 || len < 0 || parts < 1 ||
       n > INT32_MAX / parts)
     return nullptr;
@@ -362,6 +402,7 @@ extern "C" Request* cascadekv_lane_restore(int parts, Lane* l, Queue* q,
   }
   l->recycled = req->next;
   req->queue = q;
+  req->ready.fill(static_cast<device::Event>(ready));
   req->remaining = n * parts;
   const auto priority = Now();
   for (int i = 0; i < n; ++i) {
@@ -372,6 +413,7 @@ extern "C" Request* cascadekv_lane_restore(int parts, Lane* l, Queue* q,
     auto& block = req->blocks[i];
     block.ticket = d.disk_pin;
     block.pending = parts;
+    block.dispatched = false;
     if (d.window.host) {
       // Write staging and shared read windows both have their own host storage.
       head = &req->pieces[n * (parts - 1) + --borrowed];
@@ -577,7 +619,9 @@ extern "C" int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle,
 
 Queue* device::start_queue(const Transfer& transfer, int id, int batch,
                            int depth, const uint64_t* streams,
-                           const uint64_t* scratch, int stream_count) {
+                           const uint64_t* scratch, int stream_count,
+                           Executor run) {
+  if (run && (stream_count != 1 || depth != 1)) return nullptr;
   if (!streams || stream_count < 1 || stream_count > kMaxStreams || depth < 1 ||
       depth > (stream_count == 1 ? kMlaBatchDepth : kDualStreamDepth))
     return nullptr;
@@ -592,9 +636,9 @@ Queue* device::start_queue(const Transfer& transfer, int id, int batch,
   for (int i = 0; i < stream_count; ++i) {
     auto stream = reinterpret_cast<device::Stream>(streams[i]);
     if (q->depth > 1) q->waiters[i] = std::thread(&Queue::Retire, q, i, stream);
-    q->workers[i] =
-        std::thread(&Queue::Work, q, i, stream,
-                    scratch ? reinterpret_cast<void*>(scratch[i]) : nullptr);
+    q->workers[i] = std::thread(
+        &Queue::Work, q, i, stream,
+        scratch ? reinterpret_cast<void*>(scratch[i]) : nullptr, run);
   }
   return owner.release();
 }

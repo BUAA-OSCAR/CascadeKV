@@ -157,11 +157,12 @@ class CascadeKVLinker(UnifiedCacheLinker):
 
     def prefetch(self, transfers):
         (kv,) = transfers
-        ready = self.record_transfer_ready()
         pages = _pages(kv)
-        # The host page list already waits for the index-producing stream.
-        # The previous forward pass can still be using these pages.
-        event = ready.forward_done or ready.indices_ready
+        # _pages waits for the indices. The worker fences the previous forward
+        # on its producer stream before reusing the destination pages.
+        producer = (
+            self.forward_stream.cuda_stream if self.forward_stream is not None else None
+        )
         key = str(next(self._ids))
         # An existing waiter can receive this ID while submit releases the GIL.
         # A cancelled request still owns its pages until the last H2D fence.
@@ -170,7 +171,7 @@ class CascadeKVLinker(UnifiedCacheLinker):
         self._loads[key] = future
         accepted = False
         try:
-            accepted = self._session.prefetch(key, kv.keys, pages, event.cuda_event)
+            accepted = self._session.prefetch(key, kv.keys, pages, producer)
         finally:
             if not accepted:
                 self._loads.pop(key, None)

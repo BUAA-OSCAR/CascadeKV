@@ -185,6 +185,56 @@ one stream with eight slots. Both modes support asynchronous restore.
 If the startup probe reports that batch DMA is unsupported, CascadeKV
 uses scatter. A failure during inference requires a restart.
 
+### Optional InfiniBand H2D on CUDA
+
+To copy directly from host staging to scattered GPU pages, build with
+`-DCASCADEKV_RDMA=ON` and install the libibverbs development package
+with DMA-BUF registration support. For a pip build, pass
+`-Ccmake.define.CASCADEKV_RDMA=ON`. Omit `h2d_nics` to keep the default
+CUDA transfers. The default build has no libibverbs requirement.
+
+Set `h2d_nics` in `io.json` to one local InfiniBand device name per TP
+rank, in rank order. For example, a two-rank job could use
+`"h2d_nics": ["mlx5_0", "mlx5_1"]`. Check `nvidia-smi topo -m` and
+`ibv_devinfo` for the local names, GPU proximity and active IB port 1.
+The GPU must support GPUDirect RDMA and CUDA DMA-BUF export. Allow enough
+locked memory to register the staging regions.
+
+Each worker tests its GPU/NIC pair with a vector write and readback
+before accepting restores. Check for `H2D=rdma` and `probe=passed`.
+An incompatible pair fails startup. A transfer error stops the worker
+without replaying a partial write.
+
+The NIC uses two local RC queue pairs on the same port. It issues RDMA
+reads from host memory directly into MLA or cross-layer KV pages without
+a GPU scatter kernel. Each restore waits for the producer stream supplied
+by vLLM or SGLang and any overlapping snapshot before reusing the pages.
+The worker publishes completion once the NIC writes are visible to CUDA.
+This mode takes precedence over the MLA transfer settings above.
+It leaves SSD I/O and D2H writeback unchanged.
+GQA restores use CUDA 2D copies whenever the stored and requested KV
+shard counts differ. This handles strided source or destination rows
+without issuing a NIC operation for each row.
+For SGLang pools with separate K and V tensors, omit `h2d_nics` to use CUDA.
+
+For MLA, set `"h2d_rdma_qd": 4` alongside `h2d_nics` in `io.json` to
+pipeline four H2D chunks per worker. MLA also supports 8 and 16.
+The default of 1 waits for each chunk and is the only option for GQA.
+This limit is independent of SSD `read_qd`. The two queues
+split reads into operations of at most 512 KiB. The worker checks both
+completion sequences before making a group of writes visible to CUDA.
+Overlapping page mappings are serialized.
+
+To check restored bytes on one idle GPU, build the io_uring tests with
+`-DCKV_TEST_REAL_GPU=ON` and
+run the following with `TMPDIR` on an O_DIRECT filesystem. Substitute
+the NIC for that GPU.
+
+```bash
+CKV_TEST_H2D_NIC=mlx5_0 python tests/hardware/cuda/portable_gpu.py build
+CKV_TEST_H2D_NIC=mlx5_0 ctest --test-dir build -R rdma_window --output-on-failure
+```
+
 ### Set the host memory budget
 
 By default, SPDK and io_uring budget **20 GiB × TP** of host memory

@@ -227,14 +227,19 @@ class CascadeKVConnector(DeviceAdapter, KVConnectorBase_V1):
             layout,
         )
 
+        self._needs_device_fence = self._worker.needs_device_fence
+
     def start_load_kv(self, forward_context, **kwargs):
         plan = self._get_connector_metadata()
         if self.early_export:
             self._prepare_save(plan.writes)
+        if not plan.reads:
+            return
+        stream = self._restore_stream() if self._needs_device_fence else None
         if plan.groups:
-            self._worker.submit(plan.reads, plan.groups)
-        elif plan.reads:
-            self._worker.restore(plan.reads)
+            self._worker.submit(plan.reads, plan.groups, stream)
+        else:
+            self._worker.restore(plan.reads, stream)
 
     def get_finished(self, finished_req_ids):
         if self._async:

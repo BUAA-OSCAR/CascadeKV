@@ -24,7 +24,7 @@
     }                                              \
   } while (false)
 
-#include "cuda/backend.h"
+#include "executor.h"
 #include "uring_mock.h"
 
 constexpr uint64_t block = 8ull << 20;
@@ -140,6 +140,31 @@ int main() {
   cascadekv_queue_destroy(q);
 
   client.short_read = false;
+  // Hold the first stream at the fence so the other must take a chunk too.
+  static std::atomic<unsigned> waited{0};
+  fake_cuda::on_wait = [](cudaStream_t stream, cudaEvent_t event) {
+    const unsigned bit = uintptr_t(stream);
+    if (event != reinterpret_cast<cudaEvent_t>(&waited) ||
+        (waited.fetch_or(bit) & bit))
+      std::abort();
+    auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (waited != 3 && std::chrono::steady_clock::now() < limit)
+      std::this_thread::yield();
+  };
+  q = cascadekv_cross_queue_create_pipelined(
+      gpu.data(), 16, 1024, 2 * tokens / page, 0, 1, streams, page, 0, 2);
+  {
+    auto* lane = cascadekv_lane_create(&client, slots, 2, 4);
+    auto* req =
+        enqueue_restore(2, lane, q, items, 2, map.data(), map.size(), &waited);
+    CHECK(req);
+    while (cascadekv_lane_busy(lane))
+      CHECK(cascadekv_lane_drive(lane, other, 0) == 0);
+    CHECK(!cascadekv_lane_finish(lane, req, nullptr) && waited == 3);
+    cascadekv_lane_destroy(lane);
+  }
+  cascadekv_queue_destroy(q);
+  fake_cuda::on_wait = nullptr;
   client.mla = true;
   uint64_t layers[27],
       scratch[] = {uintptr_t(gpu.data()), uintptr_t(gpu.data() + block)};
@@ -177,6 +202,36 @@ int main() {
   Row rows[2];
   CHECK(!cascadekv_lane_finish(lane, req, rows));
   CHECK(tail_seen && rows[1].gpu.start < rows[0].burst);
+  cascadekv_queue_destroy(q);
+
+  // The tail arrives first. Recycling a request must start a new mapping.
+  device::Transfer transfer{};
+  transfer.layers = 27;
+  transfer.width = 1152;
+  auto run = [](const device::Transfer&, device::Stream,
+                const device::JobQueue& queue) {
+    device::TransferJob job;
+    while (queue.take(queue.owner, job, true)) {
+      const bool tail = job.range.offset != 0;
+      using namespace std::chrono;
+      auto now = steady_clock::now().time_since_epoch();
+      job.start = duration_cast<nanoseconds>(now).count();
+      if (tail) tail_seen = true;
+      queue.complete(
+          job, job.start,
+          job.first_chunk == tail && bool(job.ready) == tail ? 0 : -EINVAL);
+    }
+  };
+  q = device::start_queue(transfer, 0, 1, 1, streams, nullptr, 1, run);
+  CHECK(q);
+  for (int i = 0; i < 2; ++i) {
+    tail_seen = false;
+    req = enqueue_restore(2, lane, q, &item, 1, map.data(), tokens, &item);
+    CHECK(req);
+    while (cascadekv_lane_busy(lane))
+      CHECK(cascadekv_lane_drive(lane, other, 0) == 0);
+    CHECK(!cascadekv_lane_finish(lane, req, nullptr));
+  }
   cascadekv_lane_destroy(lane);
   cascadekv_queue_destroy(q);
   {

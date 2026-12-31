@@ -26,12 +26,13 @@ class PrefetchTest(unittest.TestCase):
         linker._ids = count()
         linker._session = Mock()
         linker._completions = Mock()
-        linker.record_transfer_ready = Mock()
+        linker.forward_stream = None
         self.transfer = [Mock(keys=["page"], device_indices=torch.arange(256))]
 
     def test_later_read_finishes_during_submit(self):
         linker = self.linker
         first = linker.prefetch(self.transfer)
+        linker._session.prefetch.assert_called_once_with("0", ["page"], [0], None)
         waiter = linker._completions.submit.call_args.args[0]
         linker._session.wait_finished.side_effect = ["1", "0"]
 
@@ -40,7 +41,9 @@ class PrefetchTest(unittest.TestCase):
             return True
 
         linker._session.prefetch.side_effect = submit
+        linker.forward_stream = SimpleNamespace(cuda_stream=0)
         second = linker.prefetch(self.transfer)
+        linker._session.prefetch.assert_called_with("1", ["page"], [0], 0)
         self.assertTrue(second.result(timeout=0))
         self.assertFalse(first.done())
         linker._completions.submit.call_args.args[0]()

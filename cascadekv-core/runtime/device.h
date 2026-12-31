@@ -3,6 +3,7 @@
 #include "block.h"
 #include "transfer.h"
 #include "worker.h"
+#include <initializer_list>
 #include <stdexcept>
 
 namespace cascadekv {
@@ -16,9 +17,10 @@ constexpr int kMaxStreams = 2;
 constexpr int kDualStreamDepth = 4;
 constexpr int kMlaBatchDepth = 8;
 namespace device {
-struct Transfer;
-Queue* start_queue(const Transfer&, int device, int batch, int depth,
-                   const uint64_t* streams, const uint64_t* scratch,
-                   int stream_count = kMaxStreams);
+struct HostBuffer {
+  void* base;
+  uint64_t bytes;
+};
+using HostBuffers = std::initializer_list<HostBuffer>;
 }  // namespace device
 }  // namespace cascadekv

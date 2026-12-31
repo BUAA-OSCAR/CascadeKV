@@ -16,7 +16,11 @@ struct Mapping {
   }
 };
 
+struct Rdma;
 struct Layout {
+  std::string nic;
+  int rdma_qd = 1;
+  bool needs_device_fence() const { return !nic.empty(); }
   bool mla = false;
   uint64_t bytes = 0;
   int shards = 0, shard = 0;
@@ -25,15 +29,20 @@ struct Layout {
   void init(const Geometry& g);
   void configure(const Geometry&, const ckv::KVLayout&);
   int restore_stream(Stream*, const Geometry&, const void* probe);
-  int restore_streams() const { return mla && !scratch ? 1 : kMaxStreams; }
+  int restore_streams() const {
+    return !nic.empty() || (mla && !scratch) ? 1 : kMaxStreams;
+  }
   int probe_mla_dma(const void* pinned, Stream stream);
   Queue* open(const Geometry&, const uint64_t* streams,
-              const uint64_t* scratch_ids) const;
+              const uint64_t* scratch_ids, HostBuffers buffers = {}) const;
   int save(const Geometry&, const Op&, const int64_t* map, void* dst,
            Stream stream) const;
 };
 
 struct Transfer {
+#ifdef CKV_RDMA
+  std::shared_ptr<Rdma> rdma;
+#endif
   uint64_t ptrs[64]{};
   void* pool = nullptr;
   const uint64_t* planes = nullptr;  // borrowed from the worker's Geometry
@@ -48,3 +57,20 @@ struct Transfer {
   int submit(TransferBlock*, const TransferRange*, int, Stream, void*) const;
 };
 }  // namespace cascadekv::device
+
+namespace cascadekv {
+extern "C" {
+Queue* cascadekv_mla_queue_create_pipelined(const uint64_t* ptrs,
+                                            int64_t layers, int64_t width,
+                                            int64_t capacity, int device,
+                                            int batch, const uint64_t* streams,
+                                            const uint64_t* scratch,
+                                            int64_t bytes, int depth);
+Queue* cascadekv_cross_queue_create_pipelined(void* pool, int64_t layers,
+                                              int64_t width, int64_t capacity,
+                                              int device, int batch,
+                                              const uint64_t* streams,
+                                              int64_t page_tokens, int batched,
+                                              int depth);
+}
+}  // namespace cascadekv

@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 option(CASCADEKV_HIP "Use AMD ROCm HIP instead of CUDA" OFF)
 option(CASCADEKV_COREX "Build for Iluvatar COREX" OFF)
+option(CASCADEKV_RDMA "Enable local InfiniBand vector H2D for CUDA" OFF)
+if(CASCADEKV_RDMA AND (CASCADEKV_HIP OR CASCADEKV_ASCEND OR CASCADEKV_COREX))
+  message(FATAL_ERROR "CASCADEKV_RDMA requires CUDA")
+endif()
 if(CASCADEKV_COREX AND (CASCADEKV_HIP OR CASCADEKV_ASCEND))
   message(FATAL_ERROR "Select one accelerator backend")
 endif()

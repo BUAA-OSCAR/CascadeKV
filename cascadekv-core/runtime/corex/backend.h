@@ -26,6 +26,7 @@ struct Layout {
   bool gather = false;
   uint64_t scratch_bytes() const { return scratch ? bytes : 0; }
   bool high_priority = true, batch_dma = false;
+  static constexpr bool needs_device_fence() { return false; }
   void init(const Geometry& g);
   void configure(const Geometry&, const ckv::KVLayout&);
   int restore_stream(Stream*, const Geometry&, const void* probe);
@@ -35,7 +36,7 @@ struct Layout {
     return probe_batch_dma(pinned, stream, scratch);
   }
   Queue* open(const Geometry&, const uint64_t* streams,
-              const uint64_t* scratch_ids) const;
+              const uint64_t* scratch_ids, HostBuffers buffers = {}) const;
   int save(const Geometry&, const Op&, const int64_t* map, void* dst,
            Stream stream) const;
 };

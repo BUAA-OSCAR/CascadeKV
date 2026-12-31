@@ -24,13 +24,14 @@ struct Layout {
   bool high_priority = true;
   bool batch = true;
   int scatter_streams = kMaxStreams;
+  static constexpr bool needs_device_fence() { return false; }
   void init(const Geometry& g);
   void configure(const Geometry&, const ckv::KVLayout&);
   int restore_stream(Stream*, const Geometry&, const void* probe);
   int restore_streams() const { return mla ? (scratch ? scatter_streams : 1) : kMaxStreams; }
   int probe_mla_dma(const void* pinned, Stream stream);
   Queue* open(const Geometry&, const uint64_t* streams,
-              const uint64_t* scratch_ids) const;
+              const uint64_t* scratch_ids, HostBuffers buffers = {}) const;
   int save(const Geometry&, const Op&, const int64_t* map, void* dst,
            Stream stream) const;
 };

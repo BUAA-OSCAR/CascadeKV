@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
@@ -33,6 +34,8 @@ extern "C" cudaError_t cudaEventQuery(cudaEvent_t) {
 static std::vector<std::pair<cudaStream_t, cudaEvent_t>> waits;
 extern "C" cudaError_t cudaStreamWaitEvent(cudaStream_t stream,
                                            cudaEvent_t event, unsigned) {
+  static std::mutex lock;
+  std::lock_guard guard(lock);
   waits.emplace_back(stream, event);
   return cudaSuccess;
 }
@@ -356,8 +359,12 @@ void io_depth() {
   CHECK(peak_writes == 2);
   std::fill(gpu.begin(), gpu.end(), 0);
   peak_reads = 0;
-  worker.submit(read(2), {{"single", 2}});
+  // A caller can submit on another GPU's thread. Stream zero is valid.
+  fake_cuda::device = 1;
+  waits.clear();
+  worker.submit(read(2), {{"single", 2}}, 0);
   worker.flush();
+  CHECK(fake_cuda::device == 0 && !waits.empty());
   CHECK(peak_reads == 4);
   reads = 0;
   peak_reads = 0;
@@ -805,6 +812,8 @@ void mla_options() {
   TestPool pool(2, 1, true);
   Geometry g{};
   g.mla = true;
+  g.ranks = 2;
+  g.rank = 1;
   g.layers = 1;
   g.pools = {1};
   g.profile = pool.root + "/device.json";
@@ -816,16 +825,48 @@ void mla_options() {
   };
   auto defaults = options("{}");
   CHECK(defaults.high_priority && !defaults.batch_dma);
+  CHECK(!defaults.needs_device_fence());
   auto custom =
       options(R"({"mla_batch_dma":true,"mla_restore_high_priority":false})");
   CHECK(!custom.high_priority && custom.batch_dma);
+  const char* pair = R"({"h2d_nics":["first","second"]})";
+#ifndef CKV_RDMA
+  try {
+    options(pair);
+    CHECK(false);
+  } catch (const std::invalid_argument&) {
+  }
+#else
+  auto rdma = options(pair);
+  CHECK(rdma.needs_device_fence() && rdma.rdma_qd == 1);
+  CHECK(options(R"({"h2d_nics":["a","b"],"h2d_rdma_qd":8})").rdma_qd == 8);
+  CHECK(rdma.nic == "second" && !rdma.scratch && rdma.restore_streams() == 1);
+#endif
   for (auto bad :
-       {R"({"mla_batch_dma":1})", R"({"mla_restore_high_priority":"false"})"}) {
+       {R"({"mla_batch_dma":1})", R"({"mla_restore_high_priority":"false"})",
+        R"({"h2d_nics":["missing"]})", R"({"h2d_nics":["first",""]})",
+        R"({"h2d_rdma_qd":4})", R"({"h2d_nics":["a","b"],"h2d_rdma_qd":3})",
+        R"({"h2d_nics":["first",12]})"}) {
     try {
       options(bad);
       CHECK(false);
     } catch (const std::invalid_argument&) {
     }
+  }
+
+  g.mla = false;
+  try {
+    options(R"({"h2d_nics":["a","b"],"h2d_rdma_qd":4})");
+    CHECK(false);
+  } catch (const std::invalid_argument&) {
+  }
+  g.layout = DeviceLayout::SeparateKV;
+  g.pools = {1, 2};
+  CHECK(options("{}").nic.empty());
+  try {
+    options(pair);
+    CHECK(false);
+  } catch (const std::invalid_argument&) {
   }
 }
 

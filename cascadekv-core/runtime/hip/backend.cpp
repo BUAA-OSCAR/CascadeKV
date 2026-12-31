@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "backend.h"
+#include "../executor.h"
 #include "mla.h"
 #include "ckv/config.h"
 #include <cstdio>
@@ -125,7 +126,7 @@ int Layout::restore_stream(Stream* stream, const Geometry& g,
 }
 
 Queue* Layout::open(const Geometry& g, const uint64_t* streams,
-                    const uint64_t* scratch_ids) const {
+                    const uint64_t* scratch_ids, HostBuffers) const {
   Transfer op{};
   op.layers = g.layers;
   op.width = g.width;

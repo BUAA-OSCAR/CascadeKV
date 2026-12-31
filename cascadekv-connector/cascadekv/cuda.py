@@ -48,8 +48,12 @@ class DeviceAdapter:
         self._register(pools, len(pools), blocks, page, dim * pools[0].element_size())
 
     def _open_export(self, device, layers):
+        self._cache_device = device
         if self._layers and len(self._layers) == layers:
             self._export = torch.cuda.Stream(device=device)
+
+    def _restore_stream(self):
+        return torch.cuda.current_stream(self._cache_device).cuda_stream
 
     def _prepare_save(self, writes):
         self._remaining = set(self._layers) if writes and self._export else None

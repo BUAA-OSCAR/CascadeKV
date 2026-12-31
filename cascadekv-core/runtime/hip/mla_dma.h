@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "mla.h"
+#include "../mla_layout.h"
 
 #include <algorithm>
 #include <vector>
@@ -33,29 +34,14 @@ int RestoreMlaDma(const uint64_t* pools, MlaBlock* blocks, int64_t count,
     plan.dst.clear();
     plan.src.clear();
     plan.sizes.clear();
-    const uint64_t stride = b.tokens * width;
-    const auto [begin, bytes] = ranges[i];
-    const uint64_t end = begin + bytes;
-    for (uint64_t layer = begin / stride; layer <= (end - 1) / stride; ++layer) {
-      const uint64_t base = layer * stride;
-      // Clip to this layer, the requested byte range and the uncached suffix.
-      uint64_t pos = std::max(begin, base + b.skip * width);
-      const uint64_t limit = std::min(end, base + stride);
-      while (pos < limit) {
-        const int64_t first = (pos - base) / width;
-        int64_t next = first + 1;
-        while (base + next * width < limit &&
-               b.slots[next] == b.slots[next - 1] + 1)
-          ++next;
-        const uint64_t stop = std::min(limit, base + next * width);
-        const uint64_t intra = (pos - base) % width;
-        auto* dst = reinterpret_cast<char*>(pools[layer]);
-        plan.dst.push_back(dst + b.slots[first] * width + intra);
-        plan.src.push_back(dma::source(static_cast<const char*>(b.host) + pos));
-        plan.sizes.push_back(stop - pos);
-        pos = stop;
-      }
-    }
+    cascadekv::device::plan_mla(
+        b, ranges[i], width,
+        [&](uint64_t layer, uint64_t dst, uint64_t src, size_t n) {
+          plan.dst.push_back(reinterpret_cast<char*>(pools[layer]) + dst);
+          plan.src.push_back(
+              dma::source(static_cast<const char*>(b.host) + src));
+          plan.sizes.push_back(n);
+        });
     if (plan.sizes.empty()) continue;
     rc = dma::issue(plan.dst.data(), plan.src.data(), plan.sizes.data(),
                     plan.sizes.size(), stream);

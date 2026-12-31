@@ -328,6 +328,39 @@ class ConnectorTest(unittest.TestCase):
 
 
 class WriteScheduleTest(unittest.TestCase):
+    @unittest.skipUnless(native.BACKEND == "cuda", "CUDA stream ordering")
+    def test_device_fence_precedes_restore(self):
+        from unittest.mock import MagicMock, call
+
+        from cascadekv.connector import CascadeKVConnector
+
+        c = object.__new__(CascadeKVConnector)
+        timeline = MagicMock()
+        c._worker = timeline.worker
+        c._cache_device = 2
+        c._export = None
+        plan = NS(reads=b"read", writes=b"", groups=[])
+        c._get_connector_metadata = lambda: plan
+        with patch(
+            "torch.cuda.current_stream", return_value=NS(cuda_stream=42)
+        ) as current:
+            c._needs_device_fence = False
+            c.start_load_kv(None)
+            current.assert_not_called()
+            c._needs_device_fence = True
+            c.start_load_kv(None)
+            plan.groups = [("request", 1)]
+            c.start_load_kv(None)
+            self.assertEqual(current.call_args_list, [call(2), call(2)])
+        self.assertEqual(
+            timeline.mock_calls,
+            [
+                call.worker.restore(b"read", None),
+                call.worker.restore(b"read", 42),
+                call.worker.submit(b"read", plan.groups, 42),
+            ],
+        )
+
     @unittest.skipUnless(native.DEVICE == "cuda", "CUDA early export")
     def test_complete_and_incomplete_callbacks(self):
         from unittest.mock import MagicMock, patch

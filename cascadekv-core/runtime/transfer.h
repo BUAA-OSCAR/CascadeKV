@@ -31,6 +31,11 @@ struct Row {
 // Valid on the NVMe owner until the next call to lane_drive().
 const std::vector<ckv::Ticket>& completed_reads(const Lane* lane);
 
+// Each participating stream waits once on the borrowed event at first dispatch.
+Request* enqueue_restore(int parts, Lane* lane, Queue* queue,
+                         const Input* items, int n, const int64_t* map,
+                         int64_t len, void* ready);
+
 // The caller owns the client, host regions and GPU pools through finish().
 // A single thread drives each client.
 // When requested, finish() returns one row for each transferred piece.
@@ -50,18 +55,6 @@ void cascadekv_lane_kick(Lane* l);
 int cascadekv_lane_busy(Lane* l);
 int cascadekv_lane_drive(Lane* l, ckv_result* other, int idle,
                          WritePressure pressure = WritePressure::Normal);
-Queue* cascadekv_mla_queue_create_pipelined(const uint64_t* ptrs,
-                                            int64_t layers, int64_t width,
-                                            int64_t capacity, int device,
-                                            int batch, const uint64_t* streams,
-                                            const uint64_t* scratch,
-                                            int64_t bytes, int depth);
-Queue* cascadekv_cross_queue_create_pipelined(void* pool, int64_t layers,
-                                              int64_t width, int64_t capacity,
-                                              int device, int batch,
-                                              const uint64_t* streams,
-                                              int64_t page_tokens, int batched,
-                                              int depth);
 void cascadekv_queue_destroy(Queue* q);
 }
 }  // namespace cascadekv

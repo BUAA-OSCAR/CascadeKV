@@ -20,7 +20,7 @@ int Transfer::submit(TransferBlock* b, const TransferRange* ranges, int count,
     auto copy =
         batched ? cascadekv_cross_layer_dma_batch : cascadekv_cross_layer_dma;
     for (int i = 0; i < count; ++i) {
-      if (page_tp && b[i].writer_tp && int(b[i].writer_tp) != page_tp) {
+      if (page_tp && reshard(b[i], page_tp)) {
         int rc = restore_pages(pool, b[i], ranges[i], page_tokens, page_tp,
                                rank, capacity, layers, width, device, stream);
         if (rc) return rc;

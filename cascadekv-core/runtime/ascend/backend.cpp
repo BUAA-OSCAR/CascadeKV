@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "backend.h"
+#include "../executor.h"
 #include <algorithm>
 #include <stdexcept>
 
@@ -26,8 +27,8 @@ int Layout::restore_stream(Stream* stream, const Geometry&, const void*) {
   return create_stream(stream);
 }
 
-Queue* Layout::open(const Geometry& g, const uint64_t* streams,
-                    const uint64_t*) const {
+Queue* Layout::open(const Geometry& g, const uint64_t* streams, const uint64_t*,
+                    HostBuffers) const {
   return start_queue({&planes}, g.device, kBatch, kDualStreamDepth, streams,
                      nullptr);
 }

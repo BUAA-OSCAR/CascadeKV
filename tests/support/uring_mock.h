@@ -6,8 +6,12 @@
 extern "C" cudaError_t cudaEventQuery(cudaEvent_t) {
   return cudaSuccess;
 }
-extern "C" cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t,
-                                           unsigned) {
+namespace fake_cuda {
+inline void (*on_wait)(cudaStream_t, cudaEvent_t) = nullptr;
+}
+extern "C" cudaError_t cudaStreamWaitEvent(cudaStream_t stream,
+                                           cudaEvent_t event, unsigned) {
+  if (fake_cuda::on_wait) fake_cuda::on_wait(stream, event);
   return cudaSuccess;
 }
 extern "C" cudaError_t cudaMalloc(void** out, size_t bytes) {

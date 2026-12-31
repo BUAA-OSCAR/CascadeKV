@@ -42,7 +42,11 @@ def run(build, layout):
                 snapshot_core=cores[tp],
                 read_priority=True,
             )
-            if batch_dma:
+            if nic := os.getenv("CKV_TEST_H2D_NIC"):
+                config["h2d_nics"] = [nic] * tp
+                if mla:
+                    config["h2d_rdma_qd"] = 4
+            elif batch_dma:
                 config["mla_batch_dma"] = True
             if mla and tp == 2 and phase not in ("async", "multi"):
                 config["mla_read_pool_mib"] = 8  # force reuse of one slot
