@@ -9,6 +9,8 @@ supports full attention with separate K/V tensors or a fused MLA pool.
 Keep the default radix cache. Hybrid attention, speculative draft pools,
 pipeline parallelism and context parallelism are outside this integration.
 
+[Build](#build-and-verify) · [Serve](#start-a-server) · [Verify reuse](#verify-a-cache-hit) · [Shutdown](#shut-down-with-spdk)
+
 ## Build and verify
 
 Use the [io_uring prerequisites](io_uring.md#1-build-and-install) and a
@@ -38,15 +40,23 @@ I/O after the last reader has released the shared window.
 
 ## Start a server
 
-Generate a dedicated `io.json` and start `ckv-meta` using the
-[io_uring configuration steps](io_uring.md#2-configure-the-cache) or the
-[SPDK guide](spdk.md). Build the extension and service for the same storage
-backend. Use a separate pool for each framework because their prefix keys
-and device page layouts differ.
+**Terminal 1.** Generate a dedicated [io_uring profile](io_uring.md#2-configure-the-cache)
+or [SPDK profile](spdk.md#2-configure-the-cache).
+For the io_uring build above, start the service with the following command.
 
-In a second terminal, repeat the shell exports above. Set `MODEL` and
-`conf` to the same absolute paths used for the service. The TP size must
-match `ranks` in `io.json`. Change `cache_namespace` when changing weights.
+```bash
+"$b/install/bin/ckv-meta" "$conf/io.json" "$conf/metadata.sock"
+```
+
+Use the same storage backend for the service and the extension. For SPDK,
+[prepare the named pool](spdk.md#3-start-the-services-for-the-first-time)
+before starting the service. Keep SGLang and vLLM in separate pools.
+SGLang reads the linker settings below directly.
+
+**Terminal 2.** After `CascadeKV metadata ready`, repeat the environment
+exports for your build. Set `MODEL` and `conf` to the absolute paths for
+the model and profile directory. Match `--tp-size` to `ranks` in `io.json`.
+Use a different `cache_namespace` when changing weights.
 
 ```bash
 linker=$(cat <<JSON
@@ -64,16 +74,32 @@ linker=$(cat <<JSON
 JSON
 )
 CUDA_VISIBLE_DEVICES=0 python -m sglang.launch_server --model-path "$MODEL" \
-  --tp-size 1 --dtype bfloat16 --page-size 256 --attention-backend triton \
+  --host 127.0.0.1 --port 30000 --tp-size 1 --dtype bfloat16 --page-size 256 --attention-backend triton \
   --enable-unified-cache-external-linker \
   --unified-cache-external-linker-backend dynamic \
   --unified-cache-external-linker-config "$linker"
 ```
 
-SGLang owns prefix matching and device page allocation. Each rank pins
-storage only after allocation and completes the prefetch after its GPU
-copies finish. Rank 0 reserves write slots for the group. CascadeKV handles
-snapshots, staging, eviction, chunked reads and persistence.
+## Verify a cache hit
+
+**Terminal 3.** With a fresh pool, send a prompt containing two full
+256-token pages and one extra token.
+
+```bash
+python3 - <<'PYREQ' | curl -fsS http://127.0.0.1:30000/generate \
+  -H 'Content-Type: application/json' --data-binary @-
+import json
+print(json.dumps({"input_ids": [42] * 512 + [43],
+                  "sampling_params": {"temperature": 0, "max_new_tokens": 1}}))
+PYREQ
+```
+
+Wait for a completed snapshot. [Stop the server](#shut-down-with-spdk)
+before stopping `ckv-meta`. Restart both with the same configuration and
+send this prompt as the first request. Check `meta_info.cached_tokens`
+in the reply and confirm a restore in the worker logs. A repeated request
+to a running server can hit the GPU radix cache. The cached token count
+alone does not measure SSD traffic.
 
 ## Shut down with SPDK
 

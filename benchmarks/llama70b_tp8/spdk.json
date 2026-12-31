@@ -1,0 +1,30 @@
+{
+  "backend": "spdk",
+  "model_config": "/models/Llama-3.3-70B-Instruct/config.json",
+  "ranks": 8,
+  "cores": [
+    40,
+    41,
+    42,
+    43,
+    44,
+    45,
+    46,
+    47
+  ],
+  "snapshot_core": 48,
+  "capacity_gib": 1024,
+  "read_qd": 4,
+  "read_priority": false,
+  "snapshot_interval_ms": 5000,
+  "devices": [
+    "REPLACE_NVME_BDF_0",
+    "REPLACE_NVME_BDF_1",
+    "REPLACE_NVME_BDF_2",
+    "REPLACE_NVME_BDF_3"
+  ],
+  "offset_mib": 1024,
+  "shm_id": 8517,
+  "allow_raw_nvme": false,
+  "pool_name": "llama33-70b-32k-90"
+}

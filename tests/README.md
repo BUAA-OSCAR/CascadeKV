@@ -1,5 +1,15 @@
 # Testing CascadeKV
 
+| What to check | Start here | Resources |
+| --- | --- | --- |
+| Metadata, transfer logic and pool copies | [Native tests](#native-tests) | Host build and simulated storage |
+| Connector, examples, documentation and reports | [Python checks](#python-tests) | Python environment for the selected suite |
+| Actual device copies | [Hardware checks](#hardware-checks) | An idle accelerator and a matching build |
+| SPDK writes and recovery on physical drives | [Manual NVMe check](#manual-nvme-check) | Dedicated scratch pool and idle GPUs |
+
+For a running service, verify a [cache hit after restart](../docs/cache_reuse.md#verify-reuse-at-the-destination).
+For latency and bandwidth measurements, use the [benchmark runners](../benchmarks/README.md).
+
 Run commands from the repository root on Linux. [CMakeLists.txt](CMakeLists.txt)
 registers native tests by label. Binaries stay in the build root so the pool
 drivers can find their helpers. Python suites use unittest discovery.

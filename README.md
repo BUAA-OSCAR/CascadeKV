@@ -8,69 +8,72 @@
 
 <p align="center">
   <a href="#key-features">Key Features</a> ·
+  <a href="#benchmarking-results">Benchmarking Results</a> ·
   <a href="#quickstart">Quickstart</a> ·
-  <a href="docs/configuration.md">Configuration</a> ·
-  <a href="#benchmarking">Benchmarking</a> ·
+  <a href="#learn-more-about-cascadekv">Learn More</a> ·
   <a href="#citation">Citation</a> ·
   <a href="#contact">Contact</a>
 </p>
 
-**CascadeKV** saves the attention keys and values (the KV cache) for prompt
-prefixes on SSDs. When a new request starts with a familiar system prompt
-or conversation history, vLLM can reuse those results after GPU eviction
-or a service restart.
+**CascadeKV** stores the attention keys and values (KV cache) of prompt
+prefixes on SSDs. When a prompt repeats, vLLM or SGLang can reuse the
+saved prefix after GPU eviction or a service restart. Compatible deployments
+can also reuse the same model's cache after a change in storage or GPU count.
 
 ## Key Features
 
-- **High SSD Bandwidth Utilization.** During ShareGPT inference, CascadeKV
-  reached **91%** of the drives' sequential read bandwidth.
-- **High I/O Overlap.** SSD reads overlapped with **92.9%** of CPU-to-GPU
-  copy time on ShareGPT and **98.6%** on the offline vLLM benchmark.
-- **Fast Crash Recovery.** In a test with nearly **1 TiB** of cached data,
-  the first lookup succeeded **352 ms** after launching the metadata service.
-- **Flexible Deployment.** Supports SPDK, io_uring, NVIDIA GPUs, [AMD MI210 with io_uring or SPDK](docs/hip.md) and Ascend NPUs.
+- **High SSD bandwidth utilization.** When restoring a long prefix, CascadeKV
+  keeps multiple reads in flight. As each read finishes, it can issue the
+  next without waiting for the whole batch.
+- **Overlapped SSD reads and GPU transfers.** As soon as a chunk reaches
+  host memory, CascadeKV can copy it to the GPU while the SSD reads the
+  rest of the KV block.
+- **Portable KV cache.** Reuse cached prefixes for the same model across
+  compatible GPUs and tensor-parallel configurations. Move file pools
+  between filesystems or copy them offline between io_uring and SPDK.
+- **Read priority during inference.** CascadeKV can prioritize requests
+  for cached prefixes over background writes to reduce restore delays.
+- **Fast crash recovery.** After a restart, CascadeKV restores the index
+  from the latest completed snapshot and loads KV data on demand.
+- **Flexible deployment.** CascadeKV supports io_uring, SPDK, NVIDIA GPUs,
+  Ascend NPUs and AMD GPUs.
+
+## Benchmarking Results
+
+We ran Llama-3.3-70B on eight A100 GPUs and four Samsung PM1743 SSDs.
+Each system answered the same 90 cached prompts, with 32,768 input tokens
+and 16 output tokens per request.
+
+| System | SSD read (GiB/s) | E2E restore (GiB/s) | Mean prefill (ms) | Mean TPOT (ms/token) | Query time (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CascadeKV SPDK | 26.63 | 26.63 | 57.87 | 50.92 | 34.58 |
+| CascadeKV io_uring | 26.63 | 26.63 | 63.19 | 56.52 | 34.67 |
+| LMCache Disk | 24.18 | 23.65 | 16,369.29 | 122.87 | 42.27 |
+| Mooncake SSD | 18.92 | 15.03 | 31,845.38 | 157.04 | 76.96 |
+| SGLang HiCache FastFile | 16.97 | 15.88 | 2,207.59 | 1,049.38 | 64.51 |
+
+See [benchmark details and full results](benchmarks/llama70b_tp8/README.md).
 
 ## Quickstart
 
-Run **Qwen2.5-14B** with vLLM 0.18.0. For one Ascend NPU, follow the
-[vLLM-Ascend guide](docs/ascend.md). For one AMD MI210, follow the
-[HIP guide](docs/hip.md) for io_uring or SPDK. For one NVIDIA GPU, choose a storage
-backend below to verify cache reuse after a restart.
+Choose the guide for your inference engine, hardware and storage.
 
-| Your storage | Start here |
-| --- | --- |
-| A writable directory on a mounted SSD | [io_uring quickstart](docs/io_uring.md#quickstart) |
-| A dedicated NVMe SSD whose contents you can erase | [SPDK quickstart](docs/spdk.md#quickstart) |
+| Engine | Hardware | Storage | Guide |
+| --- | --- | --- | --- |
+| vLLM | NVIDIA GPU | Mounted SSD | [io_uring quickstart](docs/io_uring.md#quickstart) |
+| vLLM | NVIDIA GPU | Dedicated NVMe SSD | [SPDK quickstart](docs/spdk.md#quickstart) |
+| vLLM | AMD MI210 | io_uring or SPDK | [HIP setup](docs/hip.md) |
+| vLLM-Ascend | Ascend NPU | SPDK | [Ascend setup](docs/ascend.md) |
+| SGLang | NVIDIA GPU | io_uring or SPDK | [SGLang linker](docs/sglang.md) |
 
-For SGLang on CUDA, see the [external linker guide](docs/sglang.md).
+## Learn More About CascadeKV
 
-For SPDK, [check device ownership](docs/pool.md#device-ownership-and-member-records)
-before binding SSDs. Use `--init-device` only on first use of dedicated devices.
-To add a model to a formatted store, [create a named pool](docs/pool.md#create-a-pool-for-each-model).
-To move cached prefixes between io_uring and SPDK, see
-[Copy and verify](docs/pool.md#copy-and-verify).
-
-## Benchmarking
-
-Run the [offline vLLM benchmark](benchmarks/README.md#run-the-offline-benchmark)
-or [ShareGPT replay](benchmarks/README.md#run-sharegpt) with
-[Qwen2.5-14B](examples/qwen2.5-14b/README.md) or
-[DeepSeek-V2-Lite](examples/deepseek-v2-lite/README.md).
-Compare CascadeKV, LMCache Disk and Mooncake SSD using the same requests.
-For CascadeKV on AMD, use [`--rocm`](benchmarks/README.md#run-on-amd-gpus)
-for either workload or the [Long Doc QA runner](benchmarks/long_doc_qa/README.md#mi210).
-
-To populate a pool once and run queries against it later, see
-[Long Doc QA](benchmarks/long_doc_qa/README.md#fill-once-and-reuse-the-pool).
-
-See [benchmark results](benchmarks/results.md) for measured bandwidth and
-the hardware and workload settings behind the numbers.
-
-## Development
-
-The [test guide](tests/README.md) covers host regression tests, the two
-storage backends and manual hardware checks. The [pool tools](tools/pool/)
-ship with each backend. See [pool management](docs/pool.md) for usage.
+- [FAST '27 paper](https://www.usenix.org/conference/fast27/presentation/yang-xinchen) — Explore CascadeKV’s core design and techniques.
+- [Configuration](docs/configuration.md) — Set cache capacity, allocate host memory and choose CPU cores.
+- [Cache reuse](docs/cache_reuse.md) — Restart a service, [change TP](docs/configuration.md#reuse-a-pool-across-tp-sizes) or move a cache to another host.
+- [Pool management](docs/pool.md) — Create, copy, verify and repair pools offline.
+- [Benchmarks](benchmarks/README.md) — Run offline vLLM, ShareGPT or Long Doc QA and compare results.
+- [Testing](tests/README.md) — Run regression tests and verify your setup on real hardware.
 
 ## Citation
 
@@ -88,7 +91,7 @@ If you use CascadeKV in your research, please cite our FAST '27 paper.
 ## Contact
 
 - Xinchen Yang — [yxcc@buaa.edu.cn](mailto:yxcc@buaa.edu.cn)
-- Xiaojian Liao — [liaoxj@buaa.edu.cn](mailto:liaoxj@buaa.edu.cn) — [liaoxiaojian.github.io](https://liaoxiaojian.github.io/)
+- Xiaojian Liao — [liaoxj@buaa.edu.cn](mailto:liaoxj@buaa.edu.cn)
 
 ## License
 

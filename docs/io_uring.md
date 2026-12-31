@@ -1,10 +1,8 @@
 # CascadeKV with io_uring
 
-For AMD MI210, use the [HIP installation and device selection guide](hip.md)
-with this backend. The quickstart below uses CUDA.
-
-Store the KV cache in a dedicated directory on a mounted filesystem.
-The quickstart uses a local SSD.
+Choose io_uring to keep your SSD mounted and store KV data in a dedicated
+directory. The quickstart uses NVIDIA CUDA. On AMD MI210, start with
+[HIP setup](hip.md) and return here for configuration.
 
 [Quickstart](#quickstart) · [Configuration](#configuration) · [Offline calibration](configuration.md#offline-calibration) · [Benchmarks](#benchmarks) · [Verify](#verify) · [Recovery](#recovery-and-kv-layouts) · [Migration](#move-a-kv-cache-pool)
 
@@ -94,9 +92,9 @@ and `staging_gib` to `1` before starting the service.
 
 ### 3. Start the services for the first time
 
-**Terminal 1.** Start the metadata service. It creates the cache files
-and uses the default chunk size unless `calibration.json` is beside
-`io.json`. Leave this terminal open.
+**Terminal 1.** Start the metadata service. On first use it creates the
+pool in `storage_path`. Later starts reopen the same files. Leave the
+service running while vLLM uses the pool.
 
 ```bash
 "$CKV_PREFIX/bin/ckv-meta" "$conf/io.json" "$conf/metadata.sock"
@@ -165,7 +163,7 @@ curl -fsS http://127.0.0.1:8000/metrics | grep '^vllm:external_prefix_cache_hits
 Use the [shared settings](configuration.md#storage-settings) to size
 the cache, [choose a model](configuration.md#choose-a-model),
 place workers and [configure I/O scheduling](configuration.md#schedule-io).
-To tune the default 1 MiB transfer size, [calibrate offline](configuration.md#offline-calibration).
+Both backends use [the same transfer sizing rules](configuration.md#offline-calibration).
 
 ### Storage layout
 
@@ -177,19 +175,18 @@ Run only one `ckv-meta` per pool, on the same host as its workers.
 | --- | --- |
 | `storage_path` | Absolute path to a dedicated pool directory. Choose a new path for a new pool. |
 
-The benchmark launcher chooses a temporary storage path. At the
-[1 TiB example budget](configuration.md#size-the-cache), Qwen2.5-14B
-fits 21,845 blocks and DeepSeek-V2-Lite fits 138,084. Both counts stay
-the same at TP=1, 2, 4 and 8.
+A persistent service keeps its files after shutdown. Set the pool size
+with [`capacity_gib`](configuration.md#size-the-cache) and leave space for
+metadata. A change in capacity requires a new pool.
 
 The service tries to reserve space for each file (about 1 GiB) up front.
 If the filesystem lacks preallocation, CascadeKV sets the file length
 and allocates space as it writes. Check free space and quotas before
 filling the pool. A full filesystem or exceeded quota during preallocation
-still stops pool creation. Leave room for
-metadata and the filesystem. The benchmark checks for another 4 GiB of
-free space. To change the block count of a persistent pool, create a new
-pool and keep the original one intact.
+still stops pool creation.
+
+<details>
+<summary>File descriptors and large pools</summary>
 
 At 1 TiB the two examples use 1,041 and 1,023 data files respectively.
 Creation allocates and closes one file at a time. Reopening a pool checks
@@ -205,20 +202,20 @@ the file type, filesystem, link count, inode and size. Snapshot sync and
 offline transfers open one data file at a time. No file registration or
 descriptor cache is required.
 
+</details>
+
 ### Staging memory
 
-The two-GPU DeepSeek profile uses about 36 GiB of its 40 GiB budget
-for shared reads, completion flags and writes. Check `df -h /dev/shm`
-in the environment that runs vLLM. Rank 0 uses the remaining 4 GiB for
-private buffers. See [shared reads](#shared-reads)
-for how the workers share data.
+Check `df -h /dev/shm` in the worker environment. The shared portion of
+the [host memory budget](configuration.md#set-the-host-memory-budget)
+must fit there, including completion flags. Container limits apply.
 
 ## Benchmarks
 
 Run [vLLM or ShareGPT](../benchmarks/README.md#io_uring) for Qwen2.5-14B or
 DeepSeek-V2-Lite. The same runner supports LMCache Disk and Mooncake SSD.
-The io_uring runner removes its temporary pool on exit. Use the
-[quickstart](#quickstart) for a persistent service.
+The comparison runner removes its temporary pool on exit. For separate
+Fill and Query runs that keep the pool, use [Long Doc QA](../benchmarks/long_doc_qa/README.md).
 
 ## Verify
 
@@ -262,9 +259,8 @@ python3 tests/hardware/cuda/uring_vllm.py /path/to/Qwen2.5-14B "$b/ckv-meta" "$T
 
 ### What survives a restart?
 
-Keep the pool directory intact. The `layout` file must end in
-`/uuid:<UUID>` with a version 4 UUID. The service and offline tools use
-this UUID to identify the pool independently of its absolute path.
+Keep the directory intact. The pool UUID lets CascadeKV recognize a pool
+after its path changes. Copying the snapshots alone cannot restore the KV data.
 
 On restart, `ckv-meta` checks `metadata/snapshot_A.dat` and
 `metadata/snapshot_B.dat` and loads the newest valid
@@ -274,26 +270,11 @@ Keep the [model and connector settings](configuration.md#connect-vllm-to-cascade
 stable, including the prefill token limit for MLA. See the
 [restart check](#5-restart-and-check-the-cache-hit) to verify recovery.
 
-Page-layout snapshots record the physical shard count in the high byte
-of each extent reference. Invalid references in a checksum-valid snapshot
-stop recovery. Offline inspection and verification leave snapshots untouched.
-
 ### Move a KV cache pool
 
-To copy cached prefixes between io_uring and SPDK, follow the
-[offline pool migration guide](pool.md).
-
-You can move a [UUID-based pool](#what-survives-a-restart) to another
-directory, filesystem or host and reuse cached prefixes. The copy keeps
-the same UUID. Point the service and all its workers at the same copy.
-
-1. Wait for a completed snapshot, then stop vLLM and `ckv-meta`.
-2. Copy the entire pool to an empty directory or remount it at the
-   destination. If the path changed, update `storage_path` in `io.json`.
-3. Optionally [recalibrate on the destination](configuration.md#offline-calibration).
-   Restart both services with the same I/O profile and
-   [verify a cache hit](#5-restart-and-check-the-cache-hit) with a
-   previously cached prompt before removing the source copy.
+Follow [Move a file pool](cache_reuse.md#move-a-file-pool) to change
+the directory, filesystem or host. To switch to SPDK, [copy and verify
+the pool offline](pool.md#import-files-into-spdk).
 
 ### Supported KV layouts
 
@@ -301,9 +282,8 @@ CascadeKV selects the layout automatically. If the layout is incompatible,
 the service refuses to open the pool and leaves its files intact.
 
 For a new model profile, follow [Choose a model](configuration.md#choose-a-model).
-To
-[reuse a pool at a different TP](configuration.md#reuse-a-pool-across-tp-sizes),
-keep the same pool directory. Each shared Qwen split needs about 48 MiB
+To [change TP](configuration.md#reuse-a-pool-across-tp-sizes), keep
+the same directory. Each shared Qwen2.5-14B split needs about 48 MiB
 in `/dev/shm`.
 
 ### Shared read timeouts
@@ -319,27 +299,6 @@ restarting the metadata service and vLLM with the same pool.
 
 ### Shared reads
 
-With matching shard counts and one rank per shard, each rank reads its own
-shard. Replicas can share a read. Splitting a wider stored shard across
-multiple ranks requires a shared read.
-
-A shared host window holds one block, with a region for each physical shard.
-Only the first rank of each [replica group](configuration.md#choose-a-model)
-writes its shard. Writers can use shared staging or private write buffers.
-With DeepSeek-V2-Lite at TP=2, 4 or 8, all GPUs hold the same MLA data.
-Only rank 0 copies it back to the host and writes it to disk.
-
-The first rank to claim each chunk reads it into shared host memory.
-Different ranks can read different chunks of the same block.
-Each rank can copy a chunk to its GPU as soon as that chunk is ready.
-Waiting for a peer uses no SSD queue credit. The slot is reusable after
-all GPU copies finish. See [shared read timeouts](#shared-read-timeouts).
-
-See [MLA transfer settings](configuration.md#control-mla-transfers) to
-use the default scatter kernel or opt in to batch DMA.
-
-For multi-GPU MLA, leave `mla_read_pool_mib` unset for automatic sizing. To choose a
-shared read payload size, specify it in MiB. Rank 0 gets the space left
-after shared writes, reads and flags. Allow at least one private block.
-If no new read slot fits, vLLM can reuse the available prefix and
-recompute the rest.
+See [how workers share reads](configuration.md#how-workers-share-reads)
+and [MLA transfer settings](configuration.md#control-mla-transfers).
+A worker can start copying each ready chunk while other reads continue.

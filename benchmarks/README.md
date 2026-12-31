@@ -1,24 +1,20 @@
-# Benchmark KVCache systems
+# Benchmark KV cache systems
 
-For the online S3 comparison of CascadeKV, LMCache LocalDisk and SGLang
-HiCache FastFile, see [Long Doc QA](long_doc_qa/README.md). Its dedicated
-runner launches a local HTTP server and measures SSD reads during queries.
+Choose the workload first. Use the same requests, model and hardware when
+comparing systems. For measured numbers, see [benchmark results](results.md).
 
-Use [run-vllm.sh](run-vllm.sh) or [benchmark.py](benchmark.py) to select
-a workload with `--workload`. Use [report.py](report.py) to compare systems
-on the same workload.
+| Goal | Workload | Entry point |
+| --- | --- | --- |
+| Time one offline batch | 30 distinct prompts, each repeated three times | [vLLM Benchmark](#run-the-offline-benchmark) |
+| Measure multi-turn traffic | 4,096 ShareGPT sessions, then a replay of the first 64 | [ShareGPT](#run-sharegpt) |
+| Query a saved document collection | Fill once, then query the persistent pool over HTTP | [Long Doc QA](long_doc_qa/README.md) |
+| Reproduce the homepage comparison | 90 distinct cached prompts, each with 32,768 input tokens and 16 output tokens | [Llama-3.3-70B TP=8](llama70b_tp8/README.md) |
 
-- [vLLM Benchmark](vllm_benchmark/runner.py) generates synthetic prompts
-  and calls the vLLM Python API in a separate process. [replay.py](replay.py)
-  remains the entry point for that offline worker.
-- [ShareGPT](sharegpt/runner.py) starts a local HTTP server and reads its
-  per-request timings. The [dataset loader](sharegpt/dataset.py) selects
-  conversations and the [client](sharegpt/client.py) streams replies and
-  preserves the histories used for replay.
-
-Both use the same [configuration](common/config.py), [latency metrics](common/metrics.py)
-and [bandwidth accounting](common/bandwidth.py). Use the
-[SPDK device template](../examples/spdk.json) for raw NVMe runs.
+The first two workloads share [run-vllm.sh](run-vllm.sh),
+[benchmark.py](benchmark.py) and [report.py](report.py). Choose
+CascadeKV, LMCache Disk or Mooncake SSD with `--system`. For CascadeKV,
+select io_uring or SPDK. The other workloads have their own launchers
+and support SGLang HiCache FastFile as a comparison system.
 
 ## vLLM Benchmark and ShareGPT
 
@@ -26,10 +22,13 @@ Choose a workload and a system. Use the same model template and GPU
 placement for each run. CascadeKV can use either a mounted SSD or raw
 NVMe. Both baselines use a mounted SSD.
 
-| `--workload` | Requests | What to compare |
-| --- | --- | --- |
-| `vllm_benchmark` (default) | 30 synthetic prompts, each repeated three times in a fixed shuffle. All 90 arrive together. | Prefill, TTFT, TPOT and restore bandwidth over the run |
-| `sharegpt` | 4,096 multi-turn sessions followed by a replay of the first 64 | The same metrics for fill, replay and the full run |
+The [offline worker](vllm_benchmark/runner.py) uses the vLLM Python API.
+The [ShareGPT client](sharegpt/client.py) streams replies from a local
+HTTP server and preserves conversation history for replay.
+The offline batch contains 30 synthetic prompts repeated three times in a
+fixed shuffle. All 90 arrive together. ShareGPT reports Fill, Replay and
+the full run separately. Both use the same [configuration](common/config.py),
+[latency metrics](common/metrics.py) and [bandwidth accounting](common/bandwidth.py).
 
 | `--system` | Storage | Host memory |
 | --- | --- | --- |
@@ -260,6 +259,12 @@ Start with `total_time_s` in `summary.json` or the CSV. This is elapsed
 time for the entire workload, including queueing and overlapping requests.
 Model loading and service startup are excluded. `timing.json`
 stores the raw monotonic clock readings in nanoseconds.
+
+For a restore comparison, read SSD and E2E rates alongside the number of
+bytes read. These rates cover active transfers. Equal rates can accompany
+different completion times if queueing, idle gaps or decoding time differ.
+For the separate TP=8 run, follow its [timing definitions](llama70b_tp8/README.md#reference-run)
+before comparing prefill across engines.
 
 - **vLLM** times one `generate` call for all 90 requests, from batch
   submission until the full set of outputs returns.

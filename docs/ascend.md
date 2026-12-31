@@ -65,19 +65,37 @@ in the Ascend environment.
 ckv-meta "$conf/io.json" "$conf/metadata.sock"
 ```
 
-## 3. Verify KVCache reuse
+## 3. Start vLLM-Ascend
 
-The [Ascend test drivers](../tests/hardware/ascend/) require an Ascend
-environment. See the [test guide](../tests/README.md) for the host suites.
-
-**Terminal 2.** Wait for `CascadeKV metadata ready`. Use the same environment
-and SPDK exports, then run the check with a new output directory.
+**Terminal 2.** Wait for `CascadeKV metadata ready`. Use the same CANN
+and SPDK environment as terminal 1. Point `conf` at the directory from
+step 2. This example serves Qwen2.5-14B on one NPU with 128-token pages.
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0 PYTHONHASHSEED=0
 export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_ENABLE_V1_MULTIPROCESSING=0
 MODEL=/path/to/Qwen2.5-14B
 conf=/absolute/path/to/ckv-XXXXXX
+vllm serve "$MODEL" --served-model-name qwen \
+  --host 127.0.0.1 --port 8000 --tensor-parallel-size 1 \
+  --dtype bfloat16 --enforce-eager --no-async-scheduling \
+  --block-size 128 --max-model-len 2048 --max-num-seqs 2 \
+  --kv-transfer-config "$(cat "$conf/connector.json")"
+```
+
+From another terminal, send the [sample request](spdk.md#4-send-a-request).
+Wait for a completed snapshot, stop vLLM and then stop `ckv-meta`.
+Reopen the same pool and repeat the request using the [restart check](spdk.md#5-restart-and-check-the-cache-hit)
+with the Ascend commands above.
+
+## 4. Verify staging and SSD reads
+
+For a separate hardware check, start `ckv-meta` on a fresh, dedicated
+test pool. Leave the HTTP server stopped. The test launches its own engine.
+In terminal 2, repeat the environment exports and set `MODEL` and `conf`
+to the test configuration.
+
+```bash
 out=$(mktemp -d)
 python examples/verify_ascend.py "$MODEL" --connector "$conf/connector.json" \
   --sync --out "$out/run"
@@ -87,10 +105,11 @@ The check disables vLLM prefix caching. It verifies a staging hit, fills
 the write window with distinct prefixes, then reads the original prefix
 from SSD. A successful run prints `PASS vLLM-Ascend KVCache reuse`.
 
-For this TP=1 example, the 21 staging slots hold 48 MiB each.
-Summing `bytes` by `kind` in `$out/run/io.0.csv` gives 1,104 MiB each
-for saves (`S`) and writes (`W`), and 96 MiB each for staging hits
-(`H`) and SSD reads (`R`). Stop `ckv-meta` after the worker exits.
+The script derives the number of prefixes to write from the staging
+configuration. Check `$out/run/io.0.csv` for host hits (`H`), SSD reads
+(`R`), saves (`S`) and writes (`W`). Stop `ckv-meta` after the worker exits.
+See the [Ascend test drivers](../tests/hardware/ascend/) and
+[host test guide](../tests/README.md) for further checks.
 
 ## Reopen with a different TP size
 

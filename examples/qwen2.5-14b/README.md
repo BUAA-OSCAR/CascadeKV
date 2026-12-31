@@ -1,8 +1,9 @@
 # Run Qwen2.5-14B with vLLM
 
-Use this directory for either CascadeKV storage backend and for
-comparisons with LMCache Disk or Mooncake SSD. Start in the repository
-root. A preview needs only Python 3.10+ and Bash.
+Choose a [benchmark template](#1-choose-a-template) for a system
+comparison or [test a service restart](#test-cache-reuse-after-a-restart)
+with a persistent pool. Run the commands from the repository root.
+A workload preview only needs Python 3.10+ and Bash.
 
 ## 1. Choose a template
 
@@ -10,6 +11,10 @@ root. A preview needs only Python 3.10+ and Bash.
 | --- | ---: | ---: | ---: |
 | [One GPU](benchmark.json) | 32,768 | 20 GiB | 1 TiB |
 | [Two GPUs](benchmark-tp2.json) | 100,000 | 40 GiB | 1 TiB |
+
+Staging memory and SSD capacity are totals across the TP group.
+The input length applies to the offline workload. ShareGPT uses the
+selected conversations.
 
 ```bash
 ex=examples/qwen2.5-14b
@@ -53,6 +58,10 @@ cat "$work/run-1/bandwidth.json"
 Expect 90 completed requests. Follow the [offline comparison](../../benchmarks/README.md#run-the-offline-benchmark)
 or [ShareGPT replay](../../benchmarks/README.md#run-sharegpt) to run
 the other systems and produce one CSV per workload.
+
+The io_uring comparison removes its temporary pool after the run. SPDK
+keeps the named pool, so select a fresh one for a cold run. For a saved
+document set with separate Fill and Query phases, follow [Long Doc QA](../../benchmarks/long_doc_qa/README.md).
 
 ## Test cache reuse after a restart
 

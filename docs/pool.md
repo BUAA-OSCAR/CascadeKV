@@ -5,13 +5,19 @@ the model again. On SPDK, a **store** owns a range of one or more devices.
 A **pool** holds the cache for one model. Several pools can share a store,
 but only one service can use the device set at a time.
 
-| Task | Start here |
-| --- | --- |
-| Keep several models on the same SPDK devices | [Prepare a named store](#prepare-a-named-spdk-store) |
-| Copy a pool to another backend | [Copy and verify](#copy-and-verify) |
-| Add missing prefixes to a populated pool | [Merge into an existing pool](#merge-into-an-existing-pool) |
-| Check device membership or recover from an interrupted format | [Member checks](#check-and-repair-member-records) |
-| Check a pool or recover from an interrupted copy | [Recovery and checks](#recovery-and-checks) |
+For a restart, TP change or a move between directories, start with
+[cache reuse](cache_reuse.md). Use the tools below with the pools offline.
+
+| Task | Command | Guide |
+| --- | --- | --- |
+| Inspect existing device membership | `ckv-fsck --check-members` | [Device ownership](#device-ownership-and-member-records) and [member checks](#check-and-repair-member-records) |
+| Format a new SPDK store | `ckv-mkfs --dry-run` first | [Format a store](#format-a-store) |
+| Find pools in an existing store | `ckv-pool list` | [Prepare a named store](#prepare-a-named-spdk-store) |
+| Add a model without reformatting | `ckv-pool create` | [Create a pool](#create-a-pool-for-each-model) |
+| Copy to an empty pool | `ckv-pool copy`, then `verify` | [Copy and verify](#copy-and-verify) |
+| Add missing prefixes | `copy --merge`, then `verify --subset` | [Merge](#merge-into-an-existing-pool) |
+| Check a pool or investigate an interrupted copy | `ckv-fsck` | [Recovery and checks](#recovery-and-checks) |
+| Remove a named pool | `ckv-pool delete --confirm-name` | [Deletion checks](#recovery-and-checks) |
 
 Wait for the last checkpoint, then stop the workers and `ckv-meta` on both
 sides. Keep the source until verification passes and a request hits the
@@ -267,6 +273,9 @@ Creation preallocates enough 1 GiB data blobs to hold complete KV blocks.
 Allow extra space for Blobstore metadata, pool snapshots and the unused
 tail of each data blob. A pool's KV capacity stays fixed after creation.
 
+<details>
+<summary>How to read the metadata space reported by ckv-pool list</summary>
+
 The first 2 MiB of the 1 GiB super blob hold two copies of the pool
 directory. Pools share the remaining space for descriptors and snapshots.
 Creation allocates more 1 GiB blobs as needed. One pool can span several
@@ -279,6 +288,8 @@ descriptor area, two snapshot headers and two banks of 144 bytes per
 block, rounded up to 128 KiB after page alignment. For example, two
 pools of 2,282 and 14,428 blocks need 1.75 MiB and 5 MiB respectively.
 Both fit in the super blob with no additional metadata allocation.
+
+</details>
 
 Normal startup opens the named pool with the same profile used for creation.
 
@@ -293,8 +304,9 @@ still determine whether prefixes can be reused.
 
 ## Copy and verify
 
-Every io_uring source or destination must use a [UUID-based
-pool](io_uring.md#what-survives-a-restart).
+Use an [io_uring pool with a stable UUID](io_uring.md#what-survives-a-restart)
+and a named SPDK pool. For a cross-backend copy, [locate both helpers](#locate-the-tools)
+and define the `pool` array before running the commands below.
 
 Use model service profiles for both endpoints. Keep the same model, KV
 layout and data type. Point `dst` at a newly created, unused pool. If it
@@ -363,6 +375,13 @@ paged data in the source writer's order if the shard count differs. This
 case uses up to two extra host buffers of one KV block each. The original
 shard count travels with new blocks. MLA stores one copy.
 
+File-to-file copies need disjoint directories. SPDK-to-SPDK copies need
+disjoint devices, different `shm_id` values and different snapshot cores.
+Use an intermediate file pool to move between pools on the same devices.
+
+<details>
+<summary>How files, blobs and extent IDs map to the same KV blocks</summary>
+
 A file and a blob may contain different numbers of blocks. For example,
 a DeepSeek-V2-Lite block occupies 7,962,624 bytes. File 0 holds blocks
 1–135. The first SPDK data blob holds blocks 1–134, so block 135 starts
@@ -382,9 +401,7 @@ The shared 64-bit reference contains the physical shard count in the high
 SPDK stores the shard count separately from the extent ID. SPDK Blob IDs
 retain their full 64 bits.
 
-File-to-file copies need disjoint directories. SPDK-to-SPDK copies need
-disjoint devices, different `shm_id` values and different snapshot cores.
-Use an intermediate file pool to move between pools on the same devices.
+</details>
 
 ## Recovery and checks
 

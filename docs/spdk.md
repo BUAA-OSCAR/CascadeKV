@@ -1,13 +1,11 @@
 # CascadeKV with SPDK
 
-For AMD MI210, use the [HIP installation and device selection guide](hip.md)
-with this backend. The quickstart below uses CUDA.
+Choose SPDK for dedicated NVMe SSDs that CascadeKV can own exclusively.
+To keep an existing filesystem mounted, use [io_uring](io_uring.md#quickstart).
+The quickstart uses NVIDIA CUDA. For other accelerators, start with
+[HIP setup](hip.md) or [Ascend setup](ascend.md).
 
-Use this backend when you can give CascadeKV exclusive access to an
-NVMe SSD. If your SSD holds a mounted filesystem, use the
-[io_uring quickstart](io_uring.md#quickstart) to keep it mounted.
-
-[Quickstart](#quickstart) · [Configuration](#configuration) · [Offline calibration](configuration.md#offline-calibration) · [Benchmarks](#benchmarks) · [Verify](#verify) · [Recovery](#recovery-and-kv-layouts)
+[Quickstart](#quickstart) · [Configuration](#configuration) · [Offline calibration](configuration.md#offline-calibration) · [Benchmarks](#benchmarks) · [Verify](#verify) · [Recovery](#recovery-and-kv-layouts) · [Migration](#move-a-kv-cache-pool)
 
 ## Quickstart
 
@@ -20,13 +18,6 @@ You need local BF16 weights and enough GPU memory for the model and a
 root in Bash, using the same Python environment in each terminal.
 
 ### 1. Build and install
-
-> [!WARNING]
-> Formatting a Blobstore can destroy data. Use dedicated NVMe namespaces.
-> Verify every PCI address and stop all users before binding the devices.
-> An unmounted filesystem or a stopped RAID still owns its data.
-> Check [device ownership and member records](pool.md#device-ownership-and-member-records)
-> before formatting.
 
 Use Linux, Python 3.10+ with development headers, a C++17 compiler,
 CMake 3.22+, CUDA Toolkit 13, pkg-config and curl. Install the json-c
@@ -64,6 +55,13 @@ command -v ckv-meta ckv-mkfs ckv-fsck ckv-pool ckv-pool-spdk
 ```
 
 ### 2. Configure the cache
+
+> [!WARNING]
+> **Formatting a Blobstore can erase existing data.** Before binding any
+> device, verify its PCI address, [check ownership and member records](pool.md#device-ownership-and-member-records)
+> and stop all users. Use only dedicated NVMe namespaces. Unmounting a
+> filesystem or stopping a RAID array does not make its data disposable.
+> If the store already exists, skip formatting and open the named pool.
 
 **Terminal 1.** Follow the [SPDK setup guide](https://spdk.io/doc/system_configuration.html)
 to reserve huge pages and grant your account access to the selected SSD.
@@ -144,8 +142,8 @@ Run this command once only if the chosen `pool_name` is absent.
 ckv-pool create --config "$conf/io.json"
 ```
 
-Start the metadata service and leave it running. It uses the default
-chunk size unless `calibration.json` is beside `io.json`.
+**Every start.** `ckv-meta` opens the named pool. It requires an
+existing store and pool. Leave it running while vLLM uses the pool.
 
 ```bash
 ckv-meta "$conf/io.json" "$conf/metadata.sock"
@@ -188,7 +186,7 @@ fill two cache blocks. On a fresh pool with only this request, wait for
 
 Stop vLLM in terminal 2 and wait for its worker to exit. Then stop
 `ckv-meta` in terminal 1 with Ctrl+C and wait for it to exit. Reopen
-the same pool in terminal 1 without the creation flag.
+the same pool in terminal 1. Skip both `ckv-mkfs` and `ckv-pool create`.
 
 ```bash
 ckv-meta "$conf/io.json" "$conf/metadata.sock"
@@ -214,7 +212,7 @@ curl -fsS http://127.0.0.1:8000/metrics | grep '^vllm:external_prefix_cache_hits
 Use the [shared settings](configuration.md#storage-settings) to size
 the cache, [choose a model](configuration.md#choose-a-model),
 place workers and [configure I/O scheduling](configuration.md#schedule-io).
-To tune the default 1 MiB transfer size, [calibrate offline](configuration.md#offline-calibration).
+Both backends use [the same transfer sizing rules](configuration.md#offline-calibration).
 
 ### Storage layout
 
@@ -222,16 +220,16 @@ The quickstart uses one [Blobstore](pool.md#prepare-a-named-spdk-store).
 To add another model, reuse the store settings and create a different
 `pool_name` with `ckv-pool create`. Start one pool at a time.
 
-The generated profile sets
-`model_config` so a new pool can [change TP](configuration.md#reuse-a-pool-across-tp-sizes).
+Use `capacity_gib` for each pool. The optional `store_gib` limits the
+whole store at format time. Check [available space](pool.md#create-a-pool-for-each-model)
+before adding a pool. Keep model profiles in separate directories if
+they use different calibration results.
 
 ### Staging memory
 
-SPDK uses 2 MiB huge pages. The [staging budget](configuration.md#set-the-host-memory-budget)
-covers shared writes, shared read slots and completion flags as needed.
-Workers divide the remaining space evenly for private transfers, rounded
-down to whole blocks after alignment.
-Allow extra huge pages for SPDK itself.
+Reserve enough 2 MiB huge pages for the [host memory budget](configuration.md#set-the-host-memory-budget)
+and extra space for SPDK itself. Check available pages on the NUMA node
+that runs the workers.
 
 ## Benchmarks
 
@@ -241,6 +239,7 @@ CascadeKV uses asynchronous restores and a read queue depth of 4 per
 rank. The benchmark opens or explicitly creates a named pool in an
 already formatted store and keeps the pool after the run. Give each
 model and workload its own pool.
+For a separate Fill and Query workflow, see [Long Doc QA](../benchmarks/long_doc_qa/README.md#spdk).
 
 ## Verify
 
@@ -272,9 +271,6 @@ disposable pool and runs separately from CTest.
 
 ## Recovery and KV layouts
 
-To copy cached prefixes between io_uring and SPDK, follow the
-[offline pool migration guide](pool.md).
-
 ### What survives a restart?
 
 SPDK keeps the [prefix index](configuration.md#save-the-prefix-index)
@@ -286,6 +282,12 @@ Keep the original device order, offset, capacity and
 [model settings](configuration.md#connect-vllm-to-cascadekv). Follow
 [step 5](#5-restart-and-check-the-cache-hit) to reopen the pool without creating it again.
 
+### Move a KV cache pool
+
+To copy a named pool into a mounted directory, follow
+[Export SPDK to files](pool.md#export-spdk-to-files). To restore from a
+file pool, follow [Import files into SPDK](pool.md#import-files-into-spdk).
+
 ### Supported KV layouts
 
 With [model detection](configuration.md#choose-a-model), SPDK stores
@@ -295,12 +297,7 @@ compressed KV and RoPE data.
 
 ### Shared reads
 
-Each [replica group](configuration.md#choose-a-model) writes one copy of its shard.
-For MLA, rank 0 writes the entire block.
-The first rank to claim each shared chunk reads it into shared huge pages.
-Different ranks can read different chunks of the same block.
-Workers sharing that shard can copy their part to their GPUs as soon as
-the chunk is ready. See [MLA transfer settings](configuration.md#control-mla-transfers)
-for the accelerator-specific copy paths.
+See [how workers share reads](configuration.md#how-workers-share-reads)
+and [MLA transfer settings](configuration.md#control-mla-transfers).
 When shared slots are busy, replicas can read their shard independently.
 Splitting a wider stored shard always requires a shared slot.

@@ -1,9 +1,9 @@
-# Long Doc QA (S3)
+# Long Doc QA
 
-Run a single-GPU, BF16, TP=1 comparison over streaming HTTP completions.
-This is a separate entry point from the offline vLLM runner. Each invocation
-starts a local service without external KV storage to measure memory, stops
-it, then starts the selected system and runs one trial.
+Compare CascadeKV, LMCache LocalDisk and SGLang HiCache FastFile with
+streaming HTTP requests on one GPU (BF16, TP=1). To measure restores
+from a populated CascadeKV pool, [run Fill and Query separately](#fill-once-and-reuse-the-pool).
+For a single offline batch, use [vLLM Benchmark](../README.md#run-the-offline-benchmark).
 
 | Model | Documents | Measured requests |
 | --- | ---: | ---: |
@@ -15,6 +15,11 @@ writes to settle and queries each document twice in random order (seed 0).
 It keeps up to four requests in flight with 16 output tokens at most.
 The length parameter is 32,768. The prompt also includes a document ID, so
 the actual input token count can differ. The server context limit is 33,024.
+
+Each invocation first runs a service without external storage to measure
+memory use. It then starts the selected system. The Query timer excludes
+this setup. Use [the result checks](#verify-results) to distinguish cached
+tokens from bytes actually read from SSD.
 
 ## Preview
 
@@ -69,9 +74,8 @@ disk idleness only. `query` requires an existing nonempty index and does
 not require the fill threshold.
 
 Each document contributes `32768 // 256 - 1 = 127` blocks to the minimum
-checkpoint. A 48 GiB Qwen pool holds only 1,024 blocks, so even a full
-pool cannot reach 2,032. Previously the client could wait until the
-checkpoint deadline (at least 150 seconds) before failing.
+checkpoint. A 48 GiB Qwen pool holds only 1,024 blocks, below the
+2,032 required for the default 16 documents.
 
 | Model | Required checkpoint | Minimum configured blocks | Minimum whole GiB |
 | --- | ---: | ---: | ---: |

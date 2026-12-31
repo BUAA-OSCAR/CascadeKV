@@ -3,11 +3,27 @@
 Start with the [io_uring quickstart](io_uring.md#quickstart) or the
 [SPDK quickstart](spdk.md#quickstart). Both use two configuration files and an optional file of offline measurements.
 
+For SGLang, use [the linker configuration](sglang.md#start-a-server)
+in place of `connector.json`.
+
 | File | Used by | What to configure |
 | --- | --- | --- |
-| [`io.json`](#storage-settings) | `ckv-meta` and the GPU workers | SSD capacity, host memory, CPU placement and snapshots |
-| [`calibration.json`](#offline-calibration) | `ckv-meta` and the GPU workers | Optional measurements for chunk sizing, beside `io.json` |
+| [`io.json`](#storage-settings) | `ckv-meta` and the workers | SSD capacity, host memory, CPU placement and snapshots |
+| [`calibration.json`](#offline-calibration) | `ckv-meta` and the workers | Optional measurements for chunk sizing, beside `io.json` |
 | [`connector.json`](#connect-vllm-to-cascadekv) | vLLM via `--kv-transfer-config` | Connection to CascadeKV and how to restore prefixes |
+
+## What to set first
+
+| Decision | Set this in the service profile |
+| --- | --- |
+| Where to store KV data | [io_uring](io_uring.md#storage-layout) uses `storage_path`. [SPDK](spdk.md#storage-layout) uses the device set, store range and `pool_name`. |
+| How much SSD space to reserve | Set [`capacity_gib`](#size-the-cache) for the whole pool. The example profiles use 1 TiB. |
+| How many workers to run | Match `ranks` to TP. Give each worker one I/O core and reserve a separate [`snapshot_core`](#assign-gpus-and-cpus). |
+| How much host memory to use | Omit [`staging_gib`](#set-the-host-memory-budget) for 20 GiB × TP, or set a fixed total in GiB. |
+| How to size transfers | Start with the default of up to 1 MiB per I/O. [Calibrate offline](#offline-calibration) to tune it. |
+
+For an existing pool, check [cache reuse](cache_reuse.md) before changing
+the model, TP size or storage location.
 
 ## Choose the GPU architecture
 
@@ -44,10 +60,10 @@ the corresponding value from [NVIDIA's list](https://developer.nvidia.com/cuda/g
 Edit `io.json` for a service. For CascadeKV benchmarks, edit the
 `io` object in the benchmark JSON.
 
-SPDK model profiles require a `pool_name` in an existing
-[named store](pool.md#prepare-a-named-spdk-store). The optional
-`store_gib` sets the size of the entire store, while `capacity_gib`
-sets the KV budget of one pool.
+On SPDK, `store_gib` limits the entire store. If omitted when formatting,
+CascadeKV uses the available range across the selected devices, subject
+to offsets, member records and alignment. Each `pool_name` has its own
+KV budget inside that [store](pool.md#prepare-a-named-spdk-store).
 
 ### Size the cache
 
@@ -75,12 +91,9 @@ For a service that needs an exact block count, use `capacity` **instead of**
 `capacity_gib`. For example, `"capacity": 1024` and `"capacity_gib": 48`
 give Qwen2.5-14B the same 1,024 blocks. Set only one of these fields.
 
-Each KV block covers 256 tokens. The metadata client sends up to 1,024
-block keys per message and automatically splits longer requests. For
-example, a 262,400-token prompt with no local hits has 1,025 complete
-blocks. Lookup stops at the first missing or unavailable block, even if
-later blocks are cached. The model context limit and vLLM memory limits
-still apply.
+Each block covers 256 tokens. Lookup stops at the first missing or
+unavailable block. CascadeKV splits requests longer than 1,024 blocks
+across metadata messages. The engine's context and memory limits still apply.
 
 ### Choose a model
 
@@ -126,7 +139,6 @@ for its tensor layout. Hybrid or quantized KVCache groups are unsupported.
 ### Reuse a pool across TP sizes
 
 For a TP change, keep the same storage backend and accelerator family.
-For a separate cross-device check at TP=1, see [MI210 to A100](hip.md#reopen-an-mi210-pool-on-a100).
 Keep the model, weights, namespace, hash seed, page size and SSD capacity
 unchanged. For MLA, also keep `max_num_batched_tokens` fixed.
 
@@ -205,9 +217,24 @@ For example, a Qwen2.5-14B worker at TP=1 can restore a 32,768-token
 prefix (6 GiB) with a 1 GiB staging budget. The destination KV pages
 must still fit in GPU memory.
 
-Replicated KV heads and MLA share read windows across ranks. See the
-[io_uring](io_uring.md#staging-memory) and [SPDK](spdk.md#staging-memory)
-guides for the allocation on each backend.
+Replicated KV heads and MLA can share read windows. For example, the
+two-GPU DeepSeek-V2-Lite profile uses about 36 GiB of its 40 GiB total
+for shared reads, flags and writes. Rank 0 uses the remainder for private
+buffers. Check [shared memory for io_uring](io_uring.md#staging-memory)
+or [huge pages for SPDK](spdk.md#staging-memory).
+
+### How workers share reads
+
+With one worker per stored shard, each worker reads its own shard.
+When multiple workers need the same chunk, one can read it into shared
+host memory. Each worker can start its GPU copy as soon as the chunk
+arrives. Waiting for a peer consumes no read queue credit. The slot is
+reusable after all copies finish.
+
+Only the first rank of each replica group writes its shard. For MLA,
+rank 0 writes one copy of the compressed KV and RoPE data. Leave
+`mla_read_pool_mib` unset for automatic sizing. A manual override must
+leave room for at least one private block on rank 0.
 
 ### Assign GPUs and CPUs
 
@@ -245,6 +272,8 @@ The [comparison runner](../benchmarks/README.md#spdk) and
 [Long Doc QA](../benchmarks/long_doc_qa/README.md#spdk) set SPDK
 `read_qd` to 4 per rank, overriding the input depth. Persistent
 services use the configured depth or the backend default.
+The [Llama TP=8 comparison](../benchmarks/llama70b_tp8/README.md)
+uses `read_qd=4` and `read_priority=false` on both backends.
 
 ### Save the prefix index
 
@@ -269,13 +298,8 @@ The file stays on disk after exit. Its presence alone does not mean a
 service is running. Never remove or replace it while the service runs.
 The lock covers one socket path. Keep only one service per pool.
 
-After a crash, restart `ckv-meta` with the same path. In a private
-directory the service can reclaim a socket it previously recorded.
-It checks the owner, file type, device, inode and change time, probes
-the socket with a nonblocking `SOCK_SEQPACKET` connection and requires
-`ECONNREFUSED`. It checks the identities again before removing the stale
-entry and retries the bind once. Normal shutdown also checks that the
-socket and lock still belong to this instance.
+After a crash, restart `ckv-meta` with the same path. It checks whether
+the previous socket belongs to this service and can safely be reclaimed.
 
 If the lock is held, check for an existing service. If the socket cannot
 be verified, startup stops without removing it. Check the service logs and
@@ -316,22 +340,18 @@ block once the model has computed KV for three more tokens. Partial
 blocks are never written. This can improve reuse across conversation
 turns at the cost of additional writes.
 
-With asynchronous restore, vLLM can schedule other ready requests while
-a request waits for remote KV. Synchronous restore blocks the current
-forward pass. The 30-second shared read timeout applies to a waiting
-worker for one claimed chunk. It does not cap end-to-end request latency.
-In vLLM 0.18.0 the connector propagates a restore exception to the worker.
-This can stop the engine. Do not rely on automatic recomputation of just
-the affected request.
+`async_restore` controls how vLLM waits for KV data. The separate
+`--no-async-scheduling` flag controls vLLM's scheduler. A worker waiting
+for a shared chunk can time out after 30 seconds. This timeout applies to
+one chunk. A restore error can stop the vLLM 0.18.0 engine.
 
 ### Reuse cached prefixes after a restart
 
 Set `PYTHONHASHSEED` to a fixed decimal value from 0 to 4294967295
 before starting vLLM. Keep the same seed, model path, revision, weights,
 namespace, model dtype, KV cache dtype setting, page size and prefix
-hash algorithm. Use the same KV layout. For cross-device reuse, see the
-[MI210 to A100 test](hip.md#reopen-an-mi210-pool-on-a100). For MLA,
-also keep `max_num_batched_tokens` fixed because different prefill splits
+hash algorithm. Use the same KV layout. For MLA, also keep
+`max_num_batched_tokens` fixed because different prefill splits
 can change BF16 values. See [reuse across TP sizes](#reuse-a-pool-across-tp-sizes)
 for the supported layouts.
 

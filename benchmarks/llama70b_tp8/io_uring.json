@@ -1,0 +1,21 @@
+{
+  "backend": "io_uring",
+  "model_config": "/models/Llama-3.3-70B-Instruct/config.json",
+  "ranks": 8,
+  "cores": [
+    40,
+    41,
+    42,
+    43,
+    44,
+    45,
+    46,
+    47
+  ],
+  "snapshot_core": 48,
+  "capacity_gib": 1024,
+  "read_qd": 4,
+  "read_priority": false,
+  "snapshot_interval_ms": 5000,
+  "storage_path": "/mnt/raid0/my-bench/llama70b-01"
+}

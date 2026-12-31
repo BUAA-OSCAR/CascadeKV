@@ -1,0 +1,87 @@
+[
+  {
+    "system": "CascadeKV SPDK",
+    "requests": 90,
+    "input_sha256": "e64478a3a73b7126df03756589d30472d6d85c7a2818e571f7fde2fa911504be",
+    "read_gib": 900.0,
+    "ssd_active_s": 33.796272256,
+    "either_active_s": 33.79642583,
+    "ssd_gib_s": 26.630155929111947,
+    "e2e_gib_s": 26.630034919287205,
+    "query_s": 34.580720619,
+    "cached_tokens_per_request": [
+      32767
+    ],
+    "ttft_ms": 16802.251197467558,
+    "prefill_ms": 57.86602698111286,
+    "tpot_ms": 50.9179554724445
+  },
+  {
+    "system": "CascadeKV io_uring",
+    "requests": 90,
+    "input_sha256": "e64478a3a73b7126df03756589d30472d6d85c7a2818e571f7fde2fa911504be",
+    "read_gib": 900.0,
+    "ssd_active_s": 33.801064267,
+    "either_active_s": 33.801154187,
+    "ssd_gib_s": 26.626380545025338,
+    "e2e_gib_s": 26.626309711818717,
+    "query_s": 34.66920293,
+    "cached_tokens_per_request": [
+      32767
+    ],
+    "ttft_ms": 16605.790686221895,
+    "prefill_ms": 63.18636502320361,
+    "tpot_ms": 56.516973527096624
+  },
+  {
+    "system": "LMCache Disk",
+    "requests": 90,
+    "input_sha256": "e64478a3a73b7126df03756589d30472d6d85c7a2818e571f7fde2fa911504be",
+    "read_gib": 900.0,
+    "ssd_active_s": 37.227288571,
+    "either_active_s": 38.060106041,
+    "ssd_gib_s": 24.175813886727667,
+    "e2e_gib_s": 23.646807474221983,
+    "query_s": 42.270625907,
+    "cached_tokens_per_request": [
+      32767
+    ],
+    "ttft_ms": 28008.254647992242,
+    "prefill_ms": 16369.286925052034,
+    "tpot_ms": 122.87223665017842
+  },
+  {
+    "system": "Mooncake SSD",
+    "requests": 90,
+    "input_sha256": "e64478a3a73b7126df03756589d30472d6d85c7a2818e571f7fde2fa911504be",
+    "read_gib": 801.0616680812091,
+    "ssd_active_s": 42.34734314,
+    "either_active_s": 53.298976023,
+    "ssd_gib_s": 18.916456350824777,
+    "e2e_gib_s": 15.02958833084389,
+    "query_s": 76.96181072,
+    "cached_tokens_per_request": [
+      32767
+    ],
+    "ttft_ms": 54859.08801813558,
+    "prefill_ms": 31845.377553214268,
+    "tpot_ms": 157.03801539243648
+  },
+  {
+    "system": "SGLang HiCache FastFile",
+    "requests": 90,
+    "input_sha256": "e64478a3a73b7126df03756589d30472d6d85c7a2818e571f7fde2fa911504be",
+    "read_gib": 892.96875,
+    "ssd_active_s": 52.623408882,
+    "either_active_s": 56.248878895,
+    "ssd_gib_s": 16.96904037521299,
+    "e2e_gib_s": 15.875316407050677,
+    "query_s": 64.513424658,
+    "cached_tokens_per_request": [
+      32512
+    ],
+    "ttft_ms": 35545.015505627576,
+    "prefill_ms": 2207.59429136912,
+    "tpot_ms": 1049.3826914851174
+  }
+]

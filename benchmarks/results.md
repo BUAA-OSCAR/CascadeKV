@@ -1,5 +1,24 @@
 # CascadeKV benchmark results
 
+| Question | Measurement |
+| --- | --- |
+| How long did the five systems take to answer a cached batch? | [Llama-3.3-70B at TP=8](#llama-33-70b-at-tp8) |
+| How much SSD bandwidth did Qwen use during inference? | [SSD bandwidth and I/O overlap](#ssd-bandwidth-and-io-overlap) |
+| When was the cache usable after a service crash? | [Crash recovery](#crash-recovery) |
+
+## Llama-3.3-70B at TP=8
+
+Each system answered 90 distinct cached prompts in one measured Query
+pass on eight A100 GPUs and four PM1743 SSDs. CascadeKV completed the
+batch in **34.58 s with SPDK** and **34.67 s with io_uring**. Both read
+900 GiB from storage. Fill and model loading are excluded.
+
+See the [five-system table and metric definitions](llama70b_tp8/README.md#reference-run)
+for SSD and E2E bandwidth, latency, per-system read volume and
+[reproduction steps](llama70b_tp8/README.md#1-prepare-the-host).
+The [regular offline benchmark](README.md#run-the-offline-benchmark)
+uses repeated prompts and measures a different workload.
+
 ## SSD bandwidth and I/O overlap
 
 We ran Qwen2.5-14B in BF16 on two NVIDIA A100 GPUs with four Samsung
