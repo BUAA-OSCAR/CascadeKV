@@ -73,7 +73,6 @@ int Layout::probe_mla_dma(const void* pinned, Stream stream) {
 static void configure_restore(Layout& layout, const Geometry& g) {
   if (g.profile.empty()) {
     layout.scratch = layout.mla && !layout.batch;
-    layout.scatter_streams = 1;
     return;
   }
   auto root = ckv::read_profile_json(g.profile.c_str());
@@ -97,7 +96,8 @@ static void configure_restore(Layout& layout, const Geometry& g) {
   if (count && layout.batch)
     throw std::invalid_argument("HIP scatter requires MLA with batch DMA off");
   layout.scratch = layout.mla && !layout.batch;
-  layout.scatter_streams = count == 2 ? 2 : 1;
+  // A missing or zero count keeps the pipelined default, including DMA fallback.
+  layout.scatter_streams = count == 1 ? 1 : kMaxStreams;
 }
 
 int Layout::restore_stream(Stream* stream, const Geometry& g,
@@ -113,7 +113,6 @@ int Layout::restore_stream(Stream* stream, const Geometry& g,
     (void)hipGetLastError();
     batch = false;
     scratch = true;
-    scatter_streams = 1;
   }
   const int depth = restore_streams() == 1 ? kMlaBatchDepth :
       (g.async && !mla ? 1 : kDualStreamDepth);

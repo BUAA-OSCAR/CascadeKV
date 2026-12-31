@@ -14,7 +14,8 @@ using namespace cascadekv;
 #define REQUIRE(expr) do { if (!(expr)) throw std::runtime_error(#expr); } while (0)
 #define HIP(expr) REQUIRE((expr) == hipSuccess)
 
-void verify(bool mla, bool batch, int streams = 0, int width = 1152) {
+void verify(bool mla, bool batch, int streams = 0, int width = 1152,
+            const char* profile = nullptr) {
   Geometry g{};
   g.page = 16;
   g.layers = mla ? 27 : 48;
@@ -49,12 +50,12 @@ void verify(bool mla, bool batch, int streams = 0, int width = 1152) {
   }
   auto* file = std::tmpfile();
   REQUIRE(file);
-  if (streams < 0)
-    std::fputs(R"({"mla_batch_dma":false})", file);
+  if (profile)
+    std::fputs(profile, file);
   else
     std::fprintf(file, R"({"mla_batch_dma":%s,"hip_mla_scatter_streams":%d})",
                  batch ? "true" : "false", streams);
-  if (mla && !batch && streams <= 0) streams = 1;
+  if (mla && !batch && streams == 0) streams = 2;
   REQUIRE(!std::fflush(file));
   g.profile = "/proc/self/fd/" + std::to_string(fileno(file));
   device::Stream stream{};
@@ -149,8 +150,12 @@ void verify(bool mla, bool batch, int streams = 0, int width = 1152) {
 }
 int main() {
   HIP(hipSetDevice(0));
+  // Exercise the board default without either restore override.
+  const bool mi210 = device::model_name(0).find("MI210") != std::string::npos;
+  verify(true, !mi210, mi210 ? 2 : 0, 1152, "{}");
   verify(true, true);
-  verify(true, false, -1);
+  verify(true, false, 2, 1152, R"({"mla_batch_dma":false})");
+  verify(true, false, 1, 1152, R"({"hip_mla_scatter_streams":1})");
   verify(true, false);
   verify(true, false, 1);
   verify(true, false, 2);

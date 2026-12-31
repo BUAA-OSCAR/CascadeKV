@@ -152,10 +152,12 @@ round trip, see the [manual NVMe check](../tests/README.md#manual-nvme-check).
 
 The HIP worker reads the restore mode from the I/O profile at startup.
 Keep that file unchanged while the service and workers start. Omit both
-mode fields to use the device default. MI210 selects one scatter stream with queue depth 8.
-The HIP runtime recognizes the board by its device name or PCI product name.
-Other boards and unknown names request batch DMA by default. Explicit settings
-take precedence. GQA keeps its two-stream path.
+mode fields to use the device default. MI210 selects scatter based on the
+device name or PCI product name. Other boards and unknown names request
+batch DMA first. GQA keeps its two-stream path.
+
+MLA scatter defaults to two pipelined streams with queue depth 4 each on
+all HIP devices. Each stream has its own full-block GPU scratch buffer.
 
 | Mode | mla_batch_dma | hip_mla_scatter_streams | Queue depth per stream |
 | --- | --- | --- | --- |
@@ -163,9 +165,11 @@ take precedence. GQA keeps its two-stream path.
 | Single-stream scatter | false | 1 | 8 |
 | Pipelined scatter | false | 2 | 4 |
 
-Setting only `mla_batch_dma=false` selects single-stream scatter.
-A positive stream count conflicts with an explicit batch request.
-An unsupported batch DMA startup probe falls back to one scatter stream.
+Setting only `mla_batch_dma=false` selects two scatter streams. An omitted
+or zero stream count also uses two streams whenever scatter is active.
+Set `hip_mla_scatter_streams=1` to use one stream. A positive stream count
+conflicts with an explicit batch request. If the batch DMA startup probe
+reports that the API is unsupported, the worker uses two scatter streams.
 Errors after submitting a live batch stop the transfer to avoid replaying
 partial writes.
 

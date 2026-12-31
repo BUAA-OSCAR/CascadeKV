@@ -169,8 +169,10 @@ prefix and compute the rest.
 MLA transfer settings are local to each worker and do not affect the
 storage layout or metadata session compatibility. The table below lists
 CUDA defaults for both storage backends. For [HIP restore modes](hip.md#mla-restore-on-hip),
-MI210 defaults to single-stream scatter. The HIP-only
-`hip_mla_scatter_streams` setting selects one or two scatter streams.
+MI210 defaults to scatter and other GPUs try batch DMA first. HIP scatter
+uses two streams by default, including when the batch DMA probe reports
+that the API is unsupported.
+Set `hip_mla_scatter_streams=1` to request a single scatter stream.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
