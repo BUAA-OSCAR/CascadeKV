@@ -71,7 +71,7 @@ if(CASCADEKV_PYTHON OR CASCADEKV_VLLM)
   set_target_properties(_cascadekv PROPERTIES BUILD_RPATH_USE_ORIGIN TRUE INSTALL_RPATH "$ORIGIN")
   if(CASCADEKV_TEST_STORAGE)
     set(test_package "${CMAKE_CURRENT_BINARY_DIR}/python/cascadekv")
-    foreach(module IN ITEMS __init__.py connector.py cuda.py hip.py ascend.py sglang.py
+    foreach(module IN ITEMS __init__.py connector.py cuda.py corex.py hip.py ascend.py sglang.py
                             sglang_shutdown.py)
       configure_file(cascadekv-connector/cascadekv/${module} "${test_package}/${module}" COPYONLY)
     endforeach()

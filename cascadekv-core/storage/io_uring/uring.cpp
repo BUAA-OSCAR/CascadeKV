@@ -19,6 +19,9 @@ struct Request;
 struct Completion {
   Request* parent;
   uint64_t length;
+#ifdef CKV_URING_LEGACY
+  iovec vec{};
+#endif
 };
 struct Request {
   uint64_t id, offset, size, issued = 0;
@@ -71,6 +74,11 @@ struct ckv_io {
   Mapping stage, local, windows;
   std::vector<Mapping> splits;
   io_uring ring{};
+#ifdef CKV_URING_LEGACY
+  // A vector belongs to an in-flight SQE, not to a parent request or SQ slot.
+  std::vector<Completion> vectors;
+  std::vector<Completion*> available;
+#endif
   std::atomic<uint64_t> bytes{0};
   uint64_t sequence = 0;
   std::array<Request, CKV_MAX_INFLIGHT> records{};
@@ -94,8 +102,13 @@ struct ckv_io {
     active.reserve(records.size());
     for (auto& q : records) free.push_back(&q);
     io_uring_params params{};
+#ifdef CKV_URING_LEGACY
+    vectors.resize(cfg.read_qd);
+    for (auto& completion : vectors) available.push_back(&completion);
+#else
     params.flags = IORING_SETUP_CQSIZE;
     params.cq_entries = 256;
+#endif
     int rc = io_uring_queue_init_params(128, &ring, &params);
     if (rc < 0)
       throw std::system_error(-rc, std::generic_category(), "io_uring_setup");
@@ -205,14 +218,27 @@ struct ckv_io {
       }
       auto* ptr = q.data + q.issued;
       auto& tag = q.size - q.issued < chunk ? q.tail : q.full;
+#ifdef CKV_URING_LEGACY
+      auto* completion = available.back();
+      available.pop_back();
+      *completion = {&q, tag.length, {ptr, tag.length}};
+      if (q.write)
+        io_uring_prep_writev(sqe, q.fd, &completion->vec, 1, q.offset + q.issued);
+      else
+        io_uring_prep_readv(sqe, q.fd, &completion->vec, 1, q.offset + q.issued);
+      io_uring_sqe_set_data(sqe, completion);
+#else
       if (q.write) {
         io_uring_prep_write(sqe, q.fd, ptr, tag.length, q.offset + q.issued);
-        ++writing;
       } else {
         io_uring_prep_read(sqe, q.fd, ptr, tag.length, q.offset + q.issued);
-        bytes.fetch_add(tag.length, std::memory_order_relaxed);
       }
       io_uring_sqe_set_data(sqe, &tag);
+#endif
+      if (q.write)
+        ++writing;
+      else
+        bytes.fetch_add(tag.length, std::memory_order_relaxed);
       q.issued += tag.length;
       ++q.pending;
       ++stats.outstanding;
@@ -261,6 +287,9 @@ struct ckv_io {
       auto* q = tag->parent;
       if (cqe->res != int(tag->length) && !q->error)
         q->error = cqe->res < 0 ? cqe->res : -EIO;
+#ifdef CKV_URING_LEGACY
+      available.push_back(tag);
+#endif
       if (!--q->pending) q->fd = {};
       --stats.outstanding;
       ++stats.completed;

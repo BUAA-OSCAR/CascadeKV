@@ -35,8 +35,8 @@ can also reuse the same model's cache after a change in storage or GPU count.
   for cached prefixes over background writes to reduce restore delays.
 - **Fast crash recovery.** After a restart, CascadeKV restores the index
   from the latest completed snapshot and loads KV data on demand.
-- **Flexible deployment.** CascadeKV supports io_uring, SPDK, NVIDIA GPUs,
-  Ascend NPUs and AMD GPUs.
+- **Flexible deployment.** CascadeKV supports io_uring and SPDK storage
+  and runs on NVIDIA, AMD and Iluvatar GPUs as well as Ascend NPUs.
 
 ## Benchmarking Results
 
@@ -63,6 +63,7 @@ Choose the guide for your inference engine, hardware and storage.
 | vLLM | NVIDIA GPU | Mounted SSD | [io_uring quickstart](docs/io_uring.md#quickstart) |
 | vLLM | NVIDIA GPU | Dedicated NVMe SSD | [SPDK quickstart](docs/spdk.md#quickstart) |
 | vLLM | AMD MI210 | io_uring or SPDK | [HIP setup](docs/hip.md) |
+| vLLM (Iluvatar build) | Iluvatar BI-V150 | io_uring | [COREX setup](docs/corex.md) |
 | vLLM-Ascend | Ascend NPU | SPDK | [Ascend setup](docs/ascend.md) |
 | SGLang | NVIDIA GPU | io_uring or SPDK | [SGLang linker](docs/sglang.md) |
 

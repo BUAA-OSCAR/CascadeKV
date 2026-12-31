@@ -113,13 +113,18 @@ PYBIND11_MODULE(_cascadekv, m) {
                        int blocks, int capacity,
                        std::vector<uint64_t> pools, bool async,
                        std::string metadata_socket, std::string fingerprint,
-                       int value_width, bool mla, int heads) {
+                       int value_width, bool mla, int heads, DeviceLayout layout) {
         py::gil_scoped_release release;
         return std::make_unique<Worker>(Geometry{
             rank, ranks, device, page, layers, width, blocks, capacity,
             0, profile, directory, pools,
-            async, metadata_socket, fingerprint, value_width, mla, heads});
-      }))
+            async, metadata_socket, fingerprint, value_width, mla, heads, layout});
+      }), py::arg("directory"), py::arg("profile"), py::arg("rank"),
+          py::arg("ranks"), py::arg("device"), py::arg("page"), py::arg("layers"),
+          py::arg("width"), py::arg("blocks"), py::arg("capacity"), py::arg("pools"),
+          py::arg("async_restore"), py::arg("metadata_socket"), py::arg("fingerprint"),
+          py::arg("value_width"), py::arg("mla"), py::arg("heads"),
+          py::arg("layout") = DeviceLayout::Packed)
       .def("restore",
            [](Worker& w, py::bytes plan) {
              auto ops = unpack(plan);

@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <string_view>
 #include <system_error>
+#include <vector>
 
 namespace {
 namespace fs = std::filesystem;
@@ -66,12 +67,20 @@ struct Ring {
     unsigned sent = 0, done = 0;
     uint64_t cpu = 0;
     auto start = Clock::now();
+#ifdef CKV_URING_LEGACY
+    std::vector<iovec> vectors(qd);
+#endif
     auto submit = [&](unsigned slot) {
       auto t = cpu_ns();
       auto* sqe = io_uring_get_sqe(&ring);
       require(sqe != nullptr, "SQ full");
-      io_uring_prep_read(sqe, fd, buf + slot * bytes, bytes,
-                         (sent % (pool / bytes)) * bytes);
+      auto offset = (sent % (pool / bytes)) * bytes;
+#ifdef CKV_URING_LEGACY
+      vectors[slot] = {buf + slot * bytes, bytes};
+      io_uring_prep_readv(sqe, fd, &vectors[slot], 1, offset);
+#else
+      io_uring_prep_read(sqe, fd, buf + slot * bytes, bytes, offset);
+#endif
       sqe->user_data = slot;
       int rc = io_uring_submit(&ring);
       check(rc, "io_uring_submit");

@@ -19,6 +19,8 @@ if native.BACKEND == "ascend":
     from .ascend import DeviceAdapter
 elif native.BACKEND == "hip":
     from .hip import DeviceAdapter
+elif native.BACKEND == "corex":
+    from .corex import DeviceAdapter
 elif native.BACKEND == "cuda":
     from .cuda import DeviceAdapter
 else:
@@ -26,6 +28,9 @@ else:
 
 
 def _check_worker_backend():
+    check = getattr(DeviceAdapter, "check_worker_backend", None)
+    if check is not None:
+        return check()
     if native.BACKEND not in ("cuda", "hip"):
         return
     # ROCm also exposes torch.cuda and uses the "cuda" device type.
@@ -187,7 +192,10 @@ class CascadeKVConnector(DeviceAdapter, KVConnectorBase_V1):
         self._index.drop(request.request_id)
         return False, None
 
-    def _register(self, pools, layers, blocks, page, width, value_width=0, heads=0):
+    def _register(
+        self, pools, layers, blocks, page, width, value_width=0, heads=0,
+        *, layout=native.DeviceLayout.PACKED,
+    ):
         if page != self._page or not all(
             t.device.type == native.DEVICE
             and t.device == pools[0].device
@@ -216,6 +224,7 @@ class CascadeKVConnector(DeviceAdapter, KVConnectorBase_V1):
             value_width,
             self._mla,
             heads,
+            layout,
         )
 
     def start_load_kv(self, forward_context, **kwargs):
