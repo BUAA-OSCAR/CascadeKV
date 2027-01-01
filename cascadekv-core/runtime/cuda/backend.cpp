@@ -2,9 +2,7 @@
 #include "backend.h"
 #include "../executor.h"
 #include "ckv/config.h"
-#include "cuda/cross_layer.h"
-#include "cuda/mla.h"
-#include "cuda/page_layout.h"
+#include "gpu/restore.h"
 #include "cuda/plane_dma.h"
 #ifdef CKV_RDMA
 #include "cuda/rdma.h"
@@ -192,34 +190,6 @@ int Transfer::submit(TransferBlock* b, const TransferRange* ranges, int count,
 #ifdef CKV_RDMA
   if (rdma) return rdma_restore(*rdma, b, ranges, count, stream);
 #endif
-  if (pool) {
-    // The pool already spans all layers. Reuse the page-major planner
-    // and place one event after all the copies in this batch.
-    auto copy =
-        batched ? cascadekv_cross_layer_dma_batch : cascadekv_cross_layer_dma;
-    for (int i = 0; i < count; ++i) {
-      if (page_tp && reshard(b[i], page_tp)) {
-        int rc = restore_pages(pool, b[i], ranges[i], page_tokens, page_tp,
-                               rank, capacity, layers, width, device, stream);
-        if (rc) return rc;
-        continue;
-      }
-      if (ranges[i].bytes < 2ull * layers * width * b[i].tokens) {
-        int rc = cascadekv_cross_layer_dma_range(
-            pool, const_cast<void*>(b[i].host), b[i].slots, layers, b[i].tokens,
-            width, capacity, page_tokens, b[i].skip, 1, device, stream,
-            &b[i].copies, ranges[i].offset, ranges[i].bytes, batched);
-        if (rc) return rc;
-        continue;
-      }
-      int status = copy(pool, const_cast<void*>(b[i].host), b[i].slots, layers,
-                        b[i].tokens, width, capacity, page_tokens, b[i].skip, 1,
-                        device, stream, &b[i].copies);
-      if (status) return status;
-    }
-    return 0;
-  }
-
   if (planes) {
     for (int i = 0; i < count; ++i) {
       auto& block = b[i];
@@ -233,17 +203,7 @@ int Transfer::submit(TransferBlock* b, const TransferRange* ranges, int count,
     return 0;
   }
 
-  auto launch = [&](int i, int n) {
-    return RestoreMla(ptrs, b + i, n, layers, width, capacity, device, stream,
-                      scratch, scratch_bytes, ranges + i, mla_batch_dma);
-  };
-  int rc = launch(0, count);
-  if (rc == -1) {
-    // The batch contains aliases. Preserve FIFO order on this stream.
-    for (int i = 0; i < count; ++i)
-      if ((rc = launch(i, 1))) break;
-  }
-  return rc;
+  return restore_batch(*this, b, ranges, count, stream, scratch);
 }
 }  // namespace device
 

@@ -71,7 +71,12 @@ struct Pool {
   };
   std::vector<Blob> blobs;
   bool read_only;
-  Fd open_blob(size_t index) const;
+  void ensure_blob(size_t index, Fd& active) const;
+  Fd open_blob(size_t index) const {
+    Fd fd;
+    ensure_blob(index, fd);
+    return fd;
+  }
   std::string stage_name;
   Fd stage;
   bool fresh = false, created_stage = false;

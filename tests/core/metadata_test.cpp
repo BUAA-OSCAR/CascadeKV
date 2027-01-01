@@ -131,7 +131,7 @@ void exercise(const char* exe, const std::string& path, bool replicated,
     auto writes = scheduler.reserve(keys);
     REQUIRE(writes.at(127).stage && !writes.at(128).stage);
     REQUIRE(scheduler.acquire({keys.back()}).empty());
-    for (auto t : writes) rank.commit(t);
+    rank.commit_batch(writes);
     auto hits = scheduler.acquire(keys);
     REQUIRE(hits.size() == 129 && hits[127].flight && !hits[128].flight);
     scheduler.cancel({hits[0]});

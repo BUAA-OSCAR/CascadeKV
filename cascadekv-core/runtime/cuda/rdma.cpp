@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "rdma.h"
 #include "../mla_layout.h"
-#include "page_layout.h"
+#include "gpu/page_dma.h"
 #include "rdma_verbs.h"
 
 #include <cassert>

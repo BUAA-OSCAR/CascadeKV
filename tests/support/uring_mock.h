@@ -33,10 +33,20 @@ int GatherSnapshot(const uint64_t* pools, bool mla, int layers, int width,
                 stride);
   return cudaSuccess;
 }
+namespace fake_cuda {
+inline std::atomic<int> pins{0}, pin_limit{-1}, fail_unpin_at{-1};
+}
 extern "C" cudaError_t cudaHostRegister(void*, size_t, unsigned) {
+  if (fake_cuda::pins == fake_cuda::pin_limit) return cudaErrorMemoryAllocation;
+  ++fake_cuda::pins;
   return cudaSuccess;
 }
 extern "C" cudaError_t cudaHostUnregister(void*) {
+  if (fake_cuda::pins == fake_cuda::fail_unpin_at) {
+    fake_cuda::fail_unpin_at = -1;
+    return cudaErrorInvalidValue;
+  }
+  --fake_cuda::pins;
   return cudaSuccess;
 }
 extern "C" cudaError_t cudaStreamCreateWithFlags(cudaStream_t* s, unsigned) {

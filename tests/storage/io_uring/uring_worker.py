@@ -13,8 +13,9 @@ def run(meta, worker, mode="fallback"):
     cores = sorted(os.sched_getaffinity(0))
     staged = mode in ("staged1", "staged2")
     tp = 2 if mode == "staged2" else 1
-    if len(cores) <= tp:
-        raise RuntimeError(f"{tp + 1} CPU IDs are required")
+    required = 3 if mode == "split" else tp + 1
+    if len(cores) < required:
+        raise RuntimeError(f"{required} CPU IDs are required")
     with tempfile.TemporaryDirectory(prefix="ckv-pool-") as root:
         root = Path(root)
         config = root / "io.json"
@@ -43,6 +44,8 @@ def run(meta, worker, mode="fallback"):
             snapshot_interval_ms=5000,
         )
         phases = (mode,) if staged else ("init", "write", "recover", "evict", "verify")
+        if mode == "split":
+            phases = ("seed", "async", "split")
         if staged:
             io["staging_gib"] = 1
         config.write_text(json.dumps(io))
@@ -59,9 +62,12 @@ def run(meta, worker, mode="fallback"):
             assert record["ssd_count"] == 1 and record["stripe_kib"] == 32
             assert 32 <= record["dseq_kib"] <= record["dseq_max_kib"]
             calibration.write_bytes(data)
-        elif not staged and mode not in ("fallback", "retune"):
+        elif not staged and mode not in ("fallback", "retune", "split"):
             raise ValueError(mode)
         for phase in phases:
+            if mode == "split" and phase != "seed":
+                io.update(ranks=2, cores=cores[:2], snapshot_core=cores[2])
+                config.write_text(json.dumps(io))
             # Reopen the same snapshots under different runtime limits.
             if phase in ("recover", "verify"):
                 if mode in ("calibrated", "retune"):

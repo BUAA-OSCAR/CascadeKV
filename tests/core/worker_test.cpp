@@ -19,7 +19,7 @@
 #include <thread>
 #include <vector>
 
-#include "cuda/mla.h"
+#include "gpu/mla.h"
 #include "cuda/backend.h"
 #include "cuda/plane_dma.h"
 #include "fake_cuda.h"
@@ -354,9 +354,12 @@ void io_depth() {
   peak_writes = 0;
   // The depth test needs committed blocks on SSD, not host hits.
   for (auto& t : tickets) t.stage = 0;
-  worker.save({operation(tickets.at(0)), operation(tickets.at(1), 16)}, 0);
+  Worker::WriteFence done;
+  worker.save({operation(tickets.at(0)), operation(tickets.at(1), 16)}, 0,
+              &done);
   worker.flush();
-  CHECK(peak_writes == 2);
+  CHECK(peak_writes == 2 && worker.ready(done));
+  CHECK(scheduler.probe({"a", "b"}) == 2);
   std::fill(gpu.begin(), gpu.end(), 0);
   peak_reads = 0;
   // A caller can submit on another GPU's thread. Stream zero is valid.

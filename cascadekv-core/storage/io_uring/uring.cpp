@@ -38,7 +38,6 @@ struct Request {
   uint64_t flight = 0;
   bool follower = false;
   uint64_t logical = 0;
-  ckv::file::Fd fd{};
   bool busy() const { return pending || ready(); }
   bool ready() const { return !error && issued < size; }
 };
@@ -69,6 +68,12 @@ struct Mapping {
 struct ckv_io {
   ckv::Profile cfg;
   ckv::file::Pool pool;
+  // Only the queue owner touches these. The last CQE closes the blob.
+  struct ActiveBlob {
+    ckv::file::Fd fd;
+    unsigned pending = 0;
+  };
+  std::vector<ActiveBlob> blobs;
   const uint64_t chunk, stride;
   const uint32_t rank;
   Mapping stage, local, windows;
@@ -91,6 +96,7 @@ struct ckv_io {
   ckv_io(ckv::Profile p, uint32_t r, const char* name)
       : cfg(std::move(p)),
         pool(cfg, name, false),
+        blobs(pool.blobs.size()),
         chunk(cfg.chunk_bytes()),
         stride(cfg.block_bytes),
         rank(r) {
@@ -196,11 +202,10 @@ struct ckv_io {
   void issue(Request& q, unsigned limit) {
     while (q.ready() && stats.outstanding < cfg.read_qd &&
            (!q.write || writing < limit)) {
-      // Only requests with physical work in flight own a descriptor.
-      // Queued requests and shared-read followers consume none.
-      if (q.fd < 0) {
+      auto& blob = blobs[q.file];
+      if (!q.pending) {
         try {
-          q.fd = pool.open_blob(q.file);
+          pool.ensure_blob(q.file, blob.fd);
         } catch (const std::system_error& e) {
           int code = e.code().value();
           if ((code == EMFILE || code == ENFILE) && stats.outstanding) break;
@@ -213,7 +218,7 @@ struct ckv_io {
       }
       auto* sqe = io_uring_get_sqe(&ring);
       if (!sqe) {
-        if (!q.pending) q.fd = {};
+        if (!blob.pending) blob.fd = {};
         break;
       }
       auto* ptr = q.data + q.issued;
@@ -223,15 +228,17 @@ struct ckv_io {
       available.pop_back();
       *completion = {&q, tag.length, {ptr, tag.length}};
       if (q.write)
-        io_uring_prep_writev(sqe, q.fd, &completion->vec, 1, q.offset + q.issued);
+        io_uring_prep_writev(sqe, blob.fd, &completion->vec, 1,
+                             q.offset + q.issued);
       else
-        io_uring_prep_readv(sqe, q.fd, &completion->vec, 1, q.offset + q.issued);
+        io_uring_prep_readv(sqe, blob.fd, &completion->vec, 1,
+                            q.offset + q.issued);
       io_uring_sqe_set_data(sqe, completion);
 #else
       if (q.write) {
-        io_uring_prep_write(sqe, q.fd, ptr, tag.length, q.offset + q.issued);
+        io_uring_prep_write(sqe, blob.fd, ptr, tag.length, q.offset + q.issued);
       } else {
-        io_uring_prep_read(sqe, q.fd, ptr, tag.length, q.offset + q.issued);
+        io_uring_prep_read(sqe, blob.fd, ptr, tag.length, q.offset + q.issued);
       }
       io_uring_sqe_set_data(sqe, &tag);
 #endif
@@ -241,6 +248,7 @@ struct ckv_io {
         bytes.fetch_add(tag.length, std::memory_order_relaxed);
       q.issued += tag.length;
       ++q.pending;
+      ++blob.pending;
       ++stats.outstanding;
       stats.peak = std::max(stats.peak, stats.outstanding);
       ++(q.write ? stats.writes : stats.reads);
@@ -290,7 +298,9 @@ struct ckv_io {
 #ifdef CKV_URING_LEGACY
       available.push_back(tag);
 #endif
-      if (!--q->pending) q->fd = {};
+      --q->pending;
+      auto& blob = blobs[q->file];
+      if (!--blob.pending) blob.fd = {};
       --stats.outstanding;
       ++stats.completed;
       if (q->write) --writing;

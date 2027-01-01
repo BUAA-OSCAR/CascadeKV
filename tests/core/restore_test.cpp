@@ -13,7 +13,7 @@
 #include <numeric>
 #include <vector>
 
-#include "cuda/mla.h"
+#include "gpu/mla.h"
 #include "transfer.h"
 
 #define CHECK(expr)                                \

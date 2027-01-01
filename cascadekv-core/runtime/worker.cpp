@@ -77,6 +77,7 @@ struct Worker::State {
   std::mutex mutex;
   std::condition_variable space;
   std::thread owner;
+  bool io_aborted = false;
   bool stopping = false, force = false, fence = false;
   // Outstanding operations gate flush/serialization; capacity is separate.
   size_t writing = 0, reading = 0, occupied = 0;
@@ -354,6 +355,9 @@ struct Worker::State {
       constexpr size_t write_depth = 4;
       std::deque<Write> ready;
       std::unordered_map<uint64_t, Write> inflight;
+      std::vector<ckv::Ticket> commits;
+      commits.reserve(write_depth);
+      std::pair<int, WriteFence*> retired[write_depth];
       ckv_result out[CKV_IO_BURST];
       Clock::time_point deferred{}, admin{};
       auto oldest = Clock::time_point::max();
@@ -409,32 +413,39 @@ struct Worker::State {
         int n = cascadekv_lane_drive(lane, out, idle, pressure);
         if (n < 0) check(n, "poll NVMe");
         shared->read_done(completed_reads(lane));
+        commits.clear();
         for (int i = 0; i < n; ++i) {
           auto& result = out[i];
           auto it = inflight.find(result.request_id);
           if (it == inflight.end())
             throw std::runtime_error("unknown NVMe completion");
-          auto w = it->second;
-          inflight.erase(it);
-          if (w.staged == oldest) {
-            oldest = Clock::time_point::max();
-            for (const auto& entry : inflight)
-              oldest = std::min(oldest, entry.second.staged);
-          }
+          const auto& w = it->second;
           check(result.status, "write");
           if (result.completed_bytes != bytes)
             throw std::runtime_error("short NVMe write");
           if (trace)
             record('W', bytes, stamp(w.staged), stamp(w.submitted),
                    stamp(Clock::now()));
-          shared->commit({w.op.version, 0, w.op.slot, uint32_t(w.op.stage)});
+          commits.push_back({w.op.version, 0, w.op.slot, uint32_t(w.op.stage)});
+          retired[i] = {w.stage, w.fence};
+          inflight.erase(it);
+        }
+        if (n) {
+          // Commit just this poll's writes. Keep slots and fences until ACK.
+          shared->commit_batch(commits);
+          oldest = Clock::time_point::max();
+          for (const auto& entry : inflight)
+            oldest = std::min(oldest, entry.second.staged);
           std::lock_guard lock(mutex);
-          if (w.stage >= 0) {
-            cascadekv_lane_slot(lane, w.stage);
-            --occupied;
+          for (int i = 0; i < n; ++i) {
+            auto [stage, done] = retired[i];
+            if (stage >= 0) {
+              cascadekv_lane_slot(lane, stage);
+              --occupied;
+            }
+            if (done) --done->pending;
           }
-          if (w.fence) --w.fence->pending;
-          --writing;
+          writing -= n;
           space.notify_all();
         }
         // Throttle new submissions only. Already issued writes must keep
@@ -471,7 +482,8 @@ struct Worker::State {
     } catch (const std::exception& e) {
       std::fprintf(stderr, "CKV_ERROR %s\n", e.what());
       std::lock_guard lock(mutex);
-      error = std::current_exception();
+      if (!error) error = std::current_exception();
+      io_aborted = true;
       cascadekv_lane_abort(lane);
       space.notify_all();
     }
@@ -489,27 +501,38 @@ struct Worker::State {
       std::vector<int64_t> map(count * kBlock);
       auto* ops = reads.data() + i;
       i += count;
-      for (size_t k = 0; k < count; ++k)
-        mapping(ops[k], map.data() + k * kBlock);
       std::vector<Row> rows;
       if (trace || bandwidth) rows.resize(count * parts);
-      Request* req;
-      {
+      Request* req = nullptr;
+      try {
+        for (size_t k = 0; k < count; ++k)
+          mapping(ops[k], map.data() + k * kBlock);
+        // Leases keep the source stable while sparse windows are registered.
+        for (size_t k = 0; k < count; ++k)
+          inputs[k] = staging.prepare(ops[k], k, chunk);
         std::unique_lock lock(mutex);
         healthy();
         if (!g.async) wait_for(lock, staging.read_slots(ops, count));
-        for (size_t k = 0; k < count; ++k)
-          inputs[k] = staging.prepare(ops[k], k, chunk);
         req = enqueue_restore(parts, lane, queue, inputs.data(), count,
                               map.data(), map.size(),
                               dependency ? dependency->event : nullptr);
         if (!req) throw std::runtime_error("cannot enqueue restore");
         needs_fence = true;
+        lock.unlock();
+        check(cascadekv_lane_finish(lane, req,
+                                    rows.empty() ? nullptr : rows.data()),
+              "restore");
+      } catch (...) {
+        if (req) {
+          // Abort wakes waiters without reaping outstanding physical I/O.
+          // Retain its mappings and leases until teardown.
+          std::lock_guard lock(mutex);
+          if (io_aborted) std::rethrow_exception(error);
+        }
+        staging.cancel(ops, reads.data() + reads.size(), inputs);
+        throw;
       }
-      int rc = cascadekv_lane_finish(lane, req,
-                                     rows.empty() ? nullptr : rows.data());
-      check(rc, "restore");
-      staging.finish(ops, inputs, mutex);
+      staging.finish(ops, reads.data() + reads.size(), inputs);
       // Shared reads count SSD bytes once. Followers still contribute H2D
       // time, marked by three zero fields in the same fixed-width record.
       using Sample = std::array<int64_t, 5>;
@@ -574,7 +597,7 @@ struct Worker::State {
       }
     } catch (...) {
       std::lock_guard lock(mutex);
-      error = std::current_exception();
+      if (!error) error = std::current_exception();
       space.notify_all();
     }
   }

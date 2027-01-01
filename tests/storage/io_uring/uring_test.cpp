@@ -102,6 +102,18 @@ void descriptor_limit() {
   auto stats = ckv_uring_counters(c);
   REQUIRE(stats.reads == count && stats.peak < limited.rlim_cur);
   REQUIRE(!open_blobs());
+  // Sibling reads share one descriptor until the last CQE is consumed.
+  for (unsigned i = 0; i < 4; ++i)
+    REQUIRE(!ckv_read(c, cfg.tagged(1), ref, i * chunk, i * chunk, chunk, &id));
+  ckv_result siblings[4];
+  REQUIRE(ckv_poll(c, siblings, 4) == 0 && open_blobs() == 1);
+  for (int left = 4; left;) {
+    int n = ckv_poll(c, siblings, 4);
+    REQUIRE(n >= 0 && n <= left);
+    for (int i = 0; i < n; ++i) REQUIRE(!siblings[i].status);
+    left -= n;
+  }
+  REQUIRE(!open_blobs());
   auto read_last = [&] {
     REQUIRE(!ckv_read(c, cfg.tagged(cfg.capacity), ref, 0, 0, cfg.chunk_bytes(), &id));
     REQUIRE(!open_blobs());
@@ -115,9 +127,18 @@ void descriptor_limit() {
   };
   REQUIRE(!read_last());
   auto last = path / "data/blob_000039.dat";
+  auto active = pool.open_blob(count - 1);
   fs::rename(last, path / "original");
   std::ofstream(last).close();
   fs::resize_file(last, blocks * cfg.disk_bytes());
+  try {
+    pool.ensure_blob(count - 1, active);
+    REQUIRE(false);
+  } catch (const std::runtime_error& e) {
+    REQUIRE(std::string(e.what()).find("changed data blob") !=
+            std::string::npos);
+  }
+  active = {};
   REQUIRE(read_last() == -EIO);
   REQUIRE(!ckv_free(c, ref));
   REQUIRE(!setrlimit(RLIMIT_NOFILE, &saved));

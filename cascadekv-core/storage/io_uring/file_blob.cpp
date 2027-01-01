@@ -53,19 +53,28 @@ std::string blob_name(size_t index) {
 constexpr int blob_flags = O_CLOEXEC | O_NOFOLLOW | O_DIRECT | O_NONBLOCK;
 }  // namespace
 
-Fd Pool::open_blob(size_t index) const {
+void Pool::ensure_blob(size_t index, Fd& active) const {
   const auto& expected = blobs.at(index);
   auto name = blob_name(index);
   auto flags = blob_flags | (read_only ? O_RDONLY : O_RDWR);
-  Fd fd(openat(data, name.c_str(), flags), name);
-  auto st = access.regular(fd, name.c_str());
+  Fd fd;
+  struct stat st{};
+  if (active < 0) {
+    fd = Fd(openat(data, name.c_str(), flags), name);
+    st = access.regular(fd, name.c_str());
+  } else {
+    // The open descriptor alone cannot reveal a replaced directory entry.
+    check(fstatat(data, name.c_str(), &st, AT_SYMLINK_NOFOLLOW), name);
+    access.validate(st, name.c_str());
+  }
   if (st.st_ino != expected.inode || uint64_t(st.st_size) != expected.bytes)
     throw std::runtime_error("changed data blob: " + name);
+  if (active >= 0) return;
   validate_direct(fd, name);
   // O_NONBLOCK protects openat against a substituted FIFO. Once verified,
   // clear it so io_uring can retry direct I/O on kernels such as Linux 5.15.
   check(fcntl(fd, F_SETFL, flags & ~O_NONBLOCK), name);
-  return fd;
+  active = std::move(fd);
 }
 
 Pool::Pool(Profile& cfg, const std::string& name, bool owner, PoolMode mode)

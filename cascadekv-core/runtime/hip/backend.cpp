@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "backend.h"
 #include "../executor.h"
-#include "mla.h"
+#include "gpu/restore.h"
 #include "ckv/config.h"
 #include <cstdio>
 #include <string>
@@ -157,5 +157,16 @@ Queue* Layout::open(const Geometry& g, const uint64_t* streams,
   }
   return start_queue(op, g.device, kBatch, depth, streams,
                      scratch ? scratch_ids : nullptr, restore_streams());
+}
+
+int Layout::save(const Geometry& g, const Op& op, const int64_t*, void* output,
+                 Stream stream) const {
+  return GatherSnapshot(g.pools.data(), mla, g.layers, g.width, g.page,
+                        op.pages.data(), output, stream);
+}
+
+int Transfer::submit(TransferBlock* b, const TransferRange* ranges, int count,
+                     Stream stream, void* scratch) const {
+  return restore_batch(*this, b, ranges, count, stream, scratch);
 }
 }  // namespace cascadekv::device

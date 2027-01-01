@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Registered host extent -> per-stream scratch -> vLLM MLA layer pools.
 #include <hip/hip_runtime.h>
-#include "mla.h"
+#include "gpu/mla.h"
 #include <cstring>
 
 namespace {

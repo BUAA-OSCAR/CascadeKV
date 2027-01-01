@@ -297,8 +297,8 @@ std::vector<Ticket> Metadata::reserve(const std::vector<std::string>& keys) {
 uint64_t Metadata::evictions() {
   return call(Evictions, {}, 1).at(0).generation;
 }
-void Metadata::commit(Ticket t) {
-  call(Commit, encode({t}));
+void Metadata::commit_batch(const std::vector<Ticket>& tickets) {
+  acknowledge(Commit, tickets);
 }
 void Metadata::read_done(const std::vector<Ticket>& tickets) {
   notify(ReadDone, tickets);

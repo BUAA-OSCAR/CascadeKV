@@ -68,7 +68,8 @@ class Metadata {
   void publish(uint32_t stage, uint64_t version);
   uint64_t extent(uint32_t slot, uint64_t generation) const;
   uint64_t evictions();
-  void commit(Ticket t);
+  void commit(Ticket t) { commit_batch({t}); }
+  void commit_batch(const std::vector<Ticket>& tickets);
   // One-way on the worker's own completion socket. Only flush waits for
   // preceding notifications to have been applied to the directory.
   void read_done(const std::vector<Ticket>& tickets);

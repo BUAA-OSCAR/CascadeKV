@@ -2,7 +2,7 @@
 // Run the actual RDMA planner and executor with host memory and a delayed CQ.
 #include "cuda/rdma.h"
 #include "cuda/rdma_verbs.h"
-#include "cuda/mla.h"
+#include "gpu/mla.h"
 #include "uring_mock.h"
 #include <array>
 #include <numeric>

@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <cstring>
 
-#include "cuda/mla.h"
+#include "gpu/mla.h"
 
 namespace {
 // Kernel arguments are passed by value, so no device-side mapping or
